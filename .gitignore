@@ -1,0 +1,25 @@
+﻿# Build outputs
+bin/
+obj/
+**/bin/
+**/obj/
+
+# Large vendor sources
+cups/
+SharpIppNext/
+USB打印服务器/
+
+# IDE & tooling
+.vs/
+*.user
+*.suo
+*.userprefs
+*.cache
+*.logs
+
+# Diagnostics & captures
+*.pcapng
+new*.txt
+
+# Misc
+appsettings.json
