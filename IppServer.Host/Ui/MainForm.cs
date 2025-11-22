@@ -743,7 +743,19 @@ namespace IppServer.Host.Ui
         {
             _settings.BasePrefix = BuildCurrentPrefix();
             _settings.PrinterMappings = _printerMappings.ToList();
+            
+            // 管理防火墙规则：如果端口改变，删除旧规则，添加新规则
+            var currentPort = (int)_portInput.Value;
+            var oldPort = _settings.LastUsedPort;
+            
+            // 保存新端口号
+            _settings.LastUsedPort = currentPort;
+            
             AppSettingsStore.Save(_settings);
+            
+            // 切换防火墙规则（如果端口改变）
+            EnsureFirewallRuleForPort(currentPort, oldPort);
+            
             if (showMessage)
             {
                 MessageBox.Show("配置已保存。");
@@ -837,6 +849,7 @@ namespace IppServer.Host.Ui
                     return false;
                 }
 
+                // SaveSettings 已经会处理防火墙规则的切换，这里不需要重复处理
                 SaveSettings(showMessage: false);
                 var config = ServerConfig.FromUserInput(_settings.BasePrefix, _settings.PrinterMappings);
                 if (config.QueueToPrinter.Count == 0)
@@ -848,20 +861,6 @@ namespace IppServer.Host.Ui
                 _host = new IppServerHost(config, AppendLog);
                 _host.Start();
                 UpdateStatus(true, config.BasePrefix);
-
-                var accessibleUrls = BuildAccessibleUrls(config.BasePrefix);
-                if (accessibleUrls.Count > 0)
-                {
-                    AppendLog("服务已启动，监听地址：");
-                    foreach (var url in accessibleUrls)
-                    {
-                        AppendLog($"  • {url}");
-                    }
-                }
-                else
-                {
-                    AppendLog($"服务已启动，监听 {config.BasePrefix}");
-                }
                 return true;
             }
             catch (Exception ex)
@@ -953,13 +952,53 @@ namespace IppServer.Host.Ui
 
         private static int ExtractPortFromPrefix(string prefix)
         {
+            if (string.IsNullOrWhiteSpace(prefix))
+            {
+                return 8631;
+            }
+
             try
             {
+                // 优先使用正则表达式直接从字符串中提取端口号（更可靠，不受URI解析影响）
+                // 支持格式：http://+:8631/printers/ 或 http://192.168.1.1:8631/printers/
+                var match = System.Text.RegularExpressions.Regex.Match(prefix, @":(\d+)/");
+                if (match.Success && int.TryParse(match.Groups[1].Value, out var parsedPort) && parsedPort > 0)
+                {
+                    return parsedPort;
+                }
+                
+                // 如果正则表达式失败，尝试使用 Uri 解析
                 var uri = new Uri(prefix);
-                return uri.Port > 0 ? uri.Port : 8631;
+                if (uri.Port > 0)
+                {
+                    return uri.Port;
+                }
+                
+                // 尝试从原始字符串中再次提取
+                match = System.Text.RegularExpressions.Regex.Match(prefix, @":(\d+)");
+                if (match.Success && int.TryParse(match.Groups[1].Value, out parsedPort) && parsedPort > 0)
+                {
+                    return parsedPort;
+                }
+                
+                return 8631; // 默认值
             }
             catch
             {
+                // 如果所有解析都失败，使用正则表达式从字符串中提取
+                try
+                {
+                    var match = System.Text.RegularExpressions.Regex.Match(prefix, @":(\d+)");
+                    if (match.Success && int.TryParse(match.Groups[1].Value, out var parsedPort) && parsedPort > 0)
+                    {
+                        return parsedPort;
+                    }
+                }
+                catch
+                {
+                    // 忽略
+                }
+                
                 return 8631;
             }
         }
@@ -1279,6 +1318,60 @@ namespace IppServer.Host.Ui
             }
 
             Icon ??= SystemIcons.Application;
+        }
+
+        /// <summary>
+        /// 确保指定端口的防火墙规则已添加，如果端口改变则删除旧规则
+        /// </summary>
+        /// <param name="currentPort">当前端口号</param>
+        /// <param name="oldPort">旧端口号（如果为null或与当前端口相同则忽略）</param>
+        private void EnsureFirewallRuleForPort(int currentPort, int? oldPort = null)
+        {
+            if (currentPort < 1 || currentPort > 65535)
+            {
+                return;
+            }
+
+            // 检查是否以管理员权限运行
+            if (!FirewallManager.IsRunningAsAdministrator())
+            {
+                // 如果不是管理员权限，提示用户
+                var oldPortInfo = oldPort.HasValue && oldPort.Value > 0 && oldPort.Value != currentPort
+                    ? $"\n旧端口：{oldPort.Value}\n"
+                    : "";
+                
+                AppendLog("提示：未以管理员权限运行，无法自动管理防火墙规则。");
+                AppendLog($"当前端口：{currentPort}{oldPortInfo}");
+                
+                if (oldPort.HasValue && oldPort.Value > 0 && oldPort.Value != currentPort)
+                {
+                    AppendLog($"请手动删除旧端口 {oldPort.Value} 的防火墙规则，并添加端口 {currentPort} 的入站规则。");
+                }
+                else
+                {
+                    AppendLog($"请手动在Windows防火墙中开放端口 {currentPort} 的入站规则。");
+                }
+                return;
+            }
+
+            // 如果端口改变，切换防火墙规则；否则只确保当前端口规则存在
+            try
+            {
+                if (oldPort.HasValue && oldPort.Value > 0 && oldPort.Value != currentPort)
+                {
+                    // 端口改变：删除旧规则，添加新规则
+                    FirewallManager.SwitchFirewallRule(currentPort, oldPort, AppendLog);
+                }
+                else
+                {
+                    // 端口未改变：只确保当前端口规则存在
+                    FirewallManager.EnsureFirewallRule(currentPort, AppendLog);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"管理防火墙规则时发生错误：{ex.Message}");
+            }
         }
     }
 }

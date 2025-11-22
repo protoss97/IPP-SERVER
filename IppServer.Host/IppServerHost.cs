@@ -31,6 +31,8 @@ namespace IppServer.Host
         // 作业跟踪：记录最近完成的作业（用于 Get-Jobs 响应）
         private readonly ConcurrentDictionary<string, List<CompletedJob>> _completedJobs = new ConcurrentDictionary<string, List<CompletedJob>>(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, DateTime> _queueProcessingHold = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        // mDNS服务发现管理器
+        private Discovery.MdnsServiceDiscovery _mdnsDiscovery;
         
         private class CompletedJob
         {
@@ -85,14 +87,14 @@ namespace IppServer.Host
                 Log($"已共享的打印机队列：");
                 foreach (var kvp in _config.QueueToPrinter)
                 {
+                    Log($"  • {kvp.Key} -> {kvp.Value}");
                     if (localIps.Count > 0)
                     {
-                        var firstIp = localIps[0];
-                        Log($"  • {kvp.Key} -> {kvp.Value} (http://{firstIp}:{port}{path}{kvp.Key})");
-                    }
-                    else
-                    {
-                        Log($"  • {kvp.Key} -> {kvp.Value}");
+                        // 显示所有IP地址的URL，每个URL单独一行
+                        foreach (var ip in localIps)
+                        {
+                            Log($"    http://{ip}:{port}{path}{kvp.Key}");
+                        }
                     }
                 }
             }
@@ -101,17 +103,95 @@ namespace IppServer.Host
                 Log("警告：当前没有配置任何打印机队列");
             }
             Log("=".PadRight(60, '='));
+            
+            // 异步启动mDNS服务发现（避免阻塞UI线程）
+            Task.Run(() => StartMdnsDiscovery(localIps, port, path));
+        }
+        
+        /// <summary>
+        /// 启动mDNS服务发现（在后台线程执行，避免阻塞UI）
+        /// </summary>
+        private void StartMdnsDiscovery(List<string> localIps, int port, string path)
+        {
+            try
+            {
+                // 准备打印机服务信息
+                var printerServices = new List<Discovery.MdnsServiceDiscovery.PrinterServiceInfo>();
+                foreach (var kvp in _config.QueueToPrinter)
+                {
+                    printerServices.Add(new Discovery.MdnsServiceDiscovery.PrinterServiceInfo
+                    {
+                        ServiceName = $"{kvp.Value} ({kvp.Key})",
+                        QueueName = kvp.Key,
+                        PrinterName = kvp.Value
+                    });
+                }
+                
+                // 创建并启动mDNS服务发现
+                _mdnsDiscovery = new Discovery.MdnsServiceDiscovery(_logCallback);
+                if (printerServices.Count > 0)
+                {
+                    _mdnsDiscovery.Start(printerServices, port, _logCallback);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"启动mDNS服务发现时发生错误：{ex.Message}");
+            }
         }
         
         private static int ExtractPortFromPrefix(string prefix)
         {
+            if (string.IsNullOrWhiteSpace(prefix))
+            {
+                return 8631;
+            }
+
             try
             {
+                // 优先使用正则表达式直接从字符串中提取端口号（更可靠，不受URI解析影响）
+                // 支持格式：http://+:8631/printers/ 或 http://192.168.1.1:8631/printers/
+                var match = System.Text.RegularExpressions.Regex.Match(prefix, @":(\d+)/");
+                if (match.Success && int.TryParse(match.Groups[1].Value, out var parsedPort) && parsedPort > 0)
+                {
+                    return parsedPort;
+                }
+                
+                // 如果正则表达式失败，尝试使用 Uri 解析
                 var uri = new Uri(prefix);
-                return uri.Port > 0 ? uri.Port : 8631;
+                // Uri.Port 如果明确指定了端口（包括80和443），会返回实际端口号
+                // 如果未指定端口，返回 -1（对于http默认80，https默认443，但Port属性返回-1）
+                if (uri.Port > 0)
+                {
+                    return uri.Port;
+                }
+                
+                // 如果 Uri.Port 返回 -1，说明使用的是默认端口，但我们配置的应该总是明确指定端口
+                // 尝试从原始字符串中再次提取
+                match = System.Text.RegularExpressions.Regex.Match(prefix, @":(\d+)");
+                if (match.Success && int.TryParse(match.Groups[1].Value, out parsedPort) && parsedPort > 0)
+                {
+                    return parsedPort;
+                }
+                
+                return 8631; // 默认值
             }
             catch
             {
+                // 如果解析失败，尝试从字符串中提取端口号
+                try
+                {
+                    var match = System.Text.RegularExpressions.Regex.Match(prefix, @":(\d+)/");
+                    if (match.Success && int.TryParse(match.Groups[1].Value, out var parsedPort) && parsedPort > 0)
+                    {
+                        return parsedPort;
+                    }
+                }
+                catch
+                {
+                    // 忽略
+                }
+                
                 return 8631;
             }
         }
@@ -1251,6 +1331,27 @@ namespace IppServer.Host
             }
             catch (AggregateException)
             {
+            }
+
+            try
+            {
+                _listener.Stop();
+            }
+            catch
+            {
+                // 忽略停止时的错误
+            }
+
+            // 停止mDNS服务发现
+            try
+            {
+                _mdnsDiscovery?.Stop();
+                _mdnsDiscovery?.Dispose();
+                _mdnsDiscovery = null;
+            }
+            catch (Exception ex)
+            {
+                Log($"停止mDNS服务发现时发生错误：{ex.Message}");
             }
 
             _listener.Close();

@@ -19,6 +19,9 @@ namespace IppServer.Host.Configuration
         [DataMember(Order = 3)]
         public List<PrinterMapping> PrinterMappings { get; set; } = new List<PrinterMapping>();
 
+        [DataMember(Order = 4)]
+        public int? LastUsedPort { get; set; }
+
         public static AppSettings CreateDefault()
         {
             return new AppSettings();
