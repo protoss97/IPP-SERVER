@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -27,13 +29,15 @@ namespace WsdTestService.Discovery
         private readonly string _printerName;
         private readonly string _localIp;
         private readonly int _httpPort;
+        private readonly string _printerUri;
 
-        public WsdDiscoveryService(string deviceUuid, string printerName, string localIp, int httpPort)
+        public WsdDiscoveryService(string deviceUuid, string printerName, string localIp, int httpPort, string printerUri)
         {
             _deviceUuid = deviceUuid;
             _printerName = printerName;
             _localIp = localIp;
             _httpPort = httpPort;
+            _printerUri = printerUri;
         }
 
         /// <summary>
@@ -62,13 +66,24 @@ namespace WsdTestService.Discovery
                 Console.WriteLine($"[WSD] 准备加入多播组 {WsdMulticastAddress}:{WsdPort}，使用网络接口 {localIpAddr}");
                 try
                 {
+                    // 尝试使用指定接口加入多播组
                     _udpClient.JoinMulticastGroup(WsdMulticastAddress, localIpAddr);
                     Console.WriteLine($"[WSD] ✓ 成功加入多播组，网络接口：{localIpAddr}");
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"[WSD] ✗ 加入多播组失败: {ex.Message}");
+                    Console.WriteLine($"[WSD] ⚠ 使用指定接口加入多播组失败: {ex.Message}，尝试使用默认方式...");
+                    try
+                    {
+                        // 如果指定接口失败，尝试使用默认方式（不指定接口）
+                        _udpClient.JoinMulticastGroup(WsdMulticastAddress);
+                        Console.WriteLine($"[WSD] ✓ 使用默认方式成功加入多播组");
+                    }
+                    catch (Exception ex2)
+                    {
+                        Console.WriteLine($"[WSD] ✗ 加入多播组失败: {ex2.Message}");
                     throw;
+                    }
                 }
 
                 // 设置多播TTL
@@ -148,6 +163,8 @@ namespace WsdTestService.Discovery
                 Console.WriteLine($"[WSD] UDP客户端状态：_udpClient={_udpClient != null}, _isRunning={_isRunning}");
                 Console.WriteLine($"[WSD] 消息长度：{bytes.Length} 字节");
                 
+                try
+                {
                 int bytesSent = _udpClient.Send(bytes, bytes.Length, WsdMulticastEndpoint);
                 
                 if (bytesSent == bytes.Length)
@@ -158,9 +175,21 @@ namespace WsdTestService.Discovery
                 {
                     Console.WriteLine($"[WSD] ⚠ Hello消息部分发送（{bytesSent}/{bytes.Length} 字节）到 {WsdMulticastEndpoint}");
                 }
+                }
+                catch (Exception sendEx)
+                {
+                    Console.WriteLine($"[WSD] ✗ 发送Hello消息失败: {sendEx.Message}");
+                    Console.WriteLine($"[WSD] 堆栈跟踪: {sendEx.StackTrace}");
+                    throw;
+                }
+                
+                // 只在调试时输出完整消息内容（避免日志过长）
+                if (System.Diagnostics.Debugger.IsAttached)
+                {
                 Console.WriteLine($"[WSD] Hello消息内容：");
                 Console.WriteLine(helloMessage);
                 Console.WriteLine($"[WSD] --- Hello消息结束 ---");
+                }
             }
             catch (Exception ex)
             {
@@ -245,6 +274,14 @@ namespace WsdTestService.Discovery
                     var remoteEndpoint = result.RemoteEndPoint;
 
                     Console.WriteLine($"[WSD] 收到来自 {remoteEndpoint} 的消息（{result.Buffer.Length} 字节）");
+                    
+                    // 记录 Probe 请求的详细内容（用于调试）
+                    if (IsProbeMessage(message))
+                    {
+                        Console.WriteLine($"[WSD] Probe请求内容（前500字符）：");
+                        Console.WriteLine(message.Substring(0, Math.Min(500, message.Length)));
+                        Console.WriteLine($"[WSD] Probe请求内容结束");
+                    }
 
                     // 解析消息类型
                     if (IsProbeMessage(message))
@@ -310,6 +347,38 @@ namespace WsdTestService.Discovery
             try
             {
                 var messageId = ExtractMessageId(probeMessage);
+                
+                // 检查Probe请求中是否有Types或Scopes过滤条件
+                // 如果Windows请求特定的Types或Scopes，我们的响应必须匹配
+                var requestedTypes = ExtractProbeTypes(probeMessage);
+                var requestedScopes = ExtractProbeScopes(probeMessage);
+                
+                if (requestedTypes != null && requestedTypes.Count > 0)
+                {
+                    Console.WriteLine($"[WSD] Probe请求包含Types过滤: {string.Join(", ", requestedTypes)}");
+                    // 检查我们的设备类型是否匹配
+                    // 我们支持：wsdp:Device（通用设备）和 pws:PrintDeviceType（打印机设备）
+                    var matches = requestedTypes.Any(t => 
+                        t.IndexOf("PrintDeviceType", StringComparison.OrdinalIgnoreCase) >= 0 || 
+                        t.IndexOf("print", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        t.IndexOf("wsdp:Device", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        t.IndexOf("Device", StringComparison.OrdinalIgnoreCase) >= 0);
+                    
+                    if (!matches)
+                    {
+                        Console.WriteLine($"[WSD] 注意：Probe请求的Types过滤不匹配我们的设备类型（{string.Join(", ", requestedTypes)}），但继续响应（因为我们支持通用设备类型）");
+                    }
+                    else
+                    {
+                        Console.WriteLine($"[WSD] ✓ Probe请求的Types过滤匹配我们的设备类型");
+                    }
+                }
+                
+                if (requestedScopes != null && requestedScopes.Count > 0)
+                {
+                    Console.WriteLine($"[WSD] Probe请求包含Scopes过滤: {string.Join(", ", requestedScopes)}");
+                }
+                
                 var probeMatch = BuildProbeMatchMessage(messageId);
                 var bytes = Encoding.UTF8.GetBytes(probeMatch);
 
@@ -323,6 +392,66 @@ namespace WsdTestService.Discovery
                 Console.WriteLine($"[WSD] 发送ProbeMatch响应失败: {ex.Message}");
                 return string.Empty;
             }
+        }
+        
+        /// <summary>
+        /// 从Probe请求中提取Types过滤条件
+        /// </summary>
+        private List<string> ExtractProbeTypes(string probeMessage)
+        {
+            var types = new List<string>();
+            try
+            {
+                // 查找 <wsd:Types> 或 <d:Types> 标签
+                var patterns = new[] { "<wsd:Types>", "<d:Types>", "<Types>" };
+                foreach (var pattern in patterns)
+                {
+                    var startTag = probeMessage.IndexOf(pattern, StringComparison.OrdinalIgnoreCase);
+                    if (startTag >= 0)
+                    {
+                        startTag = probeMessage.IndexOf(">", startTag) + 1;
+                        var endTag = probeMessage.IndexOf("</", startTag);
+                        if (endTag > startTag)
+                        {
+                            var typesContent = probeMessage.Substring(startTag, endTag - startTag).Trim();
+                            // Types可能包含多个值，用空格分隔
+                            types.AddRange(typesContent.Split(new[] { ' ', '\t', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries));
+                        }
+                    }
+                }
+            }
+            catch { }
+            return types;
+        }
+        
+        /// <summary>
+        /// 从Probe请求中提取Scopes过滤条件
+        /// </summary>
+        private List<string> ExtractProbeScopes(string probeMessage)
+        {
+            var scopes = new List<string>();
+            try
+            {
+                // 查找 <wsd:Scopes> 或 <d:Scopes> 标签
+                var patterns = new[] { "<wsd:Scopes>", "<d:Scopes>", "<Scopes>" };
+                foreach (var pattern in patterns)
+                {
+                    var startTag = probeMessage.IndexOf(pattern, StringComparison.OrdinalIgnoreCase);
+                    if (startTag >= 0)
+                    {
+                        startTag = probeMessage.IndexOf(">", startTag) + 1;
+                        var endTag = probeMessage.IndexOf("</", startTag);
+                        if (endTag > startTag)
+                        {
+                            var scopesContent = probeMessage.Substring(startTag, endTag - startTag).Trim();
+                            // Scopes可能包含多个值，用空格分隔
+                            scopes.AddRange(scopesContent.Split(new[] { ' ', '\t', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries));
+                        }
+                    }
+                }
+            }
+            catch { }
+            return scopes;
         }
 
         /// <summary>
@@ -354,27 +483,29 @@ namespace WsdTestService.Discovery
         {
             try
             {
-                // 查找 <a:MessageID>...</a:MessageID> 或 <MessageID>...</MessageID>
-                var startTag = soapMessage.IndexOf("<a:MessageID>", StringComparison.Ordinal);
-                if (startTag < 0)
-                    startTag = soapMessage.IndexOf("<a:MessageID>", StringComparison.OrdinalIgnoreCase);
-                if (startTag < 0)
-                    startTag = soapMessage.IndexOf("<MessageID>", StringComparison.Ordinal);
+                // Windows可能使用 wsa:MessageID 或 a:MessageID，需要支持两种格式
+                var patterns = new[] { "<wsa:MessageID>", "<a:MessageID>", "<MessageID>" };
                 
+                foreach (var pattern in patterns)
+                {
+                    var startTag = soapMessage.IndexOf(pattern, StringComparison.OrdinalIgnoreCase);
                 if (startTag >= 0)
                 {
                     startTag = soapMessage.IndexOf(">", startTag) + 1;
                     var endTag = soapMessage.IndexOf("</", startTag);
                     if (endTag > startTag)
                     {
-                        return soapMessage.Substring(startTag, endTag - startTag);
+                            var messageId = soapMessage.Substring(startTag, endTag - startTag).Trim();
+                            // 确保返回完整的MessageID（包括urn:前缀，如果存在）
+                            return messageId;
+                        }
                     }
                 }
             }
             catch { }
 
-            // 如果无法提取，生成一个新的
-            return $"uuid:{Guid.NewGuid():D}";
+            // 如果无法提取，生成一个新的（使用urn:uuid格式以匹配Windows）
+            return $"urn:uuid:{Guid.NewGuid():D}";
         }
 
         /// <summary>
@@ -384,29 +515,35 @@ namespace WsdTestService.Discovery
         private string BuildHelloMessage()
         {
             var hostname = Dns.GetHostName();
-            var messageId = $"uuid:{Guid.NewGuid():D}";
-            // 与ProbeMatch保持一致，使用标准路径：/wsd/device/metadata
-            var xaddrs = $"http://{_localIp}:{_httpPort}/wsd/device/metadata";
+            // Windows期望MessageID使用urn:uuid格式
+            var messageId = $"urn:uuid:{Guid.NewGuid():D}";
+            // 与ProbeMatch保持一致，XAddrs包含Metadata端点和IPP端点
+            var metadataUrl = $"http://{_localIp}:{_httpPort}/wsd/device/metadata";
+            var xaddrs = $"{metadataUrl} {_printerUri}";
 
+            // 关键修复：必须使用与Windows相同的命名空间版本（2004/2005）
+            // Windows期望Types包含多个值：wsdp:Device（通用设备）和 pws:PrintDeviceType（打印机设备）
             return $@"<?xml version=""1.0"" encoding=""utf-8""?>
 <s:Envelope xmlns:s=""http://www.w3.org/2003/05/soap-envelope""
-            xmlns:a=""http://schemas.xmlsoap.org/ws/2004/08/addressing""
-            xmlns:d=""http://schemas.xmlsoap.org/ws/2005/04/discovery""
-            xmlns:pws=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">
+            xmlns:wsa=""http://schemas.xmlsoap.org/ws/2004/08/addressing""
+            xmlns:wsd=""http://schemas.xmlsoap.org/ws/2005/04/discovery""
+            xmlns:pws=""http://schemas.microsoft.com/windows/2006/08/wdp/print""
+            xmlns:wsdp=""http://schemas.xmlsoap.org/ws/2006/02/devprof"">
     <s:Header>
-        <a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Hello</a:Action>
-        <a:MessageID>{messageId}</a:MessageID>
-        <a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>
+        <wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Hello</wsa:Action>
+        <wsa:MessageID>{messageId}</wsa:MessageID>
+        <wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>
     </s:Header>
     <s:Body>
-        <d:Hello>
-            <a:EndpointReference>
-                <a:Address>urn:uuid:{_deviceUuid}</a:Address>
-            </a:EndpointReference>
-            <d:Types>pws:PrintDeviceType</d:Types>
-            <d:XAddrs>{xaddrs}</d:XAddrs>
-            <d:MetadataVersion>1</d:MetadataVersion>
-        </d:Hello>
+        <wsd:Hello>
+            <wsa:EndpointReference>
+                <wsa:Address>urn:uuid:{_deviceUuid}</wsa:Address>
+            </wsa:EndpointReference>
+            <wsd:Types>wsdp:Device pws:PrintDeviceType</wsd:Types>
+            <wsd:Scopes>http://schemas.microsoft.com/windows/2006/08/wdp/print</wsd:Scopes>
+            <wsd:XAddrs>{xaddrs}</wsd:XAddrs>
+            <wsd:MetadataVersion>1</wsd:MetadataVersion>
+        </wsd:Hello>
     </s:Body>
 </s:Envelope>";
         }
@@ -416,23 +553,25 @@ namespace WsdTestService.Discovery
         /// </summary>
         private string BuildByeMessage()
         {
-            var messageId = $"uuid:{Guid.NewGuid():D}";
+            // Windows期望MessageID使用urn:uuid格式
+            var messageId = $"urn:uuid:{Guid.NewGuid():D}";
 
+            // 关键修复：必须使用与Windows相同的命名空间版本（2004/2005）
             return $@"<?xml version=""1.0"" encoding=""utf-8""?>
 <s:Envelope xmlns:s=""http://www.w3.org/2003/05/soap-envelope""
-            xmlns:a=""http://schemas.xmlsoap.org/ws/2004/08/addressing""
-            xmlns:d=""http://schemas.xmlsoap.org/ws/2005/04/discovery"">
+            xmlns:wsa=""http://schemas.xmlsoap.org/ws/2004/08/addressing""
+            xmlns:wsd=""http://schemas.xmlsoap.org/ws/2005/04/discovery"">
     <s:Header>
-        <a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Bye</a:Action>
-        <a:MessageID>{messageId}</a:MessageID>
-        <a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>
+        <wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Bye</wsa:Action>
+        <wsa:MessageID>{messageId}</wsa:MessageID>
+        <wsa:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</wsa:To>
     </s:Header>
     <s:Body>
-        <d:Bye>
-            <a:EndpointReference>
-                <a:Address>urn:uuid:{_deviceUuid}</a:Address>
-            </a:EndpointReference>
-        </d:Bye>
+        <wsd:Bye>
+            <wsa:EndpointReference>
+                <wsa:Address>urn:uuid:{_deviceUuid}</wsa:Address>
+            </wsa:EndpointReference>
+        </wsd:Bye>
     </s:Body>
 </s:Envelope>";
         }
@@ -443,34 +582,48 @@ namespace WsdTestService.Discovery
         private string BuildProbeMatchMessage(string relatesToMessageId)
         {
             var hostname = Dns.GetHostName();
-            var messageId = $"uuid:{Guid.NewGuid():D}";
+            // Windows期望MessageID使用urn:uuid格式
+            var messageId = $"urn:uuid:{Guid.NewGuid():D}";
             // Windows期望Metadata URL，标准路径：/wsd/device/metadata
-            // 也可以尝试：/metadatabroker 或 /wsd/metadata
-            var xaddrs = $"http://{_localIp}:{_httpPort}/wsd/device/metadata";
+            // XAddrs可以包含多个地址，用空格分隔（Metadata端点和IPP端点）
+            var metadataUrl = $"http://{_localIp}:{_httpPort}/wsd/device/metadata";
+            var xaddrs = $"{metadataUrl} {_printerUri}";
+            
+            // 确保RelatesTo使用与Probe请求完全相同的MessageID格式
+            // 如果Probe请求使用urn:uuid格式，RelatesTo也必须使用相同格式
+            if (!relatesToMessageId.StartsWith("urn:", StringComparison.OrdinalIgnoreCase) && 
+                relatesToMessageId.StartsWith("uuid:", StringComparison.OrdinalIgnoreCase))
+            {
+                relatesToMessageId = "urn:" + relatesToMessageId;
+            }
 
+            // 关键修复：必须使用与Windows Probe请求相同的命名空间版本（2004/2005）
+            // Windows发送的是2004/2005版本，我们必须匹配，否则Windows会拒绝响应
+            // Windows期望Types包含多个值：wsdp:Device（通用设备）和 pws:PrintDeviceType（打印机设备）
             return $@"<?xml version=""1.0"" encoding=""utf-8""?>
 <s:Envelope xmlns:s=""http://www.w3.org/2003/05/soap-envelope""
-            xmlns:a=""http://schemas.xmlsoap.org/ws/2004/08/addressing""
-            xmlns:d=""http://schemas.xmlsoap.org/ws/2005/04/discovery""
-            xmlns:pws=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">
+            xmlns:wsa=""http://schemas.xmlsoap.org/ws/2004/08/addressing""
+            xmlns:wsd=""http://schemas.xmlsoap.org/ws/2005/04/discovery""
+            xmlns:pws=""http://schemas.microsoft.com/windows/2006/08/wdp/print""
+            xmlns:wsdp=""http://schemas.xmlsoap.org/ws/2006/02/devprof"">
     <s:Header>
-        <a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ProbeMatches</a:Action>
-        <a:MessageID>{messageId}</a:MessageID>
-        <a:RelatesTo>{relatesToMessageId}</a:RelatesTo>
-        <a:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:To>
+        <wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ProbeMatches</wsa:Action>
+        <wsa:MessageID>{messageId}</wsa:MessageID>
+        <wsa:RelatesTo>{relatesToMessageId}</wsa:RelatesTo>
+        <wsa:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:To>
     </s:Header>
     <s:Body>
-        <d:ProbeMatches>
-            <d:ProbeMatch>
-                <a:EndpointReference>
-                    <a:Address>urn:uuid:{_deviceUuid}</a:Address>
-                </a:EndpointReference>
-                <d:Types>pws:PrintDeviceType</d:Types>
-                <d:Scopes />
-                <d:XAddrs>{xaddrs}</d:XAddrs>
-                <d:MetadataVersion>1</d:MetadataVersion>
-            </d:ProbeMatch>
-        </d:ProbeMatches>
+        <wsd:ProbeMatches>
+            <wsd:ProbeMatch>
+                <wsa:EndpointReference>
+                    <wsa:Address>urn:uuid:{_deviceUuid}</wsa:Address>
+                </wsa:EndpointReference>
+                <wsd:Types>wsdp:Device pws:PrintDeviceType</wsd:Types>
+                <wsd:Scopes>http://schemas.microsoft.com/windows/2006/08/wdp/print</wsd:Scopes>
+                <wsd:XAddrs>{xaddrs}</wsd:XAddrs>
+                <wsd:MetadataVersion>1</wsd:MetadataVersion>
+            </wsd:ProbeMatch>
+        </wsd:ProbeMatches>
     </s:Body>
 </s:Envelope>";
         }
@@ -481,33 +634,46 @@ namespace WsdTestService.Discovery
         private string BuildResolveMatchMessage(string relatesToMessageId)
         {
             var hostname = Dns.GetHostName();
-            var messageId = $"uuid:{Guid.NewGuid():D}";
+            // Windows期望MessageID使用urn:uuid格式
+            var messageId = $"urn:uuid:{Guid.NewGuid():D}";
             // Windows期望Metadata URL，标准路径：/wsd/device/metadata
-            var xaddrs = $"http://{_localIp}:{_httpPort}/wsd/device/metadata";
+            // XAddrs可以包含多个地址，用空格分隔（Metadata端点和IPP端点）
+            var metadataUrl = $"http://{_localIp}:{_httpPort}/wsd/device/metadata";
+            var xaddrs = $"{metadataUrl} {_printerUri}";
+            
+            // 确保RelatesTo使用与Resolve请求完全相同的MessageID格式
+            if (!relatesToMessageId.StartsWith("urn:", StringComparison.OrdinalIgnoreCase) && 
+                relatesToMessageId.StartsWith("uuid:", StringComparison.OrdinalIgnoreCase))
+            {
+                relatesToMessageId = "urn:" + relatesToMessageId;
+            }
 
+            // 关键修复：必须使用与Windows相同的命名空间版本（2004/2005）
+            // Windows期望Types包含多个值：wsdp:Device（通用设备）和 pws:PrintDeviceType（打印机设备）
             return $@"<?xml version=""1.0"" encoding=""utf-8""?>
 <s:Envelope xmlns:s=""http://www.w3.org/2003/05/soap-envelope""
-            xmlns:a=""http://schemas.xmlsoap.org/ws/2004/08/addressing""
-            xmlns:d=""http://schemas.xmlsoap.org/ws/2005/04/discovery""
-            xmlns:pws=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">
+            xmlns:wsa=""http://schemas.xmlsoap.org/ws/2004/08/addressing""
+            xmlns:wsd=""http://schemas.xmlsoap.org/ws/2005/04/discovery""
+            xmlns:pws=""http://schemas.microsoft.com/windows/2006/08/wdp/print""
+            xmlns:wsdp=""http://schemas.xmlsoap.org/ws/2006/02/devprof"">
     <s:Header>
-        <a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ResolveMatches</a:Action>
-        <a:MessageID>{messageId}</a:MessageID>
-        <a:RelatesTo>{relatesToMessageId}</a:RelatesTo>
-        <a:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</a:To>
+        <wsa:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/ResolveMatches</wsa:Action>
+        <wsa:MessageID>{messageId}</wsa:MessageID>
+        <wsa:RelatesTo>{relatesToMessageId}</wsa:RelatesTo>
+        <wsa:To>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:To>
     </s:Header>
     <s:Body>
-        <d:ResolveMatches>
-            <d:ResolveMatch>
-                <a:EndpointReference>
-                    <a:Address>urn:uuid:{_deviceUuid}</a:Address>
-                </a:EndpointReference>
-                <d:Types>pws:PrintDeviceType</d:Types>
-                <d:Scopes />
-                <d:XAddrs>{xaddrs}</d:XAddrs>
-                <d:MetadataVersion>1</d:MetadataVersion>
-            </d:ResolveMatch>
-        </d:ResolveMatches>
+        <wsd:ResolveMatches>
+            <wsd:ResolveMatch>
+                <wsa:EndpointReference>
+                    <wsa:Address>urn:uuid:{_deviceUuid}</wsa:Address>
+                </wsa:EndpointReference>
+                <wsd:Types>wsdp:Device pws:PrintDeviceType</wsd:Types>
+                <wsd:Scopes>http://schemas.microsoft.com/windows/2006/08/wdp/print</wsd:Scopes>
+                <wsd:XAddrs>{xaddrs}</wsd:XAddrs>
+                <wsd:MetadataVersion>1</wsd:MetadataVersion>
+            </wsd:ResolveMatch>
+        </wsd:ResolveMatches>
     </s:Body>
 </s:Envelope>";
         }

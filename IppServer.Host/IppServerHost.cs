@@ -6,6 +6,10 @@ using System.Drawing.Printing;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.Serialization;
+using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,44 +22,207 @@ namespace IppServer.Host
     {
         private const int MaxJobSizeBytes = 200 * 1024 * 1024; // 200 MB
         private static readonly TimeSpan PrintJobTimeout = TimeSpan.FromMinutes(3);
-        private const int CompletedJobVisibleSeconds = 10;
-        private const int CompletedJobRetentionSeconds = 20;
+        private const int CompletedJobVisibleSeconds = 30;
+        private const int CompletedJobRetentionSeconds = 3600; // 1 hour
+        private const long MaxReplayJobSizeBytes = 50L * 1024 * 1024; // 50 MB
+        private const int MaxJobsPerQueue = 200;
         private const int ProcessingStateHoldMilliseconds = 10000;
         
         private readonly HttpListener _listener = new HttpListener();
-        private readonly ServerConfig _config;
-        private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+        private ServerConfig _config; // 改为可变，支持热更新
+        private readonly object _configLock = new object(); // 配置更新锁
+        private CancellationTokenSource _cts = new CancellationTokenSource(); // 改为非 readonly，支持重启时替换
         private readonly Action<string> _logCallback;
         private Task _listenerLoop = Task.CompletedTask;
         private readonly ConcurrentDictionary<string, SemaphoreSlim> _queueLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
         // 作业跟踪：记录最近完成的作业（用于 Get-Jobs 响应）
         private readonly ConcurrentDictionary<string, List<CompletedJob>> _completedJobs = new ConcurrentDictionary<string, List<CompletedJob>>(StringComparer.OrdinalIgnoreCase);
+        // 日志存储（用于WEB界面显示）
+        private readonly List<LogEntry> _logs = new List<LogEntry>();
+        private readonly object _logsLock = new object();
+        private const int MaxLogEntries = 1000; // 最多保存1000条日志
+        private readonly ConcurrentDictionary<int, CancellationTokenSource> _jobCancellationTokens = new ConcurrentDictionary<int, CancellationTokenSource>();
+        private readonly ConcurrentDictionary<int, string> _jobIdToQueue = new ConcurrentDictionary<int, string>();
         private readonly ConcurrentDictionary<string, DateTime> _queueProcessingHold = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         // mDNS服务发现管理器
         private Discovery.MdnsServiceDiscovery _mdnsDiscovery;
+        // 是否启用mDNS发现服务
+        private readonly bool _enableMdnsDiscovery;
+        // 作业缓存目录（用于重打）
+        private readonly string _jobCacheDirectory;
+        private readonly string _jobHistoryFile;
+        public event Action<bool> IppServiceStateChanged;
+        private bool _ippServiceEnabled = true;
+        private readonly object _serviceStateLock = new object();
+        private readonly object _jobHistoryLock = new object();
+        // Web管理界面
+        private WebUI.AdminWebUI _adminWebUI;
         
-        private class CompletedJob
+        public class CompletedJob
         {
             public int JobId { get; set; }
             public int JobState { get; set; } = 3; // processing -> completed
             public string JobUri { get; set; }
             public string JobName { get; set; }
+            public string UserName { get; set; }
+            public string ClientIp { get; set; }
+            public string QueueName { get; set; }
+            public string PrinterName { get; set; }
+            public string DocumentFormat { get; set; }
+            public long DocumentSizeBytes { get; set; }
+            public int PageCount { get; set; }
+            public string PayloadPath { get; set; }
+            public bool CanReplay { get; set; }
+            public string ErrorMessage { get; set; }
             public DateTime CompletedTime { get; set; }
             public DateTime CreatedTime { get; set; }
             public DateTime ProcessingHoldUntil { get; set; } = DateTime.MinValue;
         }
+
+        [DataContract]
+        private class CompletedJobSnapshot
+        {
+            [DataMember] public int JobId { get; set; }
+            [DataMember] public int JobState { get; set; }
+            [DataMember] public string JobUri { get; set; }
+            [DataMember] public string JobName { get; set; }
+            [DataMember] public string UserName { get; set; }
+            [DataMember] public string ClientIp { get; set; }
+            [DataMember] public string QueueName { get; set; }
+            [DataMember] public string PrinterName { get; set; }
+            [DataMember] public string DocumentFormat { get; set; }
+            [DataMember] public long DocumentSizeBytes { get; set; }
+            [DataMember] public int PageCount { get; set; }
+            [DataMember] public string PayloadPath { get; set; }
+            [DataMember] public bool CanReplay { get; set; }
+            [DataMember] public string ErrorMessage { get; set; }
+            [DataMember] public DateTime CompletedTime { get; set; }
+            [DataMember] public DateTime CreatedTime { get; set; }
+        }
         
         private int _nextJobId = 1; // 作业ID计数器
 
-        public IppServerHost(ServerConfig config, Action<string> logCallback = null)
+        public IppServerHost(ServerConfig config, Action<string> logCallback = null, bool enableMdnsDiscovery = true)
         {
             _config = config;
             _logCallback = logCallback;
+            _enableMdnsDiscovery = enableMdnsDiscovery;
             _listener.Prefixes.Add(config.BasePrefix);
+            _jobCacheDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "job-cache");
+            Directory.CreateDirectory(_jobCacheDirectory);
+            _jobHistoryFile = Path.Combine(_jobCacheDirectory, "jobs-history.json");
+            LoadJobHistory();
+            
+            // 初始化Web管理界面
+            _adminWebUI = new WebUI.AdminWebUI(
+                _config,
+                _listener,
+                GetLocalIpAddresses,
+                ExtractPortFromPrefix,
+                ExtractPathFromPrefix,
+                _completedJobs,
+                _enableMdnsDiscovery,
+                Log,
+                ReloadConfig,
+                StopJobAsync,
+                ReplayJobAsync,
+                DeleteJobAsync,
+                GetLogs,
+                ClearLogs,
+                ExportLogs,
+                () => IsIppServiceEnabled,
+                StartIppService,
+                StopIppService,
+                RestartIppService); // 传递配置重载回调、作业控制、日志和服务控制
+        }
+
+        public bool IsIppServiceEnabled
+        {
+            get
+            {
+                lock (_serviceStateLock)
+                {
+                    return _ippServiceEnabled;
+                }
+            }
+        }
+
+        private void NotifyIppServiceStateChanged(bool state)
+        {
+            try
+            {
+                IppServiceStateChanged?.Invoke(state);
+            }
+            catch
+            {
+                // 忽略订阅方异常
+            }
+        }
+
+        public (bool Success, string Message) StartIppService()
+        {
+            lock (_serviceStateLock)
+            {
+                if (_ippServiceEnabled)
+                {
+                    return (false, "IPP 服务已经处于运行状态。");
+                }
+                _ippServiceEnabled = true;
+            }
+
+            Log("IPP 服务已启动。");
+            NotifyIppServiceStateChanged(true);
+            return (true, "IPP 服务已启动。");
+        }
+
+        public (bool Success, string Message) StopIppService()
+        {
+            lock (_serviceStateLock)
+            {
+                if (!_ippServiceEnabled)
+                {
+                    return (false, "IPP 服务已经处于停止状态。");
+                }
+                _ippServiceEnabled = false;
+            }
+
+            Log("IPP 服务已停止。");
+            NotifyIppServiceStateChanged(false);
+            return (true, "IPP 服务已停止。");
+        }
+
+        public (bool Success, string Message) RestartIppService()
+        {
+            bool wasRunning;
+            lock (_serviceStateLock)
+            {
+                wasRunning = _ippServiceEnabled;
+                _ippServiceEnabled = false;
+            }
+
+            Log("IPP 服务正在重启...");
+            NotifyIppServiceStateChanged(false);
+
+            Task.Run(async () =>
+            {
+                await Task.Delay(1000).ConfigureAwait(false);
+                lock (_serviceStateLock)
+                {
+                    _ippServiceEnabled = true;
+                }
+                Log("IPP 服务已重启。");
+                NotifyIppServiceStateChanged(true);
+            });
+
+            return (true, wasRunning ? "IPP 服务正在重启。" : "IPP 服务已启动。");
         }
 
         public void Start()
         {
+            lock (_serviceStateLock)
+            {
+                _ippServiceEnabled = false;
+            }
             _listener.Start();
             _listenerLoop = Task.Run(ListenLoopAsync);
             
@@ -65,7 +232,7 @@ namespace IppServer.Host
             var path = ExtractPathFromPrefix(_config.BasePrefix);
             
             Log("=".PadRight(60, '='));
-            Log("IPP 服务器已启动");
+            Log("Web 管理服务已启动（IPP 服务可通过控制按钮单独启动）");
             Log("=".PadRight(60, '='));
             
             if (localIps.Count > 0)
@@ -79,7 +246,7 @@ namespace IppServer.Host
             }
             else
             {
-                Log($"监听地址：{_config.BasePrefix}");
+                Log($"监听地址：{GetDisplayBasePrefix() ?? _config.BasePrefix}");
             }
             
             if (_config.QueueToPrinter.Count > 0)
@@ -104,8 +271,16 @@ namespace IppServer.Host
             }
             Log("=".PadRight(60, '='));
             
-            // 异步启动mDNS服务发现（避免阻塞UI线程）
-            Task.Run(() => StartMdnsDiscovery(localIps, port, path));
+            // 启动mDNS服务发现（如果启用）
+            if (_enableMdnsDiscovery)
+            {
+                // 异步启动mDNS服务发现（避免阻塞UI线程）
+                Task.Run(() => StartMdnsDiscovery(localIps, port, path));
+            }
+            else
+            {
+                Log("mDNS发现服务已禁用（用户配置）");
+            }
         }
         
         /// <summary>
@@ -198,13 +373,44 @@ namespace IppServer.Host
         
         private static string ExtractPathFromPrefix(string prefix)
         {
+            if (string.IsNullOrEmpty(prefix))
+            {
+                return "/printers/";
+            }
+            
             try
             {
+                // 先尝试使用 Uri 解析（适用于标准 URI）
                 var uri = new Uri(prefix);
-                return uri.AbsolutePath;
+                var path = uri.AbsolutePath;
+                // 确保路径以 / 开头和结尾
+                if (!path.EndsWith("/", StringComparison.Ordinal))
+                {
+                    path += "/";
+                }
+                return path;
             }
             catch
             {
+                // 如果 Uri 解析失败（例如包含 + 或 *），使用正则表达式或字符串操作提取路径
+                // 格式：http://host:port/path/ 或 http://+:port/path/
+                var match = System.Text.RegularExpressions.Regex.Match(prefix, @"https?://[^/]+(/.+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (match.Success)
+                {
+                    var path = match.Groups[1].Value;
+                    // 确保路径以 / 开头和结尾
+                    if (!path.StartsWith("/", StringComparison.Ordinal))
+                    {
+                        path = "/" + path;
+                    }
+                    if (!path.EndsWith("/", StringComparison.Ordinal))
+                    {
+                        path += "/";
+                    }
+                    return path;
+                }
+                
+                // 如果都失败了，返回默认值
                 return "/printers/";
             }
         }
@@ -214,24 +420,73 @@ namespace IppServer.Host
             var ips = new List<string>();
             try
             {
-                var hostName = Dns.GetHostName();
-                var hostEntry = Dns.GetHostEntry(hostName);
-                
-                foreach (var ip in hostEntry.AddressList)
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
-                    // 只返回 IPv4 地址，排除回环地址
-                    if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && 
-                        !IPAddress.IsLoopback(ip))
+                    if (ni.OperationalStatus != OperationalStatus.Up)
                     {
-                        ips.Add(ip.ToString());
+                        continue;
+                    }
+
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                    {
+                        continue;
+                    }
+
+                    var ipProps = ni.GetIPProperties();
+                    foreach (var unicast in ipProps.UnicastAddresses)
+                    {
+                        var address = unicast.Address;
+                        if (address.AddressFamily != AddressFamily.InterNetwork)
+                        {
+                            continue;
+                        }
+
+                        if (IPAddress.IsLoopback(address))
+                        {
+                            continue;
+                        }
+
+                        var text = address.ToString();
+                        if (text.StartsWith("169.254.", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        ips.Add(text);
                     }
                 }
             }
             catch
             {
-                // 忽略错误
+                // ignored
             }
-            return ips;
+
+            if (ips.Count == 0)
+            {
+                try
+                {
+                    var hostEntry = Dns.GetHostEntry(Dns.GetHostName());
+                    foreach (var ip in hostEntry.AddressList)
+                    {
+                        if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                        {
+                            ips.Add(ip.ToString());
+                        }
+                    }
+                }
+                catch
+                {
+                    // ignored
+                }
+            }
+
+            if (ips.Count == 0)
+            {
+                ips.Add("127.0.0.1");
+            }
+
+            return ips.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         private async Task ListenLoopAsync()
@@ -273,21 +528,105 @@ namespace IppServer.Host
             var request = context.Request;
             var response = context.Response;
 
+            var absolutePath = request.Url.AbsolutePath;
+            var path = absolutePath.TrimStart('/');
+
             try
             {
+                // Web管理API（支持任意HTTP方法）
+                // 动态识别API路径：/{prefix}/api/... 或 /api/...
+                if (path.StartsWith("api/", StringComparison.OrdinalIgnoreCase) ||
+                    System.Text.RegularExpressions.Regex.IsMatch(path, @"^[^/]+/api/", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                {
+                    await _adminWebUI.HandleApiRequestAsync(request, response, token).ConfigureAwait(false);
+                    return;
+                }
+
                 if (string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
                 {
+                    var normalizedPath = path.TrimStart('/').ToLower();
+                    
+                    // 管理界面路由 - 支持 /{prefix}/admin 和 /admin
+                    // 动态识别路径格式：/{prefix}/admin 或 /admin
+                    if (normalizedPath == "admin" || normalizedPath == "admin/" || normalizedPath == "" ||
+                        System.Text.RegularExpressions.Regex.IsMatch(normalizedPath, @"^[^/]+/admin/?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    {
+                        await _adminWebUI.WriteAdminPageAsync(response).ConfigureAwait(false);
+                        return;
+                    }
+                    
+                    // 静态文件处理 - 支持 /webui/logo.png 或 /{prefix}/webui/logo.png
+                    if (normalizedPath == "webui/logo.png" || 
+                        System.Text.RegularExpressions.Regex.IsMatch(normalizedPath, @"^[^/]+/webui/logo\.png$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    {
+                        var logoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WebUI", "logo.png");
+                        if (File.Exists(logoPath))
+                        {
+                            var logoData = await Task.Run(() => File.ReadAllBytes(logoPath)).ConfigureAwait(false);
+                            response.StatusCode = (int)HttpStatusCode.OK;
+                            response.ContentType = "image/png";
+                            response.ContentLength64 = logoData.Length;
+                            await response.OutputStream.WriteAsync(logoData, 0, logoData.Length, token).ConfigureAwait(false);
+                            return;
+                        }
+                        else
+                        {
+                            await WritePlainResponse(response, HttpStatusCode.NotFound, "Logo file not found").ConfigureAwait(false);
+                            return;
+                        }
+                    }
+                    
+                    // API端点 - 支持 /printers/api/ 和 /api/
+                    // 检查是否是队列路径（/printers/queue-name）
                     var queueNameForGet = ExtractQueueName(request.Url);
                     var isTest = string.Equals(request.QueryString["test"], "1", StringComparison.OrdinalIgnoreCase);
 
-                    if (isTest && !string.IsNullOrEmpty(queueNameForGet) &&
-                        _config.QueueToPrinter.TryGetValue(queueNameForGet, out var printerForTest))
+                    // 线程安全地获取当前配置
+                    ServerConfig currentConfigForTest;
+                    lock (_configLock)
                     {
-                        await HandleWebTestPrintAsync(response, printerForTest, queueNameForGet, token).ConfigureAwait(false);
+                        currentConfigForTest = _config;
+                    }
+                    
+                    if (isTest && !string.IsNullOrEmpty(queueNameForGet) &&
+                        currentConfigForTest.QueueToPrinter.TryGetValue(queueNameForGet, out var printerForTest))
+                    {
+                        if (!IsIppServiceEnabled)
+                        {
+                            await WritePlainResponse(response, HttpStatusCode.ServiceUnavailable, "IPP 服务已停止，暂时无法执行测试打印。").ConfigureAwait(false);
+                            return;
+                        }
+
+                        await HandleWebTestPrintAsync(request, response, printerForTest, queueNameForGet, token).ConfigureAwait(false);
                         return;
                     }
 
-                    await WriteStatusPageAsync(response).ConfigureAwait(false);
+                    // 如果是配置的路径前缀但没有队列名，显示状态页
+                    // 从配置中获取路径前缀
+                    string configuredPath;
+                    lock (_configLock)
+                    {
+                        configuredPath = ExtractPathFromPrefix(_config.BasePrefix);
+                    }
+                    if (configuredPath.EndsWith("/"))
+                    {
+                        configuredPath = configuredPath.TrimEnd('/');
+                    }
+                    if (absolutePath == configuredPath || absolutePath == configuredPath + "/")
+                    {
+                        await WriteStatusPageAsync(response).ConfigureAwait(false);
+                        return;
+                    }
+
+                    // 如果有队列名，显示状态页（兼容旧版）
+                    if (!string.IsNullOrEmpty(queueNameForGet))
+                    {
+                        await WriteStatusPageAsync(response).ConfigureAwait(false);
+                        return;
+                    }
+
+                    // 其他情况，显示管理界面
+                    await _adminWebUI.WriteAdminPageAsync(response).ConfigureAwait(false);
                     return;
                 }
 
@@ -300,10 +639,24 @@ namespace IppServer.Host
                 var clientIp = request.RemoteEndPoint?.Address?.ToString() ?? "未知";
                 var queueName = ExtractQueueName(request.Url);
                 
-                if (!_config.QueueToPrinter.TryGetValue(queueName, out var printerName))
+                // 线程安全地获取当前配置
+                ServerConfig currentConfig;
+                lock (_configLock)
+                {
+                    currentConfig = _config;
+                }
+                
+                if (!currentConfig.QueueToPrinter.TryGetValue(queueName, out var printerName))
                 {
                     Log($"[{clientIp}] 访问未知队列：{queueName}");
                     await WritePlainResponse(response, HttpStatusCode.NotFound, $"未知的打印队列：{queueName}").ConfigureAwait(false);
+                    return;
+                }
+
+                if (!IsIppServiceEnabled)
+                {
+                    Log($"[{clientIp}] 请求被拒绝：IPP 服务已停止");
+                    await WritePlainResponse(response, HttpStatusCode.ServiceUnavailable, "IPP 服务已停止，暂时无法处理打印请求。").ConfigureAwait(false);
                     return;
                 }
 
@@ -423,18 +776,17 @@ namespace IppServer.Host
                 return;
             }
 
-            // 提取文档信息
-            var docFormat = ExtractAttributeValue(ippRequest, "document-format");
-            // 如果未指定格式，尝试通过文件头识别
-            if (string.IsNullOrEmpty(docFormat) || docFormat == "application/octet-stream")
-            {
-                docFormat = DetectFileFormat(ippRequest.DocumentData);
-            }
-            
             var jobName = ExtractAttributeValue(ippRequest, "job-name");
             var userName = ExtractAttributeValue(ippRequest, "requesting-user-name") ?? "未知用户";
             var fileSize = ippRequest.DocumentData.Length;
             var fileSizeStr = FormatFileSize(fileSize);
+
+            // 提取文档信息
+            var docFormat = ExtractAttributeValue(ippRequest, "document-format");
+            if (string.IsNullOrEmpty(docFormat) || docFormat == "application/octet-stream")
+            {
+                docFormat = DetectFileFormat(ippRequest.DocumentData, jobName);
+            }
             
             // 记录打印任务信息
             Log($" 收到客户端{clientIp}的请求的打印任务：");
@@ -450,7 +802,6 @@ namespace IppServer.Host
             try
             {
                 var docName = $"IPP Job {queueName} {DateTime.Now:yyyyMMddHHmmss}";
-                var startTime = DateTime.Now;
                 
                 await queueLock.WaitAsync(token).ConfigureAwait(false);
                 lockAcquired = true;
@@ -467,17 +818,39 @@ namespace IppServer.Host
                     JobState = 5, // processing - 符合 IPP 规范，表示作业正在处理中
                     JobUri = printerUri.TrimEnd('/') + $"/{jobId}",
                     JobName = jobName ?? "(未指定)",
+                    UserName = userName,
+                    ClientIp = clientIp,
+                    QueueName = queueName,
+                    PrinterName = printerName,
+                    DocumentFormat = docFormat,
+                    DocumentSizeBytes = fileSize,
                     CreatedTime = DateTime.Now,
                     CompletedTime = DateTime.MaxValue, // 使用 MaxValue 表示尚未完成
-                    ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds)
+                    ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds),
+                    ErrorMessage = string.Empty
                 };
+                var payloadPath = TryPersistJobPayload(jobId, ippRequest.DocumentData);
+                if (!string.IsNullOrEmpty(payloadPath))
+                {
+                    job.PayloadPath = payloadPath;
+                    job.CanReplay = true;
+                }
+
                 var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                var jobListChanged = false;
                 lock (jobList)
                 {
                     jobList.Add(job);
-                    CleanupCompletedJobs(jobList, DateTime.Now);
+                    jobListChanged = true;
+                    jobListChanged |= CleanupCompletedJobs(jobList, DateTime.Now);
                     Log($"[{clientIp}] 创建打印作业：job-id={jobId}, 状态=processing, 队列 '{queueName}'");
                 }
+                if (jobListChanged)
+                {
+                    PersistJobHistory();
+                }
+                _jobIdToQueue[jobId] = queueName;
+                _jobCancellationTokens[jobId] = timeoutCts;
                 ExtendQueueProcessingHold(queueName);
                 
                 // Print-Job 响应返回 processing (5) 状态，符合 IPP 规范
@@ -497,96 +870,11 @@ namespace IppServer.Host
                     hexDump.Append($"{payload[i]:X2} ");
                 }
                 Log($"[{clientIp}] 发送 Print-Job 响应：状态码=0x0000, job-id={jobId}, job-state=processing, 大小={payload.Length} 字节");
-                Log($"[{clientIp}] 响应内容（十六进制）：");
-                Log(hexDump.ToString());
+                // Log($"[{clientIp}] 响应内容（十六进制）：");
+                // Log(hexDump.ToString());
                 
                 // 异步执行打印（不阻塞响应）
-                // 注意：timeoutCts 需要在异步任务中释放，因为 HTTP 响应发送后，外层的 finally 会执行
-                // 但此时异步任务可能还在运行，所以不能在外层释放
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        // 开始打印（作业状态是 processing (5)）
-                        var printStartTime = DateTime.Now;
-                        WindowsPrinterDispatcher.SendToPrinter(printerName, ippRequest.DocumentData, docName, timeoutCts.Token);
-                        var duration = (DateTime.Now - printStartTime).TotalSeconds;
-
-                        // 保持 processing 状态一段时间，确保客户端能看到正在打印
-                        try
-                        {
-                            await Task.Delay(ProcessingStateHoldMilliseconds, timeoutCts.Token).ConfigureAwait(false);
-                        }
-                        catch (TaskCanceledException)
-                        {
-                            // 任务被取消，忽略延迟
-                        }
-
-                        var stateInfo = string.Empty;
-                        lock (jobList)
-                        {
-                            if (job.JobState == 5)
-                            {
-                                job.JobState = 9; // completed
-                                job.CompletedTime = DateTime.Now;
-                                job.ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds);
-                                stateInfo = "processing -> completed";
-                            }
-                            else
-                            {
-                                stateInfo = $"stayed in state {job.JobState}";
-                            }
-                        }
-                        ExtendQueueProcessingHold(queueName);
-
-                        // 已完成作业只保留短时间，给客户端看到“已完成”状态
-                        await Task.Delay(TimeSpan.FromSeconds(CompletedJobVisibleSeconds)).ConfigureAwait(false);
-                        lock (jobList)
-                        {
-                            CleanupCompletedJobs(jobList, DateTime.Now);
-                        }
-                        
-                        Log($"[{clientIp}] 打印任务完成：");
-                        Log($"  文档名：{jobName ?? "(未指定)"}");
-                        Log($"  打印机：{printerName}");
-                        Log($"  作业ID：{jobId}");
-                        Log($"  耗时：{duration:F2} 秒");
-                        Log($"  状态已更新：{stateInfo}");
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        // 更新作业状态为错误（超时或被取消）
-                        lock (jobList)
-                        {
-                            job.JobState = 6; // processing-stopped (根据 IPP 规范，6=processing-stopped)
-                            job.CompletedTime = DateTime.Now;
-                            job.ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds);
-                        }
-                        ExtendQueueProcessingHold(queueName);
-                        Log($"[{clientIp}] 打印任务被取消或超时：job-id={jobId}");
-                    }
-                    catch (Exception ex)
-                    {
-                        // 更新作业状态为错误
-                        lock (jobList)
-                        {
-                            job.JobState = 6; // processing-stopped (根据 IPP 规范，6=processing-stopped)
-                            job.CompletedTime = DateTime.Now;
-                            job.ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds);
-                        }
-                        ExtendQueueProcessingHold(queueName);
-                        Log($"[{clientIp}] 打印任务失败：job-id={jobId}, 错误={ex.Message}");
-                    }
-                    finally
-                    {
-                        // 在异步任务中释放 timeoutCts 和 queueLock
-                        timeoutCts?.Dispose();
-                        if (lockAcquired)
-                        {
-                            queueLock.Release();
-                        }
-                    }
-                });
+                StartPrintWorker(job, ippRequest.DocumentData, printerName, docName, queueName, clientIp, queueLock, true, timeoutCts, jobList);
                 
                 // 注意：timeoutCts 和 queueLock 的释放由异步任务负责
                 // 不在外层 finally 中释放，因为异步任务可能还在运行
@@ -637,126 +925,126 @@ namespace IppServer.Host
             return $"{len:0.##} {sizes[order]}";
         }
         
-        private static string DetectFileFormat(byte[] data)
+        private static string DetectFileFormat(byte[] data, string jobName)
         {
-            if (data == null || data.Length < 4)
+            if (data != null && data.Length >= 4)
             {
-                return "未知格式";
-            }
-            
-            // PDF: %PDF
-            if (data.Length >= 4 && data[0] == 0x25 && data[1] == 0x50 && data[2] == 0x44 && data[3] == 0x46)
-            {
-                return "application/pdf (PDF)";
-            }
-            
-            // JPEG: FF D8 FF
-            if (data.Length >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
-            {
-                return "image/jpeg (JPEG)";
-            }
-            
-            // PNG: 89 50 4E 47 0D 0A 1A 0A
-            if (data.Length >= 8 && data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
-                data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
-            {
-                return "image/png (PNG)";
-            }
-            
-            // GIF: GIF87a 或 GIF89a
-            if (data.Length >= 6 && data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46 && 
-                data[3] == 0x38 && (data[4] == 0x37 || data[4] == 0x39) && data[5] == 0x61)
-            {
-                return "image/gif (GIF)";
-            }
-            
-            // ZIP/DOCX/XLSX/PPTX: PK (ZIP 格式)
-            if (data.Length >= 2 && data[0] == 0x50 && data[1] == 0x4B)
-            {
-                // 尝试在 ZIP 文件中查找 Office 文档的特征
-                // Office 文档通常在 ZIP 中包含 [Content_Types].xml 文件
-                try
+                if (data.Length >= 4 && data[0] == 0x25 && data[1] == 0x50 && data[2] == 0x44 && data[3] == 0x46)
                 {
-                    var dataStr = Encoding.ASCII.GetString(data, 0, Math.Min(2048, data.Length));
-                    if (dataStr.Contains("[Content_Types].xml"))
+                    return "PDF";
+                }
+                
+                if (data.Length >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF)
+                {
+                    return "JPEG";
+                }
+                
+                if (data.Length >= 8 &&
+                    data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+                    data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A)
+                {
+                    return "PNG";
+                }
+                
+                if (data.Length >= 6 &&
+                    data[0] == 0x47 && data[1] == 0x49 && data[2] == 0x46 &&
+                    data[3] == 0x38 && (data[4] == 0x37 || data[4] == 0x39) && data[5] == 0x61)
+                {
+                    return "GIF";
+                }
+                
+                if (data.Length >= 2 && data[0] == 0x50 && data[1] == 0x4B)
+                {
+                    try
                     {
-                        // 检查是否是 Word 文档
-                        if (dataStr.Contains("word/") || dataStr.Contains("document.xml"))
+                        var dataStr = Encoding.ASCII.GetString(data, 0, Math.Min(2048, data.Length));
+                        if (dataStr.Contains("[Content_Types].xml"))
                         {
-                            return "application/vnd.openxmlformats-officedocument.wordprocessingml.document (DOCX)";
-                        }
-                        // 检查是否是 Excel 文档
-                        if (dataStr.Contains("xl/") || dataStr.Contains("worksheets/"))
-                        {
-                            return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet (XLSX)";
-                        }
-                        // 检查是否是 PowerPoint 文档
-                        if (dataStr.Contains("ppt/") || dataStr.Contains("slides/"))
-                        {
-                            return "application/vnd.openxmlformats-officedocument.presentationml.presentation (PPTX)";
+                            if (dataStr.Contains("word/") || dataStr.Contains("document.xml"))
+                            {
+                                return "DOCX";
+                            }
+                            if (dataStr.Contains("xl/") || dataStr.Contains("worksheets/"))
+                            {
+                                return "XLSX";
+                            }
+                            if (dataStr.Contains("ppt/") || dataStr.Contains("slides/"))
+                            {
+                                return "PPTX";
+                            }
                         }
                     }
-                }
-                catch
-                {
-                    // 忽略解析错误
-                }
-                return "application/zip (ZIP)";
-            }
-            
-            // TIFF: II* 或 MM*
-            if (data.Length >= 4 && ((data[0] == 0x49 && data[1] == 0x49 && data[2] == 0x2A && data[3] == 0x00) ||
-                (data[0] == 0x4D && data[1] == 0x4D && data[2] == 0x00 && data[3] == 0x2A)))
-            {
-                return "image/tiff (TIFF)";
-            }
-            
-            // BMP: BM
-            if (data.Length >= 2 && data[0] == 0x42 && data[1] == 0x4D)
-            {
-                return "image/bmp (BMP)";
-            }
-            
-            // PostScript: %!PS
-            if (data.Length >= 4 && data[0] == 0x25 && data[1] == 0x21 && data[2] == 0x50 && data[3] == 0x53)
-            {
-                return "application/postscript (PS)";
-            }
-            
-            // PCL: ESC E (转义序列)
-            if (data.Length >= 2 && data[0] == 0x1B && data[1] == 0x45)
-            {
-                return "application/vnd.hp-pcl (PCL)";
-            }
-            
-            // 纯文本检测：检查前 512 字节是否都是可打印字符或常见空白字符
-            if (data.Length > 0)
-            {
-                bool isText = true;
-                int checkLength = Math.Min(512, data.Length);
-                for (int i = 0; i < checkLength; i++)
-                {
-                    byte b = data[i];
-                    // 允许可打印 ASCII 字符、换行符、回车符、制表符
-                    if (b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B) || b > 0x7E)
+                    catch
                     {
-                        // 允许 UTF-8 BOM
-                        if (i == 0 && b == 0xEF && data.Length >= 3 && data[1] == 0xBB && data[2] == 0xBF)
-                        {
-                            i = 2; // 跳过 BOM
-                            continue;
-                        }
-                        isText = false;
-                        break;
+                        // ignore
                     }
+                    return "ZIP";
                 }
-                if (isText)
+                
+                if (data.Length >= 4 &&
+                    ((data[0] == 0x49 && data[1] == 0x49 && data[2] == 0x2A && data[3] == 0x00) ||
+                     (data[0] == 0x4D && data[1] == 0x4D && data[2] == 0x00 && data[3] == 0x2A)))
                 {
-                    return "text/plain (TXT)";
+                    return "TIFF";
+                }
+                
+                if (data.Length >= 2 && data[0] == 0x42 && data[1] == 0x4D)
+                {
+                    return "BMP";
+                }
+                
+                if (data.Length >= 4 && data[0] == 0x25 && data[1] == 0x21 && data[2] == 0x50 && data[3] == 0x53)
+                {
+                    return "PostScript";
+                }
+                
+                if (data.Length >= 2 && data[0] == 0x1B && data[1] == 0x45)
+                {
+                    return "PCL";
+                }
+                
+                if (IsPlainText(data))
+                {
+                    return "TXT";
                 }
             }
             
-            return "application/octet-stream (二进制)";
+            if (!string.IsNullOrWhiteSpace(jobName))
+            {
+                var ext = Path.GetExtension(jobName);
+                if (!string.IsNullOrWhiteSpace(ext))
+                {
+                    return ext.TrimStart('.').ToUpperInvariant();
+                }
+            }
+            
+            return "二进制";
+        }
+
+        private static bool IsPlainText(byte[] data)
+        {
+            if (data == null || data.Length == 0)
+            {
+                return false;
+            }
+            
+            bool isText = true;
+            int checkLength = Math.Min(512, data.Length);
+            for (int i = 0; i < checkLength; i++)
+            {
+                byte b = data[i];
+                if (b < 0x09 || (b > 0x0D && b < 0x20 && b != 0x1B) || b > 0x7E)
+                {
+                    if (i == 0 && b == 0xEF && data.Length >= 3 && data[1] == 0xBB && data[2] == 0xBF)
+                    {
+                        i = 2;
+                        continue;
+                    }
+                    isText = false;
+                    break;
+                }
+            }
+            return isText;
         }
 
         private async Task HandleGetPrinterAttributesAsync(HttpListenerRequest rawRequest, HttpListenerResponse response, IppRequest ippRequest, string printerName, string queueName)
@@ -798,6 +1086,7 @@ namespace IppServer.Host
             if (!string.IsNullOrEmpty(queueName))
             {
                 var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                var removedByCleanup = false;
                 lock (jobList)
                 {
                     activeJobCount = jobList.Count(j => j.JobState == 3 || j.JobState == 5);
@@ -805,7 +1094,11 @@ namespace IppServer.Host
                     {
                         hasProcessingHold = jobList.Any(j => j.JobState == 5 || j.ProcessingHoldUntil > now);
                     }
-                    CleanupCompletedJobs(jobList, now);
+                    removedByCleanup = CleanupCompletedJobs(jobList, now);
+                }
+                if (removedByCleanup)
+                {
+                    PersistJobHistory();
                 }
                 // 如果存在活动作业，则将打印机状态设置为 processing(5)，否则保持 idle(3)
                 if (activeJobCount > 0 || hasProcessingHold)
@@ -920,10 +1213,11 @@ namespace IppServer.Host
             // 2. 最近完成的作业（completed=9，但只返回最近60秒内完成的，以便客户端能看到最终状态）
             var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
             List<Ipp.JobInfo> activeJobs;
+            var removedByCleanup = false;
             lock (jobList)
             {
                 var now = DateTime.Now;
-                CleanupCompletedJobs(jobList, now);
+                removedByCleanup = CleanupCompletedJobs(jobList, now);
                 
                 // 返回未完成的作业（pending=3, processing=5）和最近完成的作业（completed=9，短时间内）
                 activeJobs = jobList
@@ -935,6 +1229,10 @@ namespace IppServer.Host
                     .ToList();
                 var jobStates = string.Join(", ", activeJobs.Select(j => $"job-id={j.JobId}, state={j.JobState}"));
                 Log($"[{clientIp}] Get-Jobs：队列 '{queueName}' 中有 {activeJobs.Count} 个活动作业（{jobStates}），总作业数={jobList.Count}");
+            }
+            if (removedByCleanup)
+            {
+                PersistJobHistory();
             }
             
             // Get-Jobs 返回未完成的作业列表
@@ -1149,18 +1447,58 @@ namespace IppServer.Host
             await response.OutputStream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
         }
 
-        private async Task HandleWebTestPrintAsync(HttpListenerResponse response, string printerName, string queueName, CancellationToken token)
+        private async Task HandleWebTestPrintAsync(HttpListenerRequest request, HttpListenerResponse response, string printerName, string queueName, CancellationToken token)
         {
             try
             {
                 Log($"Web 测试打印：打印机 '{printerName}'（队列 {queueName}）");
                 PrintSystemTestPage(printerName);
-                await WriteStatusHtmlResponseAsync(response, $"已调用系统测试页命令，正在向 <strong>{WebUtility.HtmlEncode(printerName)}</strong> 发送测试页。").ConfigureAwait(false);
+                var message = $"已调用系统测试页命令，正在向 {printerName} 发送测试页。";
+                
+                // 检查是否是AJAX请求（通过Accept头或format参数）
+                var acceptHeader = request.Headers["Accept"] ?? string.Empty;
+                var format = request.QueryString["format"];
+                var isJsonRequest = acceptHeader.Contains("application/json") || 
+                                   string.Equals(format, "json", StringComparison.OrdinalIgnoreCase);
+                
+                if (isJsonRequest)
+                {
+                    var json = $"{{\"success\":true,\"message\":\"{WebUtility.HtmlEncode(message).Replace("\"", "\\\"")}\"}}";
+                    var buffer = Encoding.UTF8.GetBytes(json);
+                    response.StatusCode = (int)HttpStatusCode.OK;
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    await response.OutputStream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+                }
+                else
+                {
+                    await WriteStatusHtmlResponseAsync(response, $"已调用系统测试页命令，正在向 <strong>{WebUtility.HtmlEncode(printerName)}</strong> 发送测试页。").ConfigureAwait(false);
+                }
             }
             catch (Exception ex)
             {
                 Log($"Web 测试打印失败：{ex.Message}");
-                await WriteStatusHtmlResponseAsync(response, $"测试打印失败：{WebUtility.HtmlEncode(ex.Message)}").ConfigureAwait(false);
+                var errorMessage = $"测试打印失败：{ex.Message}";
+                
+                // 检查是否是AJAX请求
+                var acceptHeader = request.Headers["Accept"] ?? string.Empty;
+                var format = request.QueryString["format"];
+                var isJsonRequest = acceptHeader.Contains("application/json") || 
+                                   string.Equals(format, "json", StringComparison.OrdinalIgnoreCase);
+                
+                if (isJsonRequest)
+                {
+                    var json = $"{{\"success\":false,\"message\":\"{WebUtility.HtmlEncode(errorMessage).Replace("\"", "\\\"")}\"}}";
+                    var buffer = Encoding.UTF8.GetBytes(json);
+                    response.StatusCode = (int)HttpStatusCode.OK;
+                    response.ContentType = "application/json; charset=utf-8";
+                    response.ContentLength64 = buffer.Length;
+                    await response.OutputStream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+                }
+                else
+                {
+                    await WriteStatusHtmlResponseAsync(response, $"测试打印失败：{WebUtility.HtmlEncode(ex.Message)}").ConfigureAwait(false);
+                }
             }
         }
 
@@ -1207,10 +1545,11 @@ namespace IppServer.Host
             var sb = new StringBuilder();
             sb.Append("<!DOCTYPE html><html lang=\"zh-cn\"><head><meta charset=\"utf-8\"/>");
             sb.Append("<title>IPP Server 状态</title>");
-            sb.Append("<style>body{font-family:'Segoe UI',sans-serif;background:#f6f7fb;color:#222;padding:24px;}h1{margin-top:0;}table{border-collapse:collapse;width:100%;margin-bottom:24px;}th,td{border:1px solid #d9dce3;padding:8px;text-align:left;}th{background:#eceef3;}code{background:#eef;padding:2px 4px;border-radius:4px;}ul{padding-left:18px;}section{margin-bottom:32px;}</style>");
+            sb.Append("<style>body{font-family:'Segoe UI',sans-serif;background:#f6f7fb;color:#222;padding:24px;}h1{margin-top:0;}table{border-collapse:collapse;width:100%;margin-bottom:24px;}th,td{border:1px solid #d9dce3;padding:8px;text-align:left;}th{background:#eceef3;}code{background:#eef;padding:2px 4px;border-radius:4px;}ul{padding-left:18px;}section{margin-bottom:32px;}button{background:#0078d4;color:white;border:none;padding:6px 12px;border-radius:4px;cursor:pointer;font-size:14px;}button:hover{background:#005a9e;}button:disabled{background:#ccc;cursor:not-allowed;}.test-msg{margin-top:8px;padding:8px;border-radius:4px;display:none;}.test-msg.success{background:#d4edda;color:#155724;border:1px solid #c3e6cb;}.test-msg.error{background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;}</style>");
+            sb.Append("<script>function testPrint(queueName,printerName){var btn=event.target;var originalText=btn.textContent;btn.disabled=true;btn.textContent='测试中...';var msgDiv=document.getElementById('test-msg-'+queueName);if(msgDiv){msgDiv.style.display='none';}var url='/printers/'+encodeURIComponent(queueName)+'?test=1&format=json';fetch(url,{method:'GET',headers:{'Accept':'application/json'}}).then(function(response){return response.json();}).then(function(data){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg '+(data.success?'success':'error');msgDiv.textContent=data.message;msgDiv.style.display='block';}if(data.success){setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},5000);}}).catch(function(error){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='测试打印失败：'+error.message;msgDiv.style.display='block';}});}</script>");
             sb.Append("</head><body>");
             sb.Append("<h1>IPP Server 状态</h1>");
-            sb.AppendFormat("<p><strong>监听地址：</strong><code>{0}</code></p>", WebUtility.HtmlEncode(_config.BasePrefix));
+            sb.AppendFormat("<p><strong>监听地址：</strong><code>{0}</code></p>", WebUtility.HtmlEncode(GetDisplayBasePrefix() ?? _config.BasePrefix));
 
             sb.Append("<section><h2>已共享的打印机</h2>");
             if (_config.QueueToPrinter.Count == 0)
@@ -1219,14 +1558,28 @@ namespace IppServer.Host
             }
             else
             {
+                var sampleBase = GetDisplayBasePrefix();
+                if (string.IsNullOrWhiteSpace(sampleBase))
+                {
+                    sampleBase = NormalizeBasePrefix(_config.BasePrefix ?? string.Empty);
+                }
+                if (!string.IsNullOrWhiteSpace(sampleBase) && sampleBase.EndsWith("/", StringComparison.Ordinal))
+                {
+                    sampleBase = sampleBase.TrimEnd('/');
+                }
+
                 sb.Append("<table><thead><tr><th>队列路径</th><th>目标打印机</th><th>客户端 URI 示例</th><th>操作</th></tr></thead><tbody>");
                 foreach (var kvp in _config.QueueToPrinter)
                 {
                     var queue = WebUtility.HtmlEncode(kvp.Key);
                     var printer = WebUtility.HtmlEncode(kvp.Value);
-                    var sample = $"http://&lt;服务器IP&gt;:端口/printers/{queue}";
-                    var testLink = $"{queue}?test=1";
-                    sb.AppendFormat("<tr><td><code>{0}</code></td><td>{1}</td><td><code>{2}</code></td><td><a href=\"{3}\">测试打印</a></td></tr>", queue, printer, sample, WebUtility.HtmlEncode(testLink));
+                    var safeQueue = kvp.Key.Replace("'", "\\'").Replace("\"", "&quot;");
+                    var safePrinter = kvp.Value.Replace("'", "\\'").Replace("\"", "&quot;");
+                    var sample = string.IsNullOrWhiteSpace(sampleBase)
+                        ? BuildPrinterUri(kvp.Key)
+                        : $"{sampleBase}/{WebUtility.HtmlEncode(kvp.Key)}";
+                    sb.AppendFormat("<tr><td><code>{0}</code></td><td>{1}</td><td><code>{2}</code></td><td><button onclick=\"testPrint('{3}','{4}')\">测试打印</button><div id=\"test-msg-{5}\" class=\"test-msg\"></div></td></tr>", 
+                        queue, printer, sample, safeQueue, safePrinter, queue);
                 }
                 sb.Append("</tbody></table>");
             }
@@ -1251,7 +1604,25 @@ namespace IppServer.Host
             sb.Append("<section><h2>客户端连接提示</h2>");
             sb.Append("<ol>");
             sb.Append("<li>在 Windows “添加打印机”向导中选择 <strong>IPP 设备</strong>。</li>");
-            sb.Append("<li>输入 URI：<code>http://&lt;服务器IP&gt;:端口/printers/&lt;队列名称&gt;</code>。</li>");
+            var exampleBase = GetDisplayBasePrefix();
+            if (string.IsNullOrWhiteSpace(exampleBase))
+            {
+                exampleBase = NormalizeBasePrefix(_config.BasePrefix ?? string.Empty);
+            }
+            if (string.IsNullOrWhiteSpace(exampleBase))
+            {
+                var localIps = GetLocalIpAddresses();
+                var port = ExtractPortFromPrefix(_config.BasePrefix);
+                var path = ExtractPathFromPrefix(_config.BasePrefix);
+                var exampleIp = localIps.FirstOrDefault(ip => !ip.StartsWith("169.254.", StringComparison.Ordinal)) ?? localIps.FirstOrDefault() ?? "服务器IP";
+                exampleBase = $"http://{exampleIp}:{port}{path}";
+            }
+            if (exampleBase.EndsWith("/", StringComparison.Ordinal))
+            {
+                exampleBase = exampleBase.TrimEnd('/');
+            }
+            var exampleUri = $"{exampleBase}/&lt;队列名称&gt;";
+            sb.AppendFormat("<li>输入 URI：<code>{0}</code>。</li>", WebUtility.HtmlEncode(exampleUri));
             sb.Append("<li>客户端需安装对应打印机驱动，与服务端保持一致。</li>");
             sb.Append("</ol>");
             sb.Append("</section>");
@@ -1301,13 +1672,608 @@ namespace IppServer.Host
             return false;
         }
 
-        private static void CleanupCompletedJobs(List<CompletedJob> jobList, DateTime now)
+        private string TryPersistJobPayload(int jobId, byte[] data)
         {
-            jobList.RemoveAll(j =>
-                j.JobState == 9 &&
-                j.CompletedTime != DateTime.MaxValue &&
-                j.ProcessingHoldUntil <= now &&
-                (now - j.CompletedTime).TotalSeconds >= CompletedJobRetentionSeconds);
+            if (data == null || data.Length == 0)
+            {
+                return null;
+            }
+            if (data.LongLength > MaxReplayJobSizeBytes)
+            {
+                return null;
+            }
+            try
+            {
+                Directory.CreateDirectory(_jobCacheDirectory);
+                var fileName = $"{DateTime.UtcNow:yyyyMMddHHmmssfff}_{jobId}.ippjob";
+                var path = Path.Combine(_jobCacheDirectory, fileName);
+                File.WriteAllBytes(path, data);
+                return path;
+            }
+            catch (Exception ex)
+            {
+                Log($"保存作业缓存失败：job-id={jobId}, error={ex.Message}");
+                return null;
+            }
+        }
+
+        private void CleanupJobResources(CompletedJob job)
+        {
+            if (job == null)
+            {
+                return;
+            }
+
+            _jobIdToQueue.TryRemove(job.JobId, out _);
+
+            if (!string.IsNullOrEmpty(job.PayloadPath))
+            {
+                try
+                {
+                    if (File.Exists(job.PayloadPath))
+                    {
+                        File.Delete(job.PayloadPath);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log($"删除作业缓存失败：job-id={job.JobId}, error={ex.Message}");
+                }
+            }
+        }
+
+        private bool TryGetJobList(int jobId, out string queueName, out List<CompletedJob> jobList)
+        {
+            jobList = null;
+            queueName = null;
+            
+            if (!_jobIdToQueue.TryGetValue(jobId, out queueName))
+            {
+                return false;
+            }
+            
+            if (!_completedJobs.TryGetValue(queueName, out jobList))
+            {
+                return false;
+            }
+            
+            return true;
+        }
+
+        private (bool Success, string Message) StopJobInternal(int jobId, bool deleteRecord)
+        {
+            if (!TryGetJobList(jobId, out var queueName, out var jobList))
+            {
+                return (false, "未找到指定作业");
+            }
+
+            CompletedJob targetJob = null;
+            var jobListChanged = false;
+            lock (jobList)
+            {
+                targetJob = jobList.FirstOrDefault(j => j.JobId == jobId);
+                if (targetJob == null)
+                {
+                    return (false, "作业记录已不存在");
+                }
+
+                if (!deleteRecord && targetJob.JobState == 9)
+                {
+                    return (false, "作业已完成，无法停止");
+                }
+
+                if (deleteRecord)
+                {
+                    jobList.Remove(targetJob);
+                    _jobIdToQueue.TryRemove(jobId, out _);
+                    jobListChanged = true;
+                }
+                else
+                {
+                    targetJob.JobState = 7; // canceled
+                    targetJob.CompletedTime = DateTime.Now;
+                    targetJob.ErrorMessage = "管理员手动停止作业";
+                    targetJob.ProcessingHoldUntil = DateTime.Now.AddSeconds(CompletedJobVisibleSeconds);
+                    jobListChanged = true;
+                }
+            }
+
+            if (jobListChanged)
+            {
+                PersistJobHistory();
+            }
+
+            if (_jobCancellationTokens.TryGetValue(jobId, out var cts))
+            {
+                cts.Cancel();
+            }
+
+            if (deleteRecord)
+            {
+                CleanupJobResources(targetJob);
+                return (true, "已删除作业记录");
+            }
+
+            return (true, "已发送停止指令");
+        }
+
+        private async Task<(bool Success, string Message)> StopJobAsync(int jobId)
+        {
+            return await Task.FromResult(StopJobInternal(jobId, deleteRecord: false)).ConfigureAwait(false);
+        }
+
+        private async Task<(bool Success, string Message)> DeleteJobAsync(int jobId)
+        {
+            return await Task.FromResult(StopJobInternal(jobId, deleteRecord: true)).ConfigureAwait(false);
+        }
+
+        private async Task<(bool Success, string Message)> ReplayJobAsync(int jobId)
+        {
+            if (!TryGetJobList(jobId, out var queueName, out var jobList))
+            {
+                return (false, "未找到指定作业");
+            }
+
+            CompletedJob targetJob;
+            lock (jobList)
+            {
+                targetJob = jobList.FirstOrDefault(j => j.JobId == jobId);
+                if (targetJob == null)
+                {
+                    return (false, "作业记录已不存在");
+                }
+            }
+
+            if (!targetJob.CanReplay || string.IsNullOrEmpty(targetJob.PayloadPath) || !File.Exists(targetJob.PayloadPath))
+            {
+                return (false, "该作业不支持重打或缓存已过期");
+            }
+
+            byte[] payload;
+            try
+            {
+                payload = await Task.Run(() => File.ReadAllBytes(targetJob.PayloadPath)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                return (false, $"读取作业缓存失败：{ex.Message}");
+            }
+
+            var replayJobId = await StartManualPrintJobAsync(
+                queueName,
+                targetJob.PrinterName,
+                payload,
+                targetJob.JobName ?? "(未指定)",
+                targetJob.UserName ?? "管理员重打",
+                targetJob.DocumentFormat,
+                targetJob.PayloadPath,
+                $"{targetJob.ClientIp} / Web").ConfigureAwait(false);
+
+            return (true, $"已提交重打任务（新作业ID：{replayJobId}）");
+        }
+
+        private async Task<int> StartManualPrintJobAsync(
+            string queueName,
+            string printerName,
+            byte[] documentData,
+            string originalJobName,
+            string userName,
+            string documentFormat,
+            string payloadPath,
+            string clientIp)
+        {
+            if (documentData == null || documentData.Length == 0)
+            {
+                throw new InvalidOperationException("重打数据为空，无法提交打印任务");
+            }
+
+            var queueLock = GetQueueLock(queueName);
+            var lockAcquired = false;
+            CancellationTokenSource timeoutCts = null;
+
+            try
+            {
+                await queueLock.WaitAsync(_cts.Token).ConfigureAwait(false);
+                lockAcquired = true;
+
+                timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                timeoutCts.CancelAfter(PrintJobTimeout);
+
+                var jobId = Interlocked.Increment(ref _nextJobId);
+                var printerUri = BuildPrinterUri(queueName);
+                var job = new CompletedJob
+                {
+                    JobId = jobId,
+                    JobState = 5,
+                    JobUri = printerUri.TrimEnd('/') + $"/{jobId}",
+                    JobName = $"{originalJobName ?? "(未指定)"} (重打)",
+                    UserName = $"{userName ?? "Web管理员"} (重打)",
+                    ClientIp = clientIp ?? "WebAdmin",
+                    QueueName = queueName,
+                    PrinterName = printerName,
+                    DocumentFormat = documentFormat,
+                    DocumentSizeBytes = documentData.LongLength,
+                    CreatedTime = DateTime.Now,
+                    CompletedTime = DateTime.MaxValue,
+                    ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds),
+                    PayloadPath = payloadPath,
+                    CanReplay = !string.IsNullOrEmpty(payloadPath) && File.Exists(payloadPath),
+                    ErrorMessage = string.Empty
+                };
+
+                var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                var jobListChanged = false;
+                lock (jobList)
+                {
+                    jobList.Add(job);
+                    jobListChanged = true;
+                    jobListChanged |= CleanupCompletedJobs(jobList, DateTime.Now);
+                }
+                if (jobListChanged)
+                {
+                    PersistJobHistory();
+                }
+
+                _jobIdToQueue[jobId] = queueName;
+                _jobCancellationTokens[jobId] = timeoutCts;
+
+                var docName = $"ADMIN-REPLAY-{DateTime.Now:yyyyMMddHHmmss}";
+                StartPrintWorker(job, documentData, printerName, docName, queueName, job.ClientIp, queueLock, true, timeoutCts, jobList);
+                return jobId;
+            }
+            catch
+            {
+                timeoutCts?.Dispose();
+                if (lockAcquired)
+                {
+                    queueLock.Release();
+                }
+                throw;
+            }
+        }
+
+        private void StartPrintWorker(
+            CompletedJob job,
+            byte[] documentData,
+            string printerName,
+            string docName,
+            string queueName,
+            string clientIp,
+            SemaphoreSlim queueLock,
+            bool releaseLock,
+            CancellationTokenSource timeoutCts,
+            List<CompletedJob> jobList)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var printStartTime = DateTime.Now;
+                    WindowsPrinterDispatcher.SendToPrinter(printerName, documentData, docName, timeoutCts.Token);
+                    var duration = (DateTime.Now - printStartTime).TotalSeconds;
+
+                    try
+                    {
+                        await Task.Delay(ProcessingStateHoldMilliseconds, timeoutCts.Token).ConfigureAwait(false);
+                    }
+                    catch (TaskCanceledException)
+                    {
+                    }
+
+                    var stateUpdated = false;
+                    lock (jobList)
+                    {
+                        if (job.JobState == 5)
+                        {
+                            job.JobState = 9;
+                            job.CompletedTime = DateTime.Now;
+                            job.ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds);
+                            stateUpdated = true;
+                        }
+                    }
+                    if (stateUpdated)
+                    {
+                        PersistJobHistory();
+                    }
+                    ExtendQueueProcessingHold(queueName);
+
+                    await Task.Delay(TimeSpan.FromSeconds(CompletedJobVisibleSeconds)).ConfigureAwait(false);
+                    var removedByCleanup = false;
+                    lock (jobList)
+                    {
+                        removedByCleanup = CleanupCompletedJobs(jobList, DateTime.Now);
+                    }
+                    if (removedByCleanup)
+                    {
+                        PersistJobHistory();
+                    }
+
+                    Log($"[{clientIp}] 打印任务完成：job-id={job.JobId}, 打印机={printerName}, 耗时={duration:F2} 秒");
+                }
+                catch (OperationCanceledException)
+                {
+                    lock (jobList)
+                    {
+                        job.JobState = 7;
+                        job.CompletedTime = DateTime.Now;
+                        job.ErrorMessage = "作业已取消";
+                        job.ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds);
+                    }
+                    PersistJobHistory();
+                    ExtendQueueProcessingHold(queueName);
+                    Log($"[{clientIp}] 打印任务被取消：job-id={job.JobId}");
+                }
+                catch (Exception ex)
+                {
+                    lock (jobList)
+                    {
+                        job.JobState = 6;
+                        job.CompletedTime = DateTime.Now;
+                        job.ErrorMessage = ex.Message;
+                        job.ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds);
+                    }
+                    PersistJobHistory();
+                    ExtendQueueProcessingHold(queueName);
+                    Log($"[{clientIp}] 打印任务失败：job-id={job.JobId}, 错误={ex.Message}");
+                }
+                finally
+                {
+                    _jobCancellationTokens.TryRemove(job.JobId, out _);
+                    timeoutCts?.Dispose();
+                    if (releaseLock)
+                    {
+                        queueLock?.Release();
+                    }
+                }
+            });
+        }
+
+        private string BuildPrinterUri(string queueName)
+        {
+            var prefix = GetDisplayBasePrefix() ?? _config.BasePrefix ?? string.Empty;
+            if (!prefix.EndsWith("/", StringComparison.Ordinal))
+            {
+                prefix += "/";
+            }
+
+            var trimmedQueue = string.IsNullOrWhiteSpace(queueName) ? string.Empty : queueName.Trim().Trim('/');
+            return string.IsNullOrEmpty(trimmedQueue)
+                ? prefix.TrimEnd('/')
+                : $"{prefix.TrimEnd('/')}/{trimmedQueue}";
+        }
+
+        public string DisplayBasePrefix => GetDisplayBasePrefix();
+
+        private string GetDisplayBasePrefix()
+        {
+            string basePrefix;
+            lock (_configLock)
+            {
+                basePrefix = _config.BasePrefix;
+            }
+            return NormalizeBasePrefix(basePrefix);
+        }
+
+        private string NormalizeBasePrefix(string prefix)
+        {
+            if (string.IsNullOrWhiteSpace(prefix))
+            {
+                return prefix;
+            }
+
+            var sanitized = prefix;
+            var containsWildcardPlus = prefix.Contains("://+");
+            var containsWildcardStar = prefix.Contains("://*");
+            var containsWildcardAny = prefix.Contains("://0.0.0.0");
+            if (containsWildcardPlus || containsWildcardStar)
+            {
+                sanitized = sanitized.Replace("://+", "://localhost").Replace("://*", "://localhost");
+            }
+
+            if (!Uri.TryCreate(sanitized, UriKind.Absolute, out var uri))
+            {
+                return prefix;
+            }
+
+            var host = uri.Host;
+            var isWildcardHost = containsWildcardPlus || containsWildcardStar || containsWildcardAny ||
+                                 host == "+" || host == "*" || host == "0.0.0.0";
+
+            if (isWildcardHost)
+            {
+                var localIps = GetLocalIpAddresses();
+                var preferred = localIps.FirstOrDefault(ip => !ip.StartsWith("169.254.", StringComparison.Ordinal));
+                host = preferred ?? localIps.FirstOrDefault() ?? "127.0.0.1";
+            }
+
+            var builder = new UriBuilder(uri)
+            {
+                Host = host
+            };
+
+            var normalized = builder.Uri.ToString();
+            if (!normalized.EndsWith("/", StringComparison.Ordinal))
+            {
+                normalized += "/";
+            }
+            return normalized;
+        }
+
+        private void LoadJobHistory()
+        {
+            try
+            {
+                if (!File.Exists(_jobHistoryFile))
+                {
+                    return;
+                }
+
+                using (var stream = File.OpenRead(_jobHistoryFile))
+                {
+                    if (stream.Length == 0)
+                    {
+                        return;
+                    }
+
+                    var serializer = new DataContractJsonSerializer(typeof(List<CompletedJobSnapshot>));
+                    if (!(serializer.ReadObject(stream) is List<CompletedJobSnapshot> snapshots) || snapshots.Count == 0)
+                    {
+                        return;
+                    }
+
+                    var now = DateTime.Now;
+                    var maxId = 0;
+                    foreach (var snapshot in snapshots)
+                    {
+                        if (snapshot == null || snapshot.JobId <= 0)
+                        {
+                            continue;
+                        }
+
+                        var queueName = string.IsNullOrWhiteSpace(snapshot.QueueName) ? "default" : snapshot.QueueName;
+                        var job = new CompletedJob
+                        {
+                            JobId = snapshot.JobId,
+                            JobState = snapshot.JobState,
+                            JobUri = snapshot.JobUri,
+                            JobName = snapshot.JobName,
+                            UserName = snapshot.UserName,
+                            ClientIp = snapshot.ClientIp,
+                            QueueName = queueName,
+                            PrinterName = snapshot.PrinterName,
+                            DocumentFormat = snapshot.DocumentFormat,
+                            DocumentSizeBytes = snapshot.DocumentSizeBytes,
+                            PageCount = snapshot.PageCount,
+                            PayloadPath = snapshot.PayloadPath,
+                            CanReplay = snapshot.CanReplay && !string.IsNullOrEmpty(snapshot.PayloadPath) && File.Exists(snapshot.PayloadPath),
+                            ErrorMessage = snapshot.ErrorMessage,
+                            CompletedTime = snapshot.CompletedTime == default(DateTime) ? DateTime.MaxValue : snapshot.CompletedTime,
+                            CreatedTime = snapshot.CreatedTime == default(DateTime) ? now : snapshot.CreatedTime,
+                            ProcessingHoldUntil = now
+                        };
+
+                        // 使用当前前缀重新构建可访问的 URI，避免显示 localhost/+ 等占位符
+                        if (string.IsNullOrWhiteSpace(job.JobUri) ||
+                            job.JobUri.Contains("://+") ||
+                            job.JobUri.Contains("://*") ||
+                            job.JobUri.Contains("://localhost"))
+                        {
+                            job.JobUri = BuildPrinterUri(queueName).TrimEnd('/') + $"/{job.JobId}";
+                        }
+
+                        var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                        lock (jobList)
+                        {
+                            if (jobList.All(j => j.JobId != job.JobId))
+                            {
+                                jobList.Add(job);
+                            }
+                        }
+
+                        _jobIdToQueue[job.JobId] = queueName;
+                        if (job.JobId > maxId)
+                        {
+                            maxId = job.JobId;
+                        }
+                    }
+
+                    if (maxId >= _nextJobId)
+                    {
+                        _nextJobId = maxId + 1;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"加载历史作业失败：{ex.Message}");
+            }
+        }
+
+        private void PersistJobHistory()
+        {
+            try
+            {
+                var snapshots = new List<CompletedJobSnapshot>();
+                foreach (var kvp in _completedJobs)
+                {
+                    var queueName = kvp.Key;
+                    var jobList = kvp.Value;
+                    lock (jobList)
+                    {
+                        foreach (var job in jobList)
+                        {
+                            snapshots.Add(new CompletedJobSnapshot
+                            {
+                                JobId = job.JobId,
+                                JobState = job.JobState,
+                                JobUri = job.JobUri,
+                                JobName = job.JobName,
+                                UserName = job.UserName,
+                                ClientIp = job.ClientIp,
+                                QueueName = queueName,
+                                PrinterName = job.PrinterName,
+                                DocumentFormat = job.DocumentFormat,
+                                DocumentSizeBytes = job.DocumentSizeBytes,
+                                PageCount = job.PageCount,
+                                PayloadPath = job.PayloadPath,
+                                CanReplay = job.CanReplay,
+                                ErrorMessage = job.ErrorMessage,
+                                CompletedTime = job.CompletedTime,
+                                CreatedTime = job.CreatedTime
+                            });
+                        }
+                    }
+                }
+
+                var serializer = new DataContractJsonSerializer(typeof(List<CompletedJobSnapshot>));
+                using (var ms = new MemoryStream())
+                {
+                    serializer.WriteObject(ms, snapshots);
+                    lock (_jobHistoryLock)
+                    {
+                        File.WriteAllBytes(_jobHistoryFile, ms.ToArray());
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"保存作业历史失败：{ex.Message}");
+            }
+        }
+
+        private bool CleanupCompletedJobs(List<CompletedJob> jobList, DateTime now)
+        {
+            if (jobList == null || jobList.Count <= MaxJobsPerQueue)
+            {
+                return false;
+            }
+
+            var removable = jobList
+                .Where(j => j.JobState != 5)
+                .OrderBy(j =>
+                {
+                    if (j.CompletedTime != DateTime.MaxValue)
+                    {
+                        return j.CompletedTime;
+                    }
+                    return j.CreatedTime;
+                })
+                .ToList();
+
+            var removed = false;
+            foreach (var job in removable)
+            {
+                if (jobList.Count <= MaxJobsPerQueue)
+                {
+                    break;
+                }
+                jobList.Remove(job);
+                _jobIdToQueue.TryRemove(job.JobId, out _);
+                CleanupJobResources(job);
+                removed = true;
+            }
+
+            return removed;
         }
 
         private static string ExtractQueueName(Uri url)
@@ -1356,12 +2322,272 @@ namespace IppServer.Host
 
             _listener.Close();
             _cts.Dispose();
+            lock (_serviceStateLock)
+            {
+                _ippServiceEnabled = false;
+            }
+            NotifyIppServiceStateChanged(false);
             Log("监听已停止。");
+        }
+        
+        /// <summary>
+        /// 重新加载配置（热更新）
+        /// </summary>
+        public void ReloadConfig()
+        {
+            string oldBasePrefix = null;
+            bool needsRestart = false;
+            
+            lock (_configLock)
+            {
+                try
+                {
+                    // 保存旧的 BasePrefix，用于检测是否需要重启
+                    oldBasePrefix = _config?.BasePrefix;
+                    
+                    // 从配置文件重新加载
+                    var settings = Configuration.AppSettingsStore.Load();
+                    var newConfig = ServerConfig.FromUserInput(settings.BasePrefix, settings.PrinterMappings);
+                    
+                    // 检测端口或路径是否改变
+                    if (oldBasePrefix != null && _listener.IsListening)
+                    {
+                        var oldPort = ExtractPortFromPrefix(oldBasePrefix);
+                        var oldPath = ExtractPathFromPrefix(oldBasePrefix);
+                        var newPort = ExtractPortFromPrefix(newConfig.BasePrefix);
+                        var newPath = ExtractPathFromPrefix(newConfig.BasePrefix);
+                        
+                        if (oldPort != newPort || oldPath != newPath)
+                        {
+                            needsRestart = true;
+                            Log($"检测到端口或路径改变（{oldPort}{oldPath} -> {newPort}{newPath}），需要重启服务");
+                        }
+                    }
+                    
+                    // 更新配置
+                    _config = newConfig;
+                    
+                    // 更新AdminWebUI的配置引用
+                    _adminWebUI?.UpdateConfig(_config);
+                    
+                    // 更新mDNS服务发现（如果启用）
+                    if (_enableMdnsDiscovery && _mdnsDiscovery != null)
+                    {
+                        UpdateMdnsDiscovery();
+                    }
+                    
+                    if (needsRestart)
+                    {
+                        // 在后台任务中重启服务，避免阻塞当前请求
+                        _ = Task.Run(() => RestartListenerAsync());
+                    }
+                    else
+                    {
+                        Log("配置已重新加载（热更新）");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Log($"重新加载配置失败：{ex.Message}");
+                }
+            }
+        }
+        
+        /// <summary>
+        /// 重启 HttpListener（用于端口或路径改变时）
+        /// </summary>
+        private async Task RestartListenerAsync()
+        {
+            try
+            {
+                Log("正在重启服务以应用新配置...");
+                
+                // 停止当前的监听循环
+                var oldCts = _cts;
+                oldCts.Cancel();
+                
+                // 停止 HttpListener（这会中断 GetContextAsync，使监听循环退出）
+                if (_listener.IsListening)
+                {
+                    _listener.Stop();
+                }
+                
+                // 等待监听循环结束（最多等待 3 秒）
+                try
+                {
+                    var timeoutTask = Task.Delay(TimeSpan.FromSeconds(3));
+                    var completedTask = await Task.WhenAny(_listenerLoop, timeoutTask).ConfigureAwait(false);
+                    if (completedTask == timeoutTask)
+                    {
+                        Log("警告：监听循环未在预期时间内结束，继续执行重启");
+                    }
+                }
+                catch (Exception)
+                {
+                    // 忽略异常
+                }
+                
+                // 清除旧的 Prefixes 并添加新的
+                _listener.Prefixes.Clear();
+                lock (_configLock)
+                {
+                    _listener.Prefixes.Add(_config.BasePrefix);
+                }
+                
+                // 创建新的 CancellationTokenSource
+                oldCts.Dispose();
+                _cts = new CancellationTokenSource();
+                
+                // 重新启动 HttpListener
+                _listener.Start();
+                
+                // 重新启动监听循环
+                _listenerLoop = Task.Run(() => ListenLoopAsync());
+                
+                // 获取本机IP地址
+                var localIps = GetLocalIpAddresses();
+                var port = ExtractPortFromPrefix(_config.BasePrefix);
+                var path = ExtractPathFromPrefix(_config.BasePrefix);
+                
+                Log("=".PadRight(60, '='));
+                Log("服务已重启，新配置已生效");
+                Log("=".PadRight(60, '='));
+                
+                if (localIps.Count > 0)
+                {
+                    Log($"监听地址（客户端可使用以下任一地址连接）：");
+                    foreach (var ip in localIps)
+                    {
+                        Log($"  • http://{ip}:{port}{path}");
+                        Log($"  • ipp://{ip}:{port}{path}");
+                    }
+                }
+                else
+                {
+                    Log($"监听地址：{GetDisplayBasePrefix() ?? _config.BasePrefix}");
+                }
+                
+                Log("配置已重新加载并生效");
+            }
+            catch (Exception ex)
+            {
+                Log($"重启服务失败：{ex.Message}");
+                Log($"详细错误：{ex}");
+            }
+        }
+        
+        /// <summary>
+        /// 更新mDNS服务发现（根据当前配置）
+        /// </summary>
+        private void UpdateMdnsDiscovery()
+        {
+            try
+            {
+                if (_mdnsDiscovery == null)
+                {
+                    return;
+                }
+                
+                var localIps = GetLocalIpAddresses();
+                var port = ExtractPortFromPrefix(_config.BasePrefix);
+                
+                // 停止并重新启动mDNS服务发现（最简单的方式）
+                _mdnsDiscovery.Stop();
+                
+                // 准备新的打印机服务信息
+                var printerServices = new List<Discovery.MdnsServiceDiscovery.PrinterServiceInfo>();
+                lock (_configLock)
+                {
+                    foreach (var kvp in _config.QueueToPrinter)
+                    {
+                        printerServices.Add(new Discovery.MdnsServiceDiscovery.PrinterServiceInfo
+                        {
+                            ServiceName = $"{kvp.Value} ({kvp.Key})",
+                            QueueName = kvp.Key,
+                            PrinterName = kvp.Value
+                        });
+                    }
+                }
+                
+                // 重新启动
+                if (printerServices.Count > 0)
+                {
+                    _mdnsDiscovery.Start(printerServices, port, Log);
+                    Log($"mDNS服务发现已更新，当前注册 {printerServices.Count} 个打印机服务");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"更新mDNS服务发现失败：{ex.Message}");
+            }
         }
 
         private void Log(string message)
         {
             _logCallback?.Invoke(message);
+            
+            // 存储日志用于WEB界面显示
+            lock (_logsLock)
+            {
+                _logs.Add(new LogEntry
+                {
+                    Timestamp = DateTime.Now,
+                    Message = message
+                });
+                
+                // 限制日志数量，保留最新的
+                if (_logs.Count > MaxLogEntries)
+                {
+                    _logs.RemoveRange(0, _logs.Count - MaxLogEntries);
+                }
+            }
+        }
+        
+        /// <summary>
+        /// 获取所有日志
+        /// </summary>
+        public List<LogEntry> GetLogs()
+        {
+            lock (_logsLock)
+            {
+                return new List<LogEntry>(_logs);
+            }
+        }
+        
+        /// <summary>
+        /// 清除所有日志
+        /// </summary>
+        public void ClearLogs()
+        {
+            lock (_logsLock)
+            {
+                _logs.Clear();
+            }
+        }
+        
+        /// <summary>
+        /// 导出日志为文本
+        /// </summary>
+        public string ExportLogs()
+        {
+            lock (_logsLock)
+            {
+                var sb = new StringBuilder();
+                foreach (var log in _logs)
+                {
+                    sb.AppendLine($"[{log.Timestamp:yyyy-MM-dd HH:mm:ss}] {log.Message}");
+                }
+                return sb.ToString();
+            }
+        }
+        
+        /// <summary>
+        /// 日志条目
+        /// </summary>
+        public sealed class LogEntry
+        {
+            public DateTime Timestamp { get; set; }
+            public string Message { get; set; }
         }
     }
 }

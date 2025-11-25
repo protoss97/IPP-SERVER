@@ -22,6 +22,9 @@ namespace IppServer.Host.Configuration
         [DataMember(Order = 4)]
         public int? LastUsedPort { get; set; }
 
+        [DataMember(Order = 5)]
+        public bool EnableMdnsDiscovery { get; set; } = true; // 默认开启mDNS发现服务
+
         public static AppSettings CreateDefault()
         {
             return new AppSettings();

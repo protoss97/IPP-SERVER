@@ -24,6 +24,7 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Ui\server.ico" />
+    <EmbeddedResource Include="WebUI\logo.png" />
   </ItemGroup>
 </Project>
 

@@ -18,7 +18,7 @@ namespace IppServer.Host.Ui
     internal sealed class MainForm : Form
     {
         private readonly BindingList<string> _installedPrinters = new BindingList<string>();
-        private readonly BindingList<PrinterMapping> _printerMappings;
+        private BindingList<PrinterMapping> _printerMappings;
 
         private readonly TabControl _tabControl = new TabControl();
         private readonly TabPage _configTab = new TabPage("配置");
@@ -40,6 +40,7 @@ namespace IppServer.Host.Ui
         private readonly Button _installServiceButton = new Button();
         private readonly CheckBox _autoStartCheckBox = new CheckBox();
         private readonly CheckBox _runOnBootCheckBox = new CheckBox();
+        private readonly CheckBox _enableMdnsCheckBox = new CheckBox();
         private readonly Label _statusLabel = new Label();
         private readonly RichTextBox _logTextBox = new RichTextBox();
         private readonly Button _clearLogButton = new Button();
@@ -60,6 +61,8 @@ namespace IppServer.Host.Ui
 
         private AppSettings _settings;
         private IppServerHost _host;
+        private System.IO.FileSystemWatcher _configWatcher;
+        private bool _isReloadingConfig;
 
         public MainForm(bool launchedFromAutorun = false)
         {
@@ -83,7 +86,132 @@ namespace IppServer.Host.Ui
             WireEvents();
             LoadInstalledPrinters();
             InitializeOptionStates();
+            InitializeConfigWatcher();
             TryAutoStartServiceOnLaunch();
+        }
+        
+        private void InitializeConfigWatcher()
+        {
+            try
+            {
+                var configPath = System.IO.Path.Combine(System.AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+                var configDir = System.IO.Path.GetDirectoryName(configPath);
+                var configFile = System.IO.Path.GetFileName(configPath);
+                
+                _configWatcher = new System.IO.FileSystemWatcher(configDir, configFile)
+                {
+                    NotifyFilter = System.IO.NotifyFilters.LastWrite | System.IO.NotifyFilters.Size,
+                    EnableRaisingEvents = true
+                };
+                
+                _configWatcher.Changed += (sender, e) =>
+                {
+                    // 延迟一下，避免文件还在写入时读取
+                    System.Threading.Thread.Sleep(100);
+                    
+                    // 确保在UI线程中执行
+                    if (InvokeRequired)
+                    {
+                        Invoke(new System.Action(() => ReloadConfigFromFile()));
+                    }
+                    else
+                    {
+                        ReloadConfigFromFile();
+                    }
+                };
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"初始化配置文件监控失败：{ex.Message}");
+            }
+        }
+        
+        private void ReloadConfigFromFile()
+        {
+            if (_isReloadingConfig)
+            {
+                return; // 避免重复加载
+            }
+            
+            try
+            {
+                _isReloadingConfig = true;
+                
+                var newSettings = AppSettingsStore.Load();
+                
+                // 检查是否有变化
+                if (!AreSettingsEqual(_settings, newSettings))
+                {
+                    _settings = newSettings;
+                    _printerMappings = new BindingList<PrinterMapping>(_settings.PrinterMappings ?? new List<PrinterMapping>());
+                    
+                    // 更新UI
+                    BindData();
+                    LoadNetworkInterfaceOptions();
+                    InitializeOptionStates();
+                    
+                    // 如果服务正在运行，更新状态栏显示
+                    if (_host != null)
+                    {
+                        // 使用_settings.BasePrefix（从配置文件读取的最新值）并规范化显示
+                        // 这样可以确保状态栏显示的是最新的配置，即使_host.DisplayBasePrefix还没有更新
+                        var displayPrefix = NormalizeBasePrefixForDisplay(_settings.BasePrefix);
+                        UpdateStatus(true, displayPrefix);
+                    }
+                    
+                    AppendLog("检测到配置文件已更新，已自动刷新界面");
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"重新加载配置失败：{ex.Message}");
+            }
+            finally
+            {
+                _isReloadingConfig = false;
+            }
+        }
+        
+        private bool AreSettingsEqual(AppSettings s1, AppSettings s2)
+        {
+            if (s1 == null || s2 == null)
+            {
+                return s1 == s2;
+            }
+            
+            if (s1.BasePrefix != s2.BasePrefix)
+            {
+                return false;
+            }
+            
+            if (s1.PrinterMappings == null && s2.PrinterMappings == null)
+            {
+                return true;
+            }
+            
+            if (s1.PrinterMappings == null || s2.PrinterMappings == null)
+            {
+                return false;
+            }
+            
+            if (s1.PrinterMappings.Count != s2.PrinterMappings.Count)
+            {
+                return false;
+            }
+            
+            var mappings1 = s1.PrinterMappings.OrderBy(m => m.QueueName).ThenBy(m => m.PrinterName).ToList();
+            var mappings2 = s2.PrinterMappings.OrderBy(m => m.QueueName).ThenBy(m => m.PrinterName).ToList();
+            
+            for (int i = 0; i < mappings1.Count; i++)
+            {
+                if (mappings1[i].QueueName != mappings2[i].QueueName ||
+                    mappings1[i].PrinterName != mappings2[i].PrinterName)
+                {
+                    return false;
+                }
+            }
+            
+            return true;
         }
 
         private void InitializeLayout()
@@ -369,6 +497,10 @@ namespace IppServer.Host.Ui
             _runOnBootCheckBox.AutoSize = true;
             optionsPanel.Controls.Add(_runOnBootCheckBox);
 
+            _enableMdnsCheckBox.Text = "开启mDNS发现服务";
+            _enableMdnsCheckBox.AutoSize = true;
+            optionsPanel.Controls.Add(_enableMdnsCheckBox);
+
             var buttonsPanel = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -582,8 +714,8 @@ namespace IppServer.Host.Ui
             _refreshPrintersButton.Click += (_, _) => LoadInstalledPrinters();
             _addMappingButton.Click += (_, _) => AddMapping(autoGenerateQueue: false, showNotification: false);
             _removeMappingButton.Click += (_, _) => RemoveMapping();
-            _startButton.Click += (_, _) => StartServer();
-            _stopButton.Click += (_, _) => StopServer();
+            _startButton.Click += (_, _) => StartIppServiceFromUi();
+            _stopButton.Click += (_, _) => StopIppServiceFromUi();
             _saveButton.Click += (_, _) => SaveSettings();
             _installServiceButton.Click += (_, _) => InstallService();
             _installedPrintersListBox.SelectedIndexChanged += (_, _) => SuggestQueueNameFromSelection(force: true);
@@ -607,6 +739,7 @@ namespace IppServer.Host.Ui
             _pathTextBox.TextChanged += (_, _) => UpdateEffectiveUrlPreview();
             _autoStartCheckBox.CheckedChanged += (_, _) => HandleAutoStartCheckChanged();
             _runOnBootCheckBox.CheckedChanged += (_, _) => HandleRunOnBootCheckChanged();
+            _enableMdnsCheckBox.CheckedChanged += (_, _) => HandleEnableMdnsCheckChanged();
         }
 
         private void InitializeOptionStates()
@@ -614,24 +747,31 @@ namespace IppServer.Host.Ui
             _initializingOptions = true;
             _autoStartCheckBox.Checked = _settings.AutoStart;
             _runOnBootCheckBox.Checked = _settings.RunOnBoot;
+            _enableMdnsCheckBox.Checked = _settings.EnableMdnsDiscovery;
             _initializingOptions = false;
             UpdateAutoRunRegistration(_settings.RunOnBoot);
         }
 
         private void TryAutoStartServiceOnLaunch()
         {
-            if (!_settings.AutoStart)
+            if (!EnsureHostStarted())
             {
                 return;
             }
 
-            if (HasValidPrinterMappings(out var error))
+            if (_settings.AutoStart)
             {
-                StartServer();
-            }
-            else
-            {
-                AppendLog($"自动启动已跳过：{error}");
+                if (HasValidPrinterMappings(out var error))
+                {
+                    var result = _host.StartIppService();
+                    AppendLog(result.Message);
+                    var prefix = _host.DisplayBasePrefix ?? _settings.BasePrefix;
+                    UpdateStatus(true, prefix);
+                }
+                else
+                {
+                    AppendLog($"自动启动已跳过：{error}");
+                }
             }
         }
 
@@ -829,81 +969,130 @@ namespace IppServer.Host.Ui
             return candidate;
         }
 
-        private bool StartServer()
+        private void UpdateServiceStatusLabel(bool hostRunning, bool ippRunning, string prefix = null)
+        {
+            if (!hostRunning)
+            {
+                _statusLabel.Text = "状态：未启动";
+                return;
+            }
+
+            var displayPrefix = prefix ?? _host?.DisplayBasePrefix ?? _settings.BasePrefix;
+            _statusLabel.Text = ippRunning
+                ? $"状态：运行中 ({displayPrefix})"
+                : $"状态：IPP 服务已暂停 ({displayPrefix})";
+        }
+
+        private void StartIppServiceFromUi()
+        {
+            if (!EnsureHostStarted())
+            {
+                return;
+            }
+
+            if (!HasValidPrinterMappings(out var validationError))
+            {
+                MessageBox.Show(validationError);
+                return;
+            }
+
+            var result = _host.StartIppService();
+            AppendLog(result.Message);
+            var prefix = _host?.DisplayBasePrefix ?? _settings.BasePrefix;
+            UpdateStatus(true, prefix);
+        }
+
+        private void StopIppServiceFromUi()
+        {
+            if (_host == null)
+            {
+                AppendLog("IPP 服务尚未启动。");
+                return;
+            }
+
+            var result = _host.StopIppService();
+            AppendLog(result.Message);
+            var prefix = _host?.DisplayBasePrefix ?? _settings.BasePrefix;
+            UpdateStatus(true, prefix);
+        }
+
+        private bool EnsureHostStarted()
         {
             if (_host != null)
             {
                 return true;
             }
 
-            if (!HasValidPrinterMappings(out var validationError))
-            {
-                MessageBox.Show(validationError);
-                return false;
-            }
-
             try
             {
-                if (!ValidateListenerSettings())
-                {
-                    return false;
-                }
-
-                // SaveSettings 已经会处理防火墙规则的切换，这里不需要重复处理
                 SaveSettings(showMessage: false);
                 var config = ServerConfig.FromUserInput(_settings.BasePrefix, _settings.PrinterMappings);
-                if (config.QueueToPrinter.Count == 0)
-                {
-                    MessageBox.Show("未找到有效的打印机映射。");
-                    return false;
-                }
-
-                _host = new IppServerHost(config, AppendLog);
+                _host = new IppServerHost(config, AppendLog, _settings.EnableMdnsDiscovery);
+                _host.IppServiceStateChanged += OnIppServiceStateChanged;
                 _host.Start();
-                UpdateStatus(true, config.BasePrefix);
+                var displayPrefix = _host.DisplayBasePrefix ?? config.BasePrefix;
+                UpdateStatus(true, displayPrefix);
+                AppendLog("Web 管理服务已启动。");
                 return true;
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"启动失败：{ex.Message}");
-                _host = null;
-                AppendLog($"启动失败：{ex}");
+                AppendLog($"启动 Web 服务失败：{ex}");
                 return false;
             }
         }
 
         private void StopServer()
         {
-            _host?.Dispose();
-            _host = null;
+            if (_host != null)
+            {
+                _host.IppServiceStateChanged -= OnIppServiceStateChanged;
+                _host.Dispose();
+                _host = null;
+            }
             UpdateStatus(false);
             AppendLog("服务已停止。");
         }
 
-        private void UpdateStatus(bool running, string prefix = null)
+        private void UpdateStatus(bool hostRunning, string prefix = null)
         {
-            _startButton.Enabled = !running;
-            _stopButton.Enabled = running;
-            _interfaceCombo.Enabled = !running;
-            _refreshInterfacesButton.Enabled = !running;
-            _portInput.Enabled = !running;
-            _pathTextBox.Enabled = !running;
-            _installedPrintersListBox.Enabled = !running;
-            _queueNameTextBox.Enabled = !running;
-            _addMappingButton.Enabled = !running;
-            _removeMappingButton.Enabled = !running;
-            _mappingGrid.Enabled = !running;
-            _refreshPrintersButton.Enabled = !running;
+            var ippRunning = hostRunning && (_host?.IsIppServiceEnabled ?? false);
 
-            _statusLabel.Text = running
-                ? $"状态：运行中 ({prefix ?? _settings.BasePrefix})"
-                : "状态：未启动";
+            _startButton.Enabled = !hostRunning || !ippRunning;
+            _stopButton.Enabled = hostRunning && ippRunning;
+            _interfaceCombo.Enabled = !hostRunning;
+            _refreshInterfacesButton.Enabled = !hostRunning;
+            _portInput.Enabled = !hostRunning;
+            _pathTextBox.Enabled = !hostRunning;
+            _installedPrintersListBox.Enabled = !hostRunning;
+            _queueNameTextBox.Enabled = !hostRunning;
+            _addMappingButton.Enabled = !hostRunning;
+            _removeMappingButton.Enabled = !hostRunning;
+            _mappingGrid.Enabled = !hostRunning;
+            _refreshPrintersButton.Enabled = !hostRunning;
+
+            UpdateServiceStatusLabel(hostRunning, ippRunning, prefix);
             UpdateTrayMenuState();
         }
 
         private static void InstallService()
         {
             MessageBox.Show("服务安装功能将在后续版本提供。");
+        }
+
+        private void OnIppServiceStateChanged(bool isRunning)
+        {
+            if (InvokeRequired)
+            {
+                BeginInvoke(new Action<bool>(OnIppServiceStateChanged), isRunning);
+                return;
+            }
+
+            var prefix = _host?.DisplayBasePrefix ?? _settings.BasePrefix;
+            _startButton.Enabled = !isRunning;
+            _stopButton.Enabled = isRunning;
+            UpdateServiceStatusLabel(_host != null, isRunning, prefix);
+            UpdateTrayMenuState();
         }
 
         private void AppendLog(string message)
@@ -1005,15 +1194,79 @@ namespace IppServer.Host.Ui
 
         private static string ExtractPathFromPrefix(string prefix)
         {
-            try
-            {
-                var uri = new Uri(prefix);
-                return uri.AbsolutePath;
-            }
-            catch
+            if (string.IsNullOrEmpty(prefix))
             {
                 return "/printers/";
             }
+            
+            try
+            {
+                // 先尝试使用 Uri 解析（适用于标准 URI）
+                var uri = new Uri(prefix);
+                var path = uri.AbsolutePath;
+                // 确保路径以 / 开头和结尾
+                if (!path.EndsWith("/", StringComparison.Ordinal))
+                {
+                    path += "/";
+                }
+                return path;
+            }
+            catch
+            {
+                // 如果 Uri 解析失败（例如包含 + 或 *），使用正则表达式或字符串操作提取路径
+                // 格式：http://host:port/path/ 或 http://+:port/path/
+                var match = System.Text.RegularExpressions.Regex.Match(prefix, @"https?://[^/]+(/.+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (match.Success)
+                {
+                    var path = match.Groups[1].Value;
+                    // 确保路径以 / 开头和结尾
+                    if (!path.StartsWith("/", StringComparison.Ordinal))
+                    {
+                        path = "/" + path;
+                    }
+                    if (!path.EndsWith("/", StringComparison.Ordinal))
+                    {
+                        path += "/";
+                    }
+                    return path;
+                }
+                
+                // 如果都失败了，返回默认值
+                return "/printers/";
+            }
+        }
+
+        /// <summary>
+        /// 规范化BasePrefix用于显示（将通配符替换为实际IP）
+        /// </summary>
+        private static string NormalizeBasePrefixForDisplay(string prefix)
+        {
+            if (string.IsNullOrWhiteSpace(prefix))
+            {
+                return prefix;
+            }
+
+            var containsWildcardPlus = prefix.Contains("://+");
+            var containsWildcardStar = prefix.Contains("://*");
+            var containsWildcardAny = prefix.Contains("://0.0.0.0");
+            
+            if (!containsWildcardPlus && !containsWildcardStar && !containsWildcardAny)
+            {
+                // 没有通配符，直接返回
+                return prefix;
+            }
+
+            // 提取端口和路径
+            var port = ExtractPortFromPrefix(prefix);
+            var path = ExtractPathFromPrefix(prefix);
+            
+            // 获取本地IP地址
+            var localIps = GetLocalIpAddresses();
+            var preferred = localIps.FirstOrDefault(ip => !ip.StartsWith("169.254.", StringComparison.Ordinal));
+            var host = preferred ?? localIps.FirstOrDefault() ?? "127.0.0.1";
+            
+            // 构建新的URI
+            return $"http://{host}:{port}{path}";
         }
 
         private static List<string> GetLocalIpAddresses()
@@ -1021,14 +1274,39 @@ namespace IppServer.Host.Ui
             var ips = new List<string>();
             try
             {
-                var hostName = Dns.GetHostName();
-                var hostEntry = Dns.GetHostEntry(hostName);
-
-                foreach (var ip in hostEntry.AddressList)
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
                 {
-                    if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                    if (ni.OperationalStatus != OperationalStatus.Up)
                     {
-                        ips.Add(ip.ToString());
+                        continue;
+                    }
+
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                    {
+                        continue;
+                    }
+
+                    foreach (var unicast in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        var address = unicast.Address;
+                        if (address.AddressFamily != AddressFamily.InterNetwork)
+                        {
+                            continue;
+                        }
+
+                        if (IPAddress.IsLoopback(address))
+                        {
+                            continue;
+                        }
+
+                        var text = address.ToString();
+                        if (text.StartsWith("169.254.", StringComparison.Ordinal))
+                        {
+                            continue;
+                        }
+
+                        ips.Add(text);
                     }
                 }
             }
@@ -1037,7 +1315,31 @@ namespace IppServer.Host.Ui
                 // ignored
             }
 
-            return ips;
+            if (ips.Count == 0)
+            {
+                try
+                {
+                    var hostEntry = Dns.GetHostEntry(Dns.GetHostName());
+                    foreach (var ip in hostEntry.AddressList)
+                    {
+                        if (ip.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(ip))
+                        {
+                            ips.Add(ip.ToString());
+                        }
+                    }
+                }
+                catch
+                {
+                    // ignored
+                }
+            }
+
+            if (ips.Count == 0)
+            {
+                ips.Add("127.0.0.1");
+            }
+
+            return ips.Distinct().ToList();
         }
 
         private static bool IsPortAvailable(string hostValue, int port)
@@ -1118,6 +1420,18 @@ namespace IppServer.Host.Ui
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // 如果IPP服务仍在运行，则不允许直接退出
+            if (_host != null && (_host.IsIppServiceEnabled))
+            {
+                var result = MessageBox.Show(
+                    "IPP 服务当前仍在运行。\r\n为了避免中断客户端打印，请先在界面中停止服务，然后再退出程序。",
+                    "无法退出",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                e.Cancel = true;
+                return;
+            }
+
             StopServer();
             _trayIcon?.Dispose();
             base.OnFormClosing(e);
@@ -1127,6 +1441,7 @@ namespace IppServer.Host.Ui
         {
             if (disposing)
             {
+                _configWatcher?.Dispose();
                 _trayIcon?.Dispose();
                 _appIcon?.Dispose();
             }
@@ -1145,7 +1460,7 @@ namespace IppServer.Host.Ui
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            if (_launchedFromAutorun)
+            if (_launchedFromAutorun || _settings.AutoStart)
             {
                 HideToTray(silent: true);
             }
@@ -1170,6 +1485,16 @@ namespace IppServer.Host.Ui
             _settings.RunOnBoot = _runOnBootCheckBox.Checked;
             PersistSettingsSilently();
             UpdateAutoRunRegistration(_settings.RunOnBoot);
+        }
+
+        private void HandleEnableMdnsCheckChanged()
+        {
+            if (_initializingOptions || _settings == null)
+            {
+                return;
+            }
+            _settings.EnableMdnsDiscovery = _enableMdnsCheckBox.Checked;
+            PersistSettingsSilently();
         }
 
         private void PersistSettingsSilently()
@@ -1204,8 +1529,8 @@ namespace IppServer.Host.Ui
         {
             _trayMenu = new ContextMenuStrip();
             var showItem = new ToolStripMenuItem("显示主界面", null, (_, _) => ShowMainWindow());
-            _trayStartMenuItem = new ToolStripMenuItem("启动服务", null, (_, _) => StartServer());
-            _trayStopMenuItem = new ToolStripMenuItem("停止服务", null, (_, _) => StopServer());
+            _trayStartMenuItem = new ToolStripMenuItem("启动服务", null, (_, _) => StartIppServiceFromUi());
+            _trayStopMenuItem = new ToolStripMenuItem("停止服务", null, (_, _) => StopIppServiceFromUi());
             var exitItem = new ToolStripMenuItem("退出", null, (_, _) => ExitApplication());
 
             _trayMenu.Items.Add(showItem);
@@ -1232,9 +1557,10 @@ namespace IppServer.Host.Ui
             {
                 return;
             }
-            var running = _host != null;
-            _trayStartMenuItem.Enabled = !running;
-            _trayStopMenuItem.Enabled = running;
+            var hostRunning = _host != null;
+            var ippRunning = hostRunning && (_host?.IsIppServiceEnabled ?? false);
+            _trayStartMenuItem.Enabled = !hostRunning || !ippRunning;
+            _trayStopMenuItem.Enabled = hostRunning && ippRunning;
         }
 
         private void ShowMainWindow()

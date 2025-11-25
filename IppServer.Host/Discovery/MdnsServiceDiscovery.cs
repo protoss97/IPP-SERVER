@@ -289,9 +289,9 @@ namespace IppServer.Host.Discovery
                 registration.FullServiceName = fullServiceName;
                 
                 // 获取主机名（用于adminurl）
-                var hostname = Dns.GetHostName();
+                // 关键修复：优先使用IP地址，确保Windows使用正确的端口格式
                 var localIp = GetLocalIpAddress();
-                var hostnameForUrl = !string.IsNullOrEmpty(localIp) ? localIp : $"{hostname}.local";
+                var hostnameForUrl = !string.IsNullOrEmpty(localIp) ? localIp : "127.0.0.1";
                 
                 // 构建完整的TXT记录（包含所有IPP打印机信息）
                 // dns-sd的TXT记录格式：每个键值对作为独立的字符串，用引号包裹
@@ -384,9 +384,9 @@ namespace IppServer.Host.Discovery
             try
             {
                 // 获取主机名（用于adminurl）
-                var hostname = Dns.GetHostName();
+                // 关键修复：优先使用IP地址，确保Windows使用正确的端口格式
                 var localIp = GetLocalIpAddress();
-                var hostnameForUrl = !string.IsNullOrEmpty(localIp) ? localIp : $"{hostname}.local";
+                var hostnameForUrl = !string.IsNullOrEmpty(localIp) ? localIp : "127.0.0.1";
                 
                 // 构建完整的TXT记录
                 var txtRecord = BuildTxtRecord(registration.PrinterName, registration.QueueName, port, hostnameForUrl);
@@ -496,7 +496,8 @@ namespace IppServer.Host.Discovery
             // txtvers=1 - TXT记录版本号（必需）
             txtParts.Add("txtvers=1");
             
-            // rp=printers/{queueName} - 资源路径（必需）
+            // rp=printers/{queueName} - 资源路径（必需，IPP规范）
+            // 这个路径必须与实际的IPP端点路径匹配
             txtParts.Add($"rp=printers/{queueName}");
             
             // ty={printerName} - 打印机类型/名称（必需）
@@ -504,6 +505,7 @@ namespace IppServer.Host.Discovery
             txtParts.Add($"ty={printerName}");
             
             // pdl=... - 支持的页面描述语言（重要）
+            // 确保包含Windows支持的格式
             txtParts.Add("pdl=image/urf,application/octet-stream,image/pwg-raster");
             
             // product=({printerName}) - 产品型号
@@ -519,8 +521,9 @@ namespace IppServer.Host.Discovery
             // qtotal=1 - 队列总数
             txtParts.Add("qtotal=1");
             
-            // print_wfds=T - Windows打印服务发现支持（重要！）
-            txtParts.Add("print_wfds=T");
+            // 关键修复：移除 print_wfds 字段，避免Windows使用WSD协议
+            // print_wfds=T 会导致Windows创建WSD端口（WSD-xxxxx格式），而不是IPP端口（http://IP:PORT格式）
+            // 我们不添加这个字段，让Windows使用标准的IPP协议
             
             // URF=... - AirPrint/URF格式支持（Windows可能需要）
             txtParts.Add("URF=CP1,IS1,OB10,PQ3-4-5,RS600,W8,V1.4");
@@ -528,35 +531,49 @@ namespace IppServer.Host.Discovery
             // mopria-certified=2.0 - Mopria认证（可选，但有助于兼容性）
             txtParts.Add("mopria-certified=2.0");
             
-            // usb_MFG=... / usb_MDL=... - USB制造商和型号信息
+            // usb_MFG=... / usb_MDL=... - USB制造商和型号信息（Windows用于匹配驱动）
+            // 同时添加MFG和MDL字段（不带usb_前缀），某些系统可能需要这个格式
             var mfg = ExtractManufacturer(printerName);
             var mdl = ExtractModel(printerName);
             if (!string.IsNullOrEmpty(mfg))
             {
                 txtParts.Add($"usb_MFG={mfg}");
+                txtParts.Add($"MFG={mfg}"); // 添加不带前缀的版本
             }
             if (!string.IsNullOrEmpty(mdl))
             {
                 txtParts.Add($"usb_MDL={mdl}");
+                txtParts.Add($"MDL={mdl}"); // 添加不带前缀的版本
             }
             
-            // adminurl=... - 管理URL（使用.local域名格式，与物理打印机一致）
-            // 优先使用.local域名，如果hostname包含IP则使用，否则使用主机名.local
+            // adminurl=... - 管理URL（关键修复：使用IP地址格式，确保Windows使用正确的端口格式）
+            // 优先使用IP地址，这样Windows会使用 http://IP:PORT/printers/queue 格式，而不是WSD格式
             string adminUrlHostname;
-            if (!string.IsNullOrEmpty(hostname) && !hostname.Contains(".") && !System.Net.IPAddress.TryParse(hostname, out _))
+            if (!string.IsNullOrEmpty(hostname) && System.Net.IPAddress.TryParse(hostname, out _))
             {
-                // 如果hostname看起来像主机名（不含点号），使用.local格式
-                adminUrlHostname = $"{hostname}.local";
-            }
-            else if (!string.IsNullOrEmpty(hostname))
-            {
+                // 如果hostname是IP地址，直接使用
                 adminUrlHostname = hostname;
             }
             else
             {
-                var defaultHostname = Dns.GetHostName();
-                adminUrlHostname = $"{defaultHostname}.local";
+                // 否则尝试获取本地IP地址
+                var localIp = GetLocalIpAddress();
+                if (!string.IsNullOrEmpty(localIp))
+                {
+                    adminUrlHostname = localIp;
+                }
+                else if (!string.IsNullOrEmpty(hostname))
+                {
+                    // 如果无法获取IP，使用提供的hostname
+                    adminUrlHostname = hostname;
+                }
+                else
+                {
+                    // 最后回退到localhost
+                    adminUrlHostname = "127.0.0.1";
+                }
             }
+            // 使用IP地址格式的URL，确保Windows使用正确的端口格式
             txtParts.Add($"adminurl=http://{adminUrlHostname}:{port}/printers/{queueName}");
             
             // Color=F - 不支持彩色（默认）
@@ -606,22 +623,48 @@ namespace IppServer.Host.Discovery
         }
         
         /// <summary>
-        /// 从打印机名称中提取制造商
+        /// 从打印机名称中提取制造商（改进版，更准确匹配Windows驱动）
         /// </summary>
         private static string ExtractManufacturer(string printerName)
         {
             if (string.IsNullOrWhiteSpace(printerName))
                 return "Generic";
             
-            // 常见的打印机制造商
-            var manufacturers = new[] { "HP", "Canon", "Epson", "Brother", "Pantum", "Xerox", "Lexmark", "Samsung", "Ricoh", "Konica", "Minolta" };
             var upperName = printerName.ToUpperInvariant();
             
+            // 常见的打印机制造商（按常见程度排序，优先匹配）
+            var manufacturers = new[]
+            {
+                "HP", "Hewlett-Packard", "Hewlett Packard",
+                "Canon",
+                "Epson",
+                "Brother",
+                "Pantum",
+                "Xerox",
+                "Lexmark",
+                "Samsung",
+                "Ricoh",
+                "Konica", "Konica Minolta",
+                "Minolta",
+                "Kyocera",
+                "OKI", "Oki",
+                "Sharp",
+                "Toshiba",
+                "Fuji Xerox",
+                "Dell"
+            };
+            
+            // 优先匹配完整名称
             foreach (var mfg in manufacturers)
             {
                 if (upperName.Contains(mfg.ToUpperInvariant()))
                 {
-                    return mfg;
+                    // 返回标准化的制造商名称（使用最常见的格式）
+                    if (mfg.Contains("Hewlett"))
+                        return "HP";
+                    if (mfg.Contains("Konica"))
+                        return "Konica Minolta";
+                    return mfg.Split(' ')[0]; // 取第一个单词作为标准名称
                 }
             }
             
@@ -636,7 +679,7 @@ namespace IppServer.Host.Discovery
         }
         
         /// <summary>
-        /// 从打印机名称中提取型号
+        /// 从打印机名称中提取型号（改进版，更准确匹配Windows驱动）
         /// </summary>
         private static string ExtractModel(string printerName)
         {
@@ -646,16 +689,37 @@ namespace IppServer.Host.Discovery
             // 尝试提取型号（通常是包含数字的部分）
             var parts = printerName.Split(new[] { ' ', '-', '_', '(', ')' }, StringSplitOptions.RemoveEmptyEntries);
             
-            // 查找包含数字的部分作为型号
+            // 优先查找包含数字的部分作为型号（通常是型号）
             foreach (var part in parts)
             {
                 if (part.Length > 0 && char.IsDigit(part[0]))
+                {
+                    // 提取完整的型号字符串（可能包含字母和数字，如 "HP1018", "LaserJet 1020"）
+                    return part;
+                }
+            }
+            
+            // 如果未找到以数字开头的部分，查找包含数字的部分
+            foreach (var part in parts)
+            {
+                if (part.Length > 0 && part.Any(char.IsDigit))
                 {
                     return part;
                 }
             }
             
-            // 如果未找到数字，使用整个名称
+            // 如果仍未找到，尝试组合多个部分（跳过第一个，因为通常是制造商）
+            if (parts.Length > 1)
+            {
+                var modelParts = parts.Skip(1).Where(p => !string.IsNullOrWhiteSpace(p)).Take(2);
+                var model = string.Join(" ", modelParts);
+                if (!string.IsNullOrWhiteSpace(model))
+                {
+                    return model;
+                }
+            }
+            
+            // 最后回退：使用整个名称
             return printerName;
         }
 

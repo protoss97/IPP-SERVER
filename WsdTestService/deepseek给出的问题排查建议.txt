@@ -1,0 +1,441 @@
+可能的问题和解决方案
+1. SOAP命名空间和协议版本兼容性
+Windows 10 22H2可能对WSD协议版本有更严格的要求。建议统一使用2009版本的命名空间：
+
+csharp
+// 在BuildHelloMessage、BuildProbeMatchMessage等方法中，确保使用一致的命名空间
+private string BuildHelloMessage()
+{
+    // 使用统一的2009版本命名空间
+    return $@"<?xml version=""1.0"" encoding=""utf-8""?>
+<s:Envelope xmlns:s=""http://www.w3.org/2003/05/soap-envelope""
+            xmlns:wsa=""http://www.w3.org/2005/08/addressing""
+            xmlns:wsd=""http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01""
+            xmlns:pws=""http://schemas.microsoft.com/windows/2006/08/wdp/print""
+            xmlns:wsdp=""http://schemas.xmlsoap.org/ws/2006/02/devprof"">
+    <s:Header>
+        <wsa:Action>http://docs.oasis-open.org/ws-dd/ns/discovery/2009/01/Hello</wsa:Action>
+        <wsa:MessageID>urn:uuid:{Guid.NewGuid():D}</wsa:MessageID>
+        <wsa:To>urn:docs-oasis-open-org:ws-dd:ns:discovery:2009:01</wsa:To>
+    </s:Header>
+    <s:Body>
+        <wsd:Hello>
+            <wsa:EndpointReference>
+                <wsa:Address>urn:uuid:{_deviceUuid}</wsa:Address>
+            </wsa:EndpointReference>
+            <wsd:Types>wsdp:Device pws:PrintDeviceType</wsd:Types>
+            <wsd:Scopes>http://schemas.microsoft.com/windows/2006/08/wdp/print</wsd:Scopes>
+            <wsd:XAddrs>http://{_localIp}:{_httpPort}/wsd/device/metadata {_printerUri}</wsd:XAddrs>
+            <wsd:MetadataVersion>1</wsd:MetadataVersion>
+        </wsd:Hello>
+    </s:Body>
+</s:Envelope>";
+}
+2. 网络接口绑定问题
+尝试显式绑定到特定网络接口：
+
+csharp
+public bool Start()
+{
+    if (_isRunning)
+        return true;
+
+    try
+    {
+        _udpClient = new UdpClient();
+        _udpClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        
+        // 显式绑定到本地IP地址
+        IPAddress localIpAddr = IPAddress.Parse(_localIp);
+        var localEndpoint = new IPEndPoint(localIpAddr, WsdPort);
+        _udpClient.Client.Bind(localEndpoint);
+        
+        Console.WriteLine($"[WSD] UDP客户端已绑定到 {localEndpoint}");
+
+        // 其余代码保持不变...
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[WSD] 启动失败: {ex.Message}");
+        Dispose();
+        return false;
+    }
+}
+3. 增强消息验证
+添加更严格的消息验证，确保符合Windows期望的格式：
+
+csharp
+/// <summary>
+/// 检查是否是有效的Probe消息
+/// </summary>
+private bool IsProbeMessage(string message)
+{
+    if (string.IsNullOrEmpty(message))
+        return false;
+
+    var upperMessage = message.ToUpperInvariant();
+    
+    // 更严格的检查条件
+    bool hasProbe = upperMessage.Contains("<WSD:PROBE") || upperMessage.Contains("<D:PROBE") || upperMessage.Contains("PROBE");
+    bool hasDiscoveryNamespace = upperMessage.Contains("HTTP://SCHEMAS.XMLSOAP.ORG/WS/2005/04/DISCOVERY") ||
+                                upperMessage.Contains("HTTP://DOCS.OASIS-OPEN.ORG/WS-DD/NS/DISCOVERY/2009/01");
+    bool hasAction = upperMessage.Contains("PROBE") && upperMessage.Contains("ACTION");
+
+    return hasProbe && hasDiscoveryNamespace && hasAction;
+}
+4. 调试和日志增强
+添加更详细的网络调试信息：
+
+csharp
+private async Task ReceiveLoop()
+{
+    while (_isRunning && !_isDisposed && _udpClient != null)
+    {
+        try
+        {
+            var result = await _udpClient.ReceiveAsync();
+            var message = Encoding.UTF8.GetString(result.Buffer);
+            var remoteEndpoint = result.RemoteEndPoint;
+
+            Console.WriteLine($"[WSD] 收到来自 {remoteEndpoint} 的消息（{result.Buffer.Length} 字节）");
+            Console.WriteLine($"[WSD] 消息前200字符: {message.Substring(0, Math.Min(200, message.Length))}");
+            
+            // 记录完整消息到文件用于调试
+            LogMessageToFile($"Received_from_{remoteEndpoint}.txt", message);
+
+            // 原有的消息处理逻辑...
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[WSD] 接收错误: {ex.Message}");
+        }
+    }
+}
+
+private void LogMessageToFile(string filename, string content)
+{
+    try
+    {
+        string logDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WSDLogs");
+        Directory.CreateDirectory(logDir);
+        string filePath = Path.Combine(logDir, filename);
+        File.WriteAllText(filePath, content);
+        Console.WriteLine($"[WSD] 消息已保存到: {filePath}");
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[WSD] 保存消息失败: {ex.Message}");
+    }
+}
+5. Windows客户端配置检查
+在Windows 10客户端上，确保以下服务正在运行：
+
+Function Discovery Resource Publication 服务
+
+SSDP Discovery 服务
+
+UPnP Device Host 服务
+
+可以通过命令提示符(管理员)运行：
+
+cmd
+sc query FDResPub
+sc query SSDPSRV
+sc query upnphost
+如果这些服务没有运行，启动它们：
+
+cmd
+net start FDResPub
+net start SSDPSRV  
+net start upnphost
+6. 强制刷新Windows发现缓存
+在客户端上执行以下命令清除发现缓存：
+
+cmd
+# 以管理员身份运行
+net stop fdrespub
+net start fdrespub
+ipconfig /flushdns
+7. 使用Wireshark进行协议级调试
+建议在客户端和服务器端同时运行Wireshark，过滤UDP端口3702，检查：
+
+Hello消息是否被正确多播
+
+Probe请求是否从Windows发出
+
+ProbeMatch响应是否返回且格式正确
+
+建议的测试步骤
+首先运行增强的日志版本，检查是否收到Windows的Probe请求
+
+如果收到Probe请求，检查响应消息的格式是否正确
+
+使用Wireshark验证网络层面的通信
+
+确保Windows相关服务正在运行
+
+请尝试这些修改，特别关注SOAP消息格式和网络绑定部分。Windows 10 22H2对WSD协议的兼容性要求可能比早期版本更严格。
+
+WsdMetadataService.cs
+CS 15.1KB
+基于您提供的 WsdMetadataService.cs 文件，我发现了几个可能影响 Windows 10 22H2 系统发现打印机的问题。以下是分析和改进建议：
+
+主要问题分析
+1. Metadata XML 格式不一致
+您有两个不同的 BuildDeviceMetadataXml 方法，其中一个被注释掉了。这会导致返回的元数据格式不统一。
+
+2. 命名空间使用混乱
+代码中混合使用了不同版本的命名空间，这可能导致 Windows 解析失败。
+
+3. 缺少关键端点信息
+Windows 期望在元数据中找到具体的打印服务端点。
+
+修复方案
+1. 统一 Metadata XML 格式
+csharp
+/// <summary>
+/// 构建设备描述XML文档（统一格式）
+/// </summary>
+private string BuildDeviceMetadataXml(bool includeXmlDeclaration = true)
+{
+    var metadataUrl = $"http://{_localIp}:{_httpPort}/wsd/device/metadata";
+    var ippUri = _printerUri.Replace("http://", "ipp://").Replace("https://", "ipp://");
+
+    var xmlDeclaration = includeXmlDeclaration ? @"<?xml version=""1.0"" encoding=""utf-8""?>" + Environment.NewLine : "";
+    
+    return $@"{xmlDeclaration}<wsx:Metadata xmlns:wsx=""http://schemas.xmlsoap.org/ws/2004/09/mex"">
+    <wsx:MetadataSection Dialect=""http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisDevice"">
+        <wsdp:ThisDevice xmlns:wsdp=""http://schemas.xmlsoap.org/ws/2006/02/devprof"">
+            <prn:DefaultName xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">{_printerName}</prn:DefaultName>
+            <prn:Location xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">网络打印机</prn:Location>
+            <prn:FriendlyName xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">{_printerName}</prn:FriendlyName>
+            <prn:FirmwareVersion xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">1.0</prn:FirmwareVersion>
+            <prn:SerialNumber xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">TEST-001</prn:SerialNumber>
+        </wsdp:ThisDevice>
+    </wsx:MetadataSection>
+    
+    <wsx:MetadataSection Dialect=""http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisModel"">
+        <wsdp:ThisModel xmlns:wsdp=""http://schemas.xmlsoap.org/ws/2006/02/devprof"">
+            <prn:Manufacturer xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">IPP Server</prn:Manufacturer>
+            <prn:ManufacturerUrl xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">http://ipp-server.local</prn:ManufacturerUrl>
+            <prn:ModelName xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">{_printerName}</prn:ModelName>
+            <prn:ModelNumber xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">1.0</prn:ModelNumber>
+            <prn:ModelUrl xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">{metadataUrl}</prn:ModelUrl>
+            <prn:PresentationUrl xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">http://{_localIp}:{_httpPort}/</prn:PresentationUrl>
+        </wsdp:ThisModel>
+    </wsx:MetadataSection>
+    
+    <wsx:MetadataSection Dialect=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">
+        <prn:PrintDevice xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">
+            <prn:DeviceId>{_deviceUuid}</prn:DeviceId>
+            <prn:PrinterUrl>{ippUri}</prn:PrinterUrl>
+            <prn:ConfigurationUrl>http://{_localIp}:{_httpPort}</prn:ConfigurationUrl>
+            <prn:SupportedCapabilities>
+                <prn:ContentTypes>application/pdf,image/jpeg,image/png,application/octet-stream</prn:ContentTypes>
+                <prn:ColorSupported>true</prn:ColorSupported>
+                <prn:DuplexSupported>true</prn:DuplexSupported>
+                <prn:CopiesSupported>true</prn:CopiesSupported>
+                <prn:CollateSupported>true</prn:CollateSupported>
+            </prn:SupportedCapabilities>
+            <prn:DeviceStatus>Online</prn:DeviceStatus>
+            <prn:ConsumableStatus>Ready</prn:ConsumableStatus>
+            <prn:EndpointReference>
+                <wsa:Address xmlns:wsa=""http://schemas.xmlsoap.org/ws/2004/08/addressing"">urn:uuid:{_deviceUuid}</wsa:Address>
+            </prn:EndpointReference>
+        </prn:PrintDevice>
+    </wsx:MetadataSection>
+</wsx:Metadata>";
+}
+2. 修复 Metadata Sections 生成
+csharp
+/// <summary>
+/// 构建Metadata Sections（用于SOAP响应）
+/// </summary>
+private string BuildMetadataSections()
+{
+    var metadataUrl = $"http://{_localIp}:{_httpPort}/wsd/device/metadata";
+    var ippUri = _printerUri.Replace("http://", "ipp://").Replace("https://", "ipp://");
+
+    return $@"            <wsx:MetadataSection Dialect=""http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisDevice"">
+                <wsdp:ThisDevice xmlns:wsdp=""http://schemas.xmlsoap.org/ws/2006/02/devprof"">
+                    <prn:DefaultName xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">{_printerName}</prn:DefaultName>
+                    <prn:Location xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">网络打印机</prn:Location>
+                    <prn:FriendlyName xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">{_printerName}</prn:FriendlyName>
+                    <prn:FirmwareVersion xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">1.0</prn:FirmwareVersion>
+                    <prn:SerialNumber xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">TEST-001</prn:SerialNumber>
+                </wsdp:ThisDevice>
+            </wsx:MetadataSection>
+            
+            <wsx:MetadataSection Dialect=""http://schemas.xmlsoap.org/ws/2006/02/devprof/ThisModel"">
+                <wsdp:ThisModel xmlns:wsdp=""http://schemas.xmlsoap.org/ws/2006/02/devprof"">
+                    <prn:Manufacturer xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">IPP Server</prn:Manufacturer>
+                    <prn:ManufacturerUrl xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">http://ipp-server.local</prn:ManufacturerUrl>
+                    <prn:ModelName xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">{_printerName}</prn:ModelName>
+                    <prn:ModelNumber xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">1.0</prn:ModelNumber>
+                    <prn:ModelUrl xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">{metadataUrl}</prn:ModelUrl>
+                    <prn:PresentationUrl xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">http://{_localIp}:{_httpPort}/</prn:PresentationUrl>
+                </wsdp:ThisModel>
+            </wsx:MetadataSection>
+            
+            <wsx:MetadataSection Dialect=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">
+                <prn:PrintDevice xmlns:prn=""http://schemas.microsoft.com/windows/2006/08/wdp/print"">
+                    <prn:DeviceId>{_deviceUuid}</prn:DeviceId>
+                    <prn:PrinterUrl>{ippUri}</prn:PrinterUrl>
+                    <prn:ConfigurationUrl>http://{_localIp}:{_httpPort}</prn:ConfigurationUrl>
+                    <prn:SupportedCapabilities>
+                        <prn:ContentTypes>application/pdf,image/jpeg,image/png,application/octet-stream</prn:ContentTypes>
+                        <prn:ColorSupported>true</prn:ColorSupported>
+                        <prn:DuplexSupported>true</prn:DuplexSupported>
+                        <prn:CopiesSupported>true</prn:CopiesSupported>
+                        <prn:CollateSupported>true</prn:CollateSupported>
+                    </prn:SupportedCapabilities>
+                    <prn:DeviceStatus>Online</prn:DeviceStatus>
+                    <prn:ConsumableStatus>Ready</prn:ConsumableStatus>
+                    <prn:EndpointReference>
+                        <wsa:Address xmlns:wsa=""http://schemas.xmlsoap.org/ws/2004/08/addressing"">urn:uuid:{_deviceUuid}</wsa:Address>
+                    </prn:EndpointReference>
+                </prn:PrintDevice>
+            </wsx:MetadataSection>";
+}
+3. 增强请求处理逻辑
+csharp
+/// <summary>
+/// 处理HTTP请求
+/// </summary>
+public async Task HandleRequestAsync(HttpListenerRequest request, HttpListenerResponse response)
+{
+    try
+    {
+        var path = request.Url.AbsolutePath.ToLowerInvariant();
+        var method = request.HttpMethod.ToUpperInvariant();
+
+        Console.WriteLine($"[HTTP] {method} {path} 来自 {request.RemoteEndPoint?.Address}");
+        Console.WriteLine($"[HTTP] User-Agent: {request.Headers["User-Agent"]}");
+        Console.WriteLine($"[HTTP] Content-Type: {request.ContentType}");
+
+        // 处理MetadataExchange请求
+        if (method == "POST")
+        {
+            if (IsMetadataExchangeRequest(path, request.ContentType))
+            {
+                await HandleMetadataExchangeAsync(request, response).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        // 处理GET请求（设备描述文档）
+        if (method == "GET")
+        {
+            if (IsMetadataRequest(path))
+            {
+                await HandleGetMetadataAsync(request, response).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        // 返回404
+        Console.WriteLine($"[HTTP] 404 - 未找到路径: {path}");
+        response.StatusCode = 404;
+        response.ContentType = "text/plain";
+        var notFoundBytes = Encoding.UTF8.GetBytes("Not Found");
+        await response.OutputStream.WriteAsync(notFoundBytes, 0, notFoundBytes.Length).ConfigureAwait(false);
+        response.Close();
+    }
+    catch (Exception ex)
+    {
+        Console.WriteLine($"[HTTP] 处理请求时发生错误: {ex.Message}");
+        Console.WriteLine($"[HTTP] 堆栈跟踪: {ex.StackTrace}");
+        try
+        {
+            response.StatusCode = 500;
+            response.Close();
+        }
+        catch { }
+    }
+}
+
+/// <summary>
+/// 检查是否是MetadataExchange请求
+/// </summary>
+private bool IsMetadataExchangeRequest(string path, string contentType)
+{
+    var upperPath = path.ToUpperInvariant();
+    bool isMetadataPath = upperPath.IndexOf("METADATA", StringComparison.Ordinal) >= 0 || 
+                         upperPath.IndexOf("METADATABROKER", StringComparison.Ordinal) >= 0 ||
+                         path == "/metadatabroker" || path == "/wsd/metadata" || path == "/wsd/device/metadata";
+    
+    bool isSoapContent = !string.IsNullOrEmpty(contentType) && 
+                        (contentType.IndexOf("soap", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         contentType.IndexOf("xml", StringComparison.OrdinalIgnoreCase) >= 0);
+
+    return isMetadataPath || isSoapContent;
+}
+
+/// <summary>
+/// 检查是否是Metadata请求
+/// </summary>
+private bool IsMetadataRequest(string path)
+{
+    var upperPath = path.ToUpperInvariant();
+    return path == "/" || 
+           path == "/metadatabroker" ||
+           path == "/wsd/metadata" ||
+           path == "/wsd/device/metadata" || 
+           upperPath.IndexOf("METADATA", StringComparison.Ordinal) >= 0 ||
+           upperPath.IndexOf("WSD", StringComparison.Ordinal) >= 0;
+}
+4. 改进 SOAP 响应格式
+csharp
+/// <summary>
+/// 构建MetadataExchange SOAP响应
+/// </summary>
+private string BuildMetadataExchangeResponse(string relatesToMessageId)
+{
+    var messageId = $"urn:uuid:{Guid.NewGuid():D}";
+    
+    // 确保RelatesTo使用正确的格式
+    if (!string.IsNullOrEmpty(relatesToMessageId) && 
+        !relatesToMessageId.StartsWith("urn:", StringComparison.OrdinalIgnoreCase))
+    {
+        if (relatesToMessageId.StartsWith("uuid:", StringComparison.OrdinalIgnoreCase))
+        {
+            relatesToMessageId = "urn:" + relatesToMessageId;
+        }
+        else
+        {
+            relatesToMessageId = "urn:uuid:" + relatesToMessageId;
+        }
+    }
+
+    var metadataSections = BuildMetadataSections();
+
+    return $@"<?xml version=""1.0"" encoding=""utf-8""?>
+<s:Envelope xmlns:s=""http://www.w3.org/2003/05/soap-envelope""
+            xmlns:wsa=""http://www.w3.org/2005/08/addressing""
+            xmlns:wsx=""http://schemas.xmlsoap.org/ws/2004/09/mex"">
+    <s:Header>
+        <wsa:Action>http://schemas.xmlsoap.org/ws/2004/09/transfer/GetResponse</wsa:Action>
+        <wsa:MessageID>{messageId}</wsa:MessageID>
+        <wsa:To>http://www.w3.org/2005/08/addressing/anonymous</wsa:To>
+        <wsa:RelatesTo>{relatesToMessageId}</wsa:RelatesTo>
+    </s:Header>
+    <s:Body>
+        <wsx:Metadata>
+{metadataSections}
+        </wsx:Metadata>
+    </s:Body>
+</s:Envelope>";
+}
+关键改进点
+统一 XML 格式：确保 GET 和 POST 请求返回一致的元数据格式
+
+修复命名空间：明确指定每个元素的命名空间，避免解析歧义
+
+增强端点信息：确保包含完整的打印服务端点引用
+
+改进请求检测：更准确地识别 Windows 发送的元数据请求
+
+增强日志：记录更多请求细节以便调试
+
+这些修改应该能够解决 Windows 10 22H2 系统在获取设备元数据时可能遇到的问题。
+
