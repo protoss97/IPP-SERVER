@@ -41,7 +41,11 @@ namespace IppServer.Host.Configuration
 
             using (var stream = new MemoryStream())
             {
-                Serializer.WriteObject(stream, settings);
+                using (var writer = JsonReaderWriterFactory.CreateJsonWriter(stream, Encoding.UTF8, ownsStream: false, indent: true))
+                {
+                    Serializer.WriteObject(writer, settings);
+                    writer.Flush();
+                }
                 var json = Encoding.UTF8.GetString(stream.ToArray());
                 File.WriteAllText(path, json);
             }

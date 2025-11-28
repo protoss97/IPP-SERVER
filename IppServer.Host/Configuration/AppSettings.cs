@@ -25,6 +25,12 @@ namespace IppServer.Host.Configuration
         [DataMember(Order = 5)]
         public bool EnableMdnsDiscovery { get; set; } = true; // 默认开启mDNS发现服务
 
+        [DataMember(Order = 6)]
+        public bool EnableTcp9100Service { get; set; }
+
+        [DataMember(Order = 7)]
+        public List<TcpPrinterTask> TcpPrinterTasks { get; set; } = new List<TcpPrinterTask>();
+
         public static AppSettings CreateDefault()
         {
             return new AppSettings();

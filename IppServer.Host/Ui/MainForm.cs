@@ -9,7 +9,10 @@ using System.Net.Sockets;
 using System.Net.NetworkInformation;
 using System.Text;
 using System.Windows.Forms;
+using System.Management;
+using System.Runtime.InteropServices;
 using IppServer.Host.Configuration;
+using IppServer.Host.TcpRaw;
 using Microsoft.Win32;
 using System.Reflection;
 
@@ -21,7 +24,8 @@ namespace IppServer.Host.Ui
         private BindingList<PrinterMapping> _printerMappings;
 
         private readonly TabControl _tabControl = new TabControl();
-        private readonly TabPage _configTab = new TabPage("配置");
+        private readonly TabPage _configTab = new TabPage("IPP打印服务");
+        private readonly TabPage _tcpTab = new TabPage("TCP端口服务");
         private readonly TabPage _logTab = new TabPage("运行日志");
         private readonly ComboBox _interfaceCombo = new ComboBox();
         private readonly Button _refreshInterfacesButton = new Button();
@@ -34,6 +38,13 @@ namespace IppServer.Host.Ui
         private readonly Button _addMappingButton = new Button();
         private readonly Button _removeMappingButton = new Button();
         private readonly DataGridView _mappingGrid = new DataGridView();
+        private readonly DataGridView _tcpTaskGrid = new DataGridView();
+        private readonly Button _tcpAddButton = new Button();
+        private readonly Button _tcpRemoveButton = new Button();
+        private readonly Button _tcpStartButton = new Button();
+        private readonly Button _tcpStopButton = new Button();
+        private readonly CheckBox _enableTcpServiceCheckBox = new CheckBox();
+        private readonly Label _tcpStatusLabel = new Label();
         private readonly Button _startButton = new Button();
         private readonly Button _stopButton = new Button();
         private readonly Button _saveButton = new Button();
@@ -42,11 +53,14 @@ namespace IppServer.Host.Ui
         private readonly CheckBox _runOnBootCheckBox = new CheckBox();
         private readonly CheckBox _enableMdnsCheckBox = new CheckBox();
         private readonly Label _statusLabel = new Label();
+        private readonly Label _sharedStatusLabel = new Label();
         private readonly RichTextBox _logTextBox = new RichTextBox();
         private readonly Button _clearLogButton = new Button();
         private readonly BindingList<InterfaceOption> _interfaceOptions = new BindingList<InterfaceOption>();
         private bool _isUpdatingNetworkInputs;
         private DataGridViewComboBoxColumn _printerComboColumn;
+        private DataGridViewComboBoxColumn _tcpPrinterComboColumn;
+        private DataGridViewComboBoxColumn _tcpModeComboColumn;
         private bool _queueNameDirty;
         private bool _suppressQueueSuggestion;
         private bool _initializingOptions;
@@ -61,8 +75,13 @@ namespace IppServer.Host.Ui
 
         private AppSettings _settings;
         private IppServerHost _host;
+        private Tcp9100PrintServer _tcpServer;
         private System.IO.FileSystemWatcher _configWatcher;
         private bool _isReloadingConfig;
+        private BindingList<TcpPrinterTask> _tcpTasks;
+        private bool _suppressAutoSave;
+        private readonly HostBasedPrinterDetector _hostPrinterDetector = new HostBasedPrinterDetector();
+        private string _lastTcpPrinterSelection = string.Empty;
 
         public MainForm(bool launchedFromAutorun = false)
         {
@@ -76,7 +95,11 @@ namespace IppServer.Host.Ui
             MaximizeBox = false;
 
             _settings = AppSettingsStore.Load();
-            _printerMappings = new BindingList<PrinterMapping>(_settings.PrinterMappings ?? new List<PrinterMapping>());
+            _suppressAutoSave = true;
+            SetPrinterMappingsList(new BindingList<PrinterMapping>(_settings.PrinterMappings ?? new List<PrinterMapping>()));
+            SetTcpTaskList(new BindingList<TcpPrinterTask>(_settings.TcpPrinterTasks ?? new List<TcpPrinterTask>()));
+            _suppressAutoSave = false;
+            _tcpServer = new Tcp9100PrintServer(AppendLog);
 
             LoadApplicationIcon();
             InitializeLayout();
@@ -136,29 +159,28 @@ namespace IppServer.Host.Ui
             try
             {
                 _isReloadingConfig = true;
-                
+
                 var newSettings = AppSettingsStore.Load();
-                
-                // 检查是否有变化
+
                 if (!AreSettingsEqual(_settings, newSettings))
                 {
-                    _settings = newSettings;
-                    _printerMappings = new BindingList<PrinterMapping>(_settings.PrinterMappings ?? new List<PrinterMapping>());
-                    
-                    // 更新UI
-                    BindData();
-                    LoadNetworkInterfaceOptions();
-                    InitializeOptionStates();
-                    
-                    // 如果服务正在运行，更新状态栏显示
+                    ExecuteWithAutoSaveSuspended(() =>
+                    {
+                        _settings = newSettings;
+                        SetPrinterMappingsList(new BindingList<PrinterMapping>(_settings.PrinterMappings ?? new List<PrinterMapping>()));
+                        SetTcpTaskList(new BindingList<TcpPrinterTask>(_settings.TcpPrinterTasks ?? new List<TcpPrinterTask>()));
+
+                        BindData();
+                        LoadNetworkInterfaceOptions();
+                        InitializeOptionStates();
+                    });
+
                     if (_host != null)
                     {
-                        // 使用_settings.BasePrefix（从配置文件读取的最新值）并规范化显示
-                        // 这样可以确保状态栏显示的是最新的配置，即使_host.DisplayBasePrefix还没有更新
                         var displayPrefix = NormalizeBasePrefixForDisplay(_settings.BasePrefix);
                         UpdateStatus(true, displayPrefix);
                     }
-                    
+
                     AppendLog("检测到配置文件已更新，已自动刷新界面");
                 }
             }
@@ -180,6 +202,11 @@ namespace IppServer.Host.Ui
             }
             
             if (s1.BasePrefix != s2.BasePrefix)
+            {
+                return false;
+            }
+
+            if (s1.EnableTcp9100Service != s2.EnableTcp9100Service)
             {
                 return false;
             }
@@ -211,35 +238,86 @@ namespace IppServer.Host.Ui
                 }
             }
             
+            return AreTcpTasksEqual(s1.TcpPrinterTasks, s2.TcpPrinterTasks);
+        }
+
+        private static bool AreTcpTasksEqual(List<TcpPrinterTask> first, List<TcpPrinterTask> second)
+        {
+            if ((first == null || first.Count == 0) && (second == null || second.Count == 0))
+            {
+                return true;
+            }
+
+            if (first == null || second == null)
+            {
+                return false;
+            }
+
+            if (first.Count != second.Count)
+            {
+                return false;
+            }
+
+            var ordered1 = first.OrderBy(t => t.Port)
+                .ThenBy(t => t.PrinterName ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(t => t.PrintMode ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var ordered2 = second.OrderBy(t => t.Port)
+                .ThenBy(t => t.PrinterName ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(t => t.PrintMode ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            for (int i = 0; i < ordered1.Count; i++)
+            {
+                if (!string.Equals(ordered1[i].PrinterName, ordered2[i].PrinterName, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(ordered1[i].PrintMode, ordered2[i].PrintMode, StringComparison.OrdinalIgnoreCase) ||
+                    ordered1[i].Port != ordered2[i].Port)
+                {
+                    return false;
+                }
+            }
+
             return true;
         }
 
         private void InitializeLayout()
         {
+            var rootLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                RowCount = 2,
+                Padding = new Padding(0),
+                BackColor = System.Drawing.Color.White
+            };
+            rootLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+
             _tabControl.Dock = DockStyle.Fill;
-            Controls.Add(_tabControl);
+            rootLayout.Controls.Add(_tabControl, 0, 0);
+            rootLayout.Controls.Add(CreateSharedStatusPanel(), 0, 1);
+            Controls.Add(rootLayout);
 
             var mainLayout = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
-                RowCount = 4,
+                RowCount = 3,
                 Padding = new Padding(12),
                 BackColor = System.Drawing.Color.White
             };
             mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 190));
             mainLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
-            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 18));
 
             mainLayout.Controls.Add(CreateListenerGroup(), 0, 0);
             mainLayout.Controls.Add(CreateSharingGroup(), 0, 1);
             mainLayout.Controls.Add(CreateActionsPanel(), 0, 2);
-            mainLayout.Controls.Add(CreateStatusPanel(), 0, 3);
 
             _configTab.Padding = new Padding(3);
             _configTab.Controls.Add(mainLayout);
             _tabControl.TabPages.Add(_configTab);
 
+            InitializeTcpTab();
             InitializeLogTab();
         }
 
@@ -525,44 +603,29 @@ namespace IppServer.Host.Ui
             return layout;
         }
 
-        private Control CreateStatusPanel()
+        private Control CreateSharedStatusPanel()
         {
-            var container = new Panel
+            var panel = new Panel
             {
                 Dock = DockStyle.Fill,
-                Margin = new Padding(0),
-                Padding = new Padding(0)
+                Padding = new Padding(12, 2, 12, 2),
+                BackColor = Color.FromArgb(245, 245, 245)
             };
 
-            var separator = new Panel
-            {
-                Dock = DockStyle.Top,
-                Height = 1,
-                Margin = new Padding(0),
-                BackColor = Color.FromArgb(210, 210, 210)
-            };
-
-            var statusPanel = new Panel
-            {
-                Dock = DockStyle.Fill,
-                Margin = new Padding(0),
-                Padding = new Padding(10, 0, 10, 0),
-                BackColor = Color.FromArgb(245, 245, 245),
-                BorderStyle = BorderStyle.None
-            };
-
+            _sharedStatusLabel.Dock = DockStyle.Fill;
+            _sharedStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
+            _sharedStatusLabel.Font = new Font(Font, FontStyle.Bold);
+            panel.Controls.Add(_sharedStatusLabel);
             _statusLabel.AutoSize = false;
             _statusLabel.Dock = DockStyle.Fill;
-            _statusLabel.Text = "状态：未启动";
-            _statusLabel.Font = new Font(Font, FontStyle.Bold);
-            _statusLabel.Margin = new Padding(0);
-            _statusLabel.TextAlign = ContentAlignment.MiddleLeft;
+            _statusLabel.Text = "IPP 服务：未启动";
+            _tcpStatusLabel.AutoSize = false;
+            _tcpStatusLabel.Dock = DockStyle.Fill;
+            _tcpStatusLabel.Text = "TCP 服务：未启动";
 
-            statusPanel.Controls.Add(_statusLabel);
-            container.Controls.Add(statusPanel);
-            container.Controls.Add(separator);
+            UpdateSharedStatusLabelText();
 
-            return container;
+            return panel;
         }
 
         private void InitializeLogTab()
@@ -599,11 +662,179 @@ namespace IppServer.Host.Ui
             _tabControl.TabPages.Add(_logTab);
         }
 
+        private void InitializeTcpTab()
+        {
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                RowCount = 2,
+                ColumnCount = 1,
+                Padding = new Padding(8)
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 90));
+
+            layout.Controls.Add(CreateTcpTaskPanel(), 0, 0);
+            layout.Controls.Add(CreateTcpActionPanel(), 0, 1);
+
+            _tcpTab.Padding = new Padding(3);
+            _tcpTab.Controls.Add(layout);
+            _tabControl.TabPages.Add(_tcpTab);
+        }
+
+        private Control CreateTcpTaskPanel()
+        {
+            var group = new GroupBox
+            {
+                Text = "TCP 打印任务",
+                Dock = DockStyle.Fill
+            };
+
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                RowCount = 2,
+                ColumnCount = 1
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+
+            ConfigureTcpTaskGridColumns();
+            _tcpTaskGrid.Dock = DockStyle.Fill;
+            _tcpTaskGrid.AutoGenerateColumns = false;
+            _tcpTaskGrid.DataSource = _tcpTasks;
+            _tcpTaskGrid.AllowUserToAddRows = false;
+            _tcpTaskGrid.AllowUserToDeleteRows = false;
+            _tcpTaskGrid.RowHeadersVisible = false;
+            _tcpTaskGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            _tcpTaskGrid.RowPostPaint += (_, e) =>
+            {
+                if (e.RowIndex >= 0 && e.RowIndex < _tcpTaskGrid.Rows.Count)
+                {
+                    _tcpTaskGrid.Rows[e.RowIndex].Cells[0].Value = (e.RowIndex + 1).ToString();
+                }
+            };
+
+            layout.Controls.Add(_tcpTaskGrid, 0, 0);
+
+            var buttonPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight
+            };
+
+            _tcpAddButton.Text = "添加";
+            _tcpRemoveButton.Text = "删除";
+            buttonPanel.Controls.Add(_tcpAddButton);
+            buttonPanel.Controls.Add(_tcpRemoveButton);
+
+            layout.Controls.Add(buttonPanel, 0, 1);
+
+            group.Controls.Add(layout);
+            return group;
+        }
+
+        private void ConfigureTcpTaskGridColumns()
+        {
+            if (_tcpTaskGrid.Columns.Count > 0)
+            {
+                return;
+            }
+
+            var indexColumn = new DataGridViewTextBoxColumn
+            {
+                HeaderText = "序号",
+                Width = 60,
+                ReadOnly = true,
+                ValueType = typeof(string),
+                SortMode = DataGridViewColumnSortMode.NotSortable
+            };
+            _tcpTaskGrid.Columns.Add(indexColumn);
+
+            _tcpPrinterComboColumn = new DataGridViewComboBoxColumn
+            {
+                HeaderText = "打印机名称",
+                DataPropertyName = nameof(TcpPrinterTask.PrinterName),
+                DataSource = _installedPrinters,
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+                DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton,
+                FlatStyle = FlatStyle.Standard
+            };
+            _tcpTaskGrid.Columns.Add(_tcpPrinterComboColumn);
+
+            var portColumn = new DataGridViewTextBoxColumn
+            {
+                HeaderText = "端口",
+                DataPropertyName = nameof(TcpPrinterTask.Port),
+                Width = 80
+            };
+            _tcpTaskGrid.Columns.Add(portColumn);
+
+            _tcpModeComboColumn = new DataGridViewComboBoxColumn
+            {
+                HeaderText = "打印模式",
+                DataPropertyName = nameof(TcpPrinterTask.PrintMode),
+                DataSource = new[] { "自动", "RAW", "XPS" },
+                Width = 120,
+                DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton,
+                FlatStyle = FlatStyle.Standard
+            };
+            _tcpTaskGrid.Columns.Add(_tcpModeComboColumn);
+        }
+
+        private Control CreateTcpActionPanel()
+        {
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2
+            };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
+
+            var optionPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.TopDown
+            };
+
+            _enableTcpServiceCheckBox.Text = "开启 TCP 9100 打印服务（随 IPP 服务启动）";
+            _enableTcpServiceCheckBox.AutoSize = true;
+            optionPanel.Controls.Add(_enableTcpServiceCheckBox);
+
+            var buttonPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.RightToLeft
+            };
+
+            _tcpStartButton.Text = "启动 TCP 服务";
+            _tcpStopButton.Text = "停止 TCP 服务";
+            _tcpStopButton.Enabled = false;
+            buttonPanel.Controls.Add(_tcpStopButton);
+            buttonPanel.Controls.Add(_tcpStartButton);
+
+            layout.Controls.Add(optionPanel, 0, 0);
+            layout.Controls.Add(buttonPanel, 1, 0);
+
+            return layout;
+        }
+
         private void BindData()
         {
             ApplyPrefixToInputs(_settings.BasePrefix);
             _installedPrintersListBox.DataSource = _installedPrinters;
             _mappingGrid.DataSource = _printerMappings;
+            _tcpTaskGrid.DataSource = _tcpTasks;
+        }
+
+        private void PersistNetworkSettingsIfReady()
+        {
+            if (_isUpdatingNetworkInputs)
+            {
+                return;
+            }
+            PersistSettingsSilently();
         }
 
         private void ApplyPrefixToInputs(string prefix)
@@ -733,13 +964,48 @@ namespace IppServer.Host.Ui
                 }
                 _queueNameDirty = !string.IsNullOrWhiteSpace(_queueNameTextBox.Text);
             };
-            _interfaceCombo.SelectedIndexChanged += (_, _) => UpdateEffectiveUrlPreview();
+            _interfaceCombo.SelectedIndexChanged += (_, _) =>
+            {
+                UpdateEffectiveUrlPreview();
+                PersistNetworkSettingsIfReady();
+            };
             _refreshInterfacesButton.Click += (_, _) => LoadNetworkInterfaceOptions();
-            _portInput.ValueChanged += (_, _) => UpdateEffectiveUrlPreview();
-            _pathTextBox.TextChanged += (_, _) => UpdateEffectiveUrlPreview();
+            _portInput.ValueChanged += (_, _) =>
+            {
+                UpdateEffectiveUrlPreview();
+                PersistNetworkSettingsIfReady();
+            };
+            _pathTextBox.TextChanged += (_, _) =>
+            {
+                UpdateEffectiveUrlPreview();
+                PersistNetworkSettingsIfReady();
+            };
             _autoStartCheckBox.CheckedChanged += (_, _) => HandleAutoStartCheckChanged();
             _runOnBootCheckBox.CheckedChanged += (_, _) => HandleRunOnBootCheckChanged();
             _enableMdnsCheckBox.CheckedChanged += (_, _) => HandleEnableMdnsCheckChanged();
+            _tcpAddButton.Click += (_, _) => AddTcpTask();
+            _tcpRemoveButton.Click += (_, _) => RemoveTcpTask();
+            _tcpStartButton.Click += (_, _) => StartTcpServiceFromUi();
+            _tcpStopButton.Click += (_, _) => StopTcpServiceFromUi();
+            _enableTcpServiceCheckBox.CheckedChanged += (_, _) => HandleTcpServiceToggleChanged();
+            _tcpTaskGrid.DataError += (_, args) => args.ThrowException = false;
+            _tcpTaskGrid.CurrentCellDirtyStateChanged += (_, _) =>
+            {
+                if (_tcpTaskGrid.IsCurrentCellDirty)
+                {
+                    _tcpTaskGrid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+                }
+            };
+            _tcpTaskGrid.CellValueChanged += (_, e) => HandleTcpTaskCellValueChanged(e);
+            _tcpTaskGrid.CellBeginEdit += (_, e) => HandleTcpTaskCellBeginEdit(e);
+            _mappingGrid.CurrentCellDirtyStateChanged += (_, _) =>
+            {
+                if (_mappingGrid.IsCurrentCellDirty)
+                {
+                    _mappingGrid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+                }
+            };
+            _mappingGrid.CellValueChanged += (_, _) => PersistSettingsSilently();
         }
 
         private void InitializeOptionStates()
@@ -748,8 +1014,10 @@ namespace IppServer.Host.Ui
             _autoStartCheckBox.Checked = _settings.AutoStart;
             _runOnBootCheckBox.Checked = _settings.RunOnBoot;
             _enableMdnsCheckBox.Checked = _settings.EnableMdnsDiscovery;
+            _enableTcpServiceCheckBox.Checked = _settings.EnableTcp9100Service;
             _initializingOptions = false;
             UpdateAutoRunRegistration(_settings.RunOnBoot);
+            UpdateTcpServiceStatus();
         }
 
         private void TryAutoStartServiceOnLaunch()
@@ -767,6 +1035,7 @@ namespace IppServer.Host.Ui
                     AppendLog(result.Message);
                     var prefix = _host.DisplayBasePrefix ?? _settings.BasePrefix;
                     UpdateStatus(true, prefix);
+                    StartTcpServiceIfEnabled();
                 }
                 else
                 {
@@ -778,30 +1047,37 @@ namespace IppServer.Host.Ui
         private void LoadNetworkInterfaceOptions()
         {
             var selectedValue = GetSelectedInterfaceValue();
-
-            _interfaceOptions.Clear();
-            _interfaceOptions.Add(new InterfaceOption("所有网卡 (0.0.0.0)", "+"));
-            _interfaceOptions.Add(new InterfaceOption("本机回环 (127.0.0.1)", "127.0.0.1"));
-
-            foreach (var ip in GetLocalIpAddresses().Distinct().OrderBy(ip => ip))
+            _isUpdatingNetworkInputs = true;
+            try
             {
-                if (_interfaceOptions.All(opt => !string.Equals(opt.Value, ip, StringComparison.OrdinalIgnoreCase)))
+                _interfaceOptions.Clear();
+                _interfaceOptions.Add(new InterfaceOption("所有网卡 (0.0.0.0)", "+"));
+                _interfaceOptions.Add(new InterfaceOption("本机回环 (127.0.0.1)", "127.0.0.1"));
+
+                foreach (var ip in GetLocalIpAddresses().Distinct().OrderBy(ip => ip))
                 {
-                    _interfaceOptions.Add(new InterfaceOption(ip, ip));
+                    if (_interfaceOptions.All(opt => !string.Equals(opt.Value, ip, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        _interfaceOptions.Add(new InterfaceOption(ip, ip));
+                    }
+                }
+
+                _interfaceCombo.DataSource = null;
+                _interfaceCombo.DataSource = _interfaceOptions;
+                _interfaceCombo.DisplayMember = nameof(InterfaceOption.Display);
+
+                if (!string.IsNullOrWhiteSpace(selectedValue))
+                {
+                    SelectInterface(selectedValue);
+                }
+                else
+                {
+                    SelectInterface("+");
                 }
             }
-
-            _interfaceCombo.DataSource = null;
-            _interfaceCombo.DataSource = _interfaceOptions;
-            _interfaceCombo.DisplayMember = nameof(InterfaceOption.Display);
-
-            if (!string.IsNullOrWhiteSpace(selectedValue))
+            finally
             {
-                SelectInterface(selectedValue);
-            }
-            else
-            {
-                SelectInterface("+");
+                _isUpdatingNetworkInputs = false;
             }
 
             UpdateEffectiveUrlPreview();
@@ -809,13 +1085,17 @@ namespace IppServer.Host.Ui
 
         private void RefreshPrinterColumnDataSource()
         {
-            if (_printerComboColumn == null)
+            if (_printerComboColumn != null)
             {
-                return;
+                _printerComboColumn.DataSource = null;
+                _printerComboColumn.DataSource = _installedPrinters;
             }
 
-            _printerComboColumn.DataSource = null;
-            _printerComboColumn.DataSource = _installedPrinters;
+            if (_tcpPrinterComboColumn != null)
+            {
+                _tcpPrinterComboColumn.DataSource = null;
+                _tcpPrinterComboColumn.DataSource = _installedPrinters;
+            }
         }
 
         private void LoadInstalledPrinters()
@@ -879,19 +1159,276 @@ namespace IppServer.Host.Ui
             }
         }
 
+        private void AddTcpTask()
+        {
+            var port = 9100;
+            var existingPorts = new HashSet<int>(_tcpTasks.Select(t => t.Port));
+            while (existingPorts.Contains(port))
+            {
+                port++;
+            }
+
+            _tcpTasks.Add(new TcpPrinterTask
+            {
+                PrinterName = string.Empty,
+                Port = port,
+                PrintMode = "自动"
+            });
+        }
+
+        private void RemoveTcpTask()
+        {
+            if (_tcpTaskGrid.CurrentRow?.DataBoundItem is TcpPrinterTask task)
+            {
+                _tcpTasks.Remove(task);
+            }
+        }
+
+        private void HandleTcpServiceToggleChanged()
+        {
+            if (_initializingOptions || _settings == null)
+            {
+                return;
+            }
+
+            _settings.EnableTcp9100Service = _enableTcpServiceCheckBox.Checked;
+            PersistSettingsSilently();
+
+            if (!_enableTcpServiceCheckBox.Checked)
+            {
+                StopTcpServiceIfRunning();
+            }
+        }
+
+        private void StartTcpServiceFromUi()
+        {
+            StartTcpService(interactive: true);
+        }
+
+        private void StopTcpServiceFromUi()
+        {
+            StopTcpService(interactive: true);
+        }
+
+        private void StartTcpService(bool interactive)
+        {
+            _tcpTaskGrid.EndEdit();
+
+            if (_tcpServer == null)
+            {
+                _tcpServer = new Tcp9100PrintServer(AppendLog);
+            }
+
+            if (_tcpServer.IsRunning)
+            {
+                if (interactive)
+                {
+                    AppendLog("TCP 9100 服务已经在运行。");
+                }
+                UpdateTcpServiceStatus();
+                return;
+            }
+
+            if (!HasValidTcpTasks(out var error))
+            {
+                AppendLog($"TCP 9100 服务无法启动：{error}");
+                if (interactive)
+                {
+                    MessageBox.Show(error, "TCP 9100 服务", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                return;
+            }
+
+            try
+            {
+                _tcpServer.Start(_tcpTasks);
+                PersistSettingsSilently();
+                UpdateTcpServiceStatus();
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"启动 TCP 9100 服务失败：{ex.Message}");
+                if (interactive)
+                {
+                    MessageBox.Show($"启动 TCP 服务失败：{ex.Message}", "TCP 9100 服务", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private void StopTcpService(bool interactive)
+        {
+            if (_tcpServer == null || !_tcpServer.IsRunning)
+            {
+                if (interactive)
+                {
+                    AppendLog("TCP 9100 服务未运行。");
+                }
+                UpdateTcpServiceStatus();
+                return;
+            }
+
+            try
+            {
+                _tcpServer.StopAsync().GetAwaiter().GetResult();
+                UpdateTcpServiceStatus();
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"停止 TCP 9100 服务失败：{ex.Message}");
+                if (interactive)
+                {
+                    MessageBox.Show($"停止 TCP 服务失败：{ex.Message}", "TCP 9100 服务", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+        }
+
+        private void StartTcpServiceIfEnabled()
+        {
+            if (_enableTcpServiceCheckBox.Checked)
+            {
+                StartTcpService(interactive: false);
+            }
+        }
+
+        private void StopTcpServiceIfRunning()
+        {
+            if (_tcpServer?.IsRunning == true)
+            {
+                StopTcpService(interactive: false);
+            }
+        }
+
+        private bool HasValidTcpTasks(out string error)
+        {
+            if (_tcpTasks == null || _tcpTasks.Count == 0)
+            {
+                error = "请在 TCP 端口服务中至少添加一个打印任务。";
+                return false;
+            }
+
+            foreach (var task in _tcpTasks)
+            {
+                if (task == null)
+                {
+                    error = "TCP 打印任务列表包含无效记录，请删除后重新添加。";
+                    return false;
+                }
+
+                if (string.IsNullOrWhiteSpace(task.PrinterName))
+                {
+                    error = "TCP 打印任务中存在未指定打印机的记录。";
+                    return false;
+                }
+                if (task.Port < 1 || task.Port > 65535)
+                {
+                    error = $"端口 {task.Port} 超出范围（1-65535）。";
+                    return false;
+                }
+            }
+
+            if (_tcpTasks.GroupBy(t => t.Port).Any(g => g.Count() > 1))
+            {
+                error = "TCP 打印任务中存在重复端口，请确保每个端口唯一。";
+                return false;
+            }
+
+            error = null;
+            return true;
+        }
+
+        private void UpdateTcpServiceStatus()
+        {
+            var running = _tcpServer?.IsRunning ?? false;
+            _tcpStatusLabel.Text = running ? "TCP 服务：运行中" : "TCP 服务：未启动";
+            _tcpStartButton.Enabled = !running;
+            _tcpStopButton.Enabled = running;
+            _tcpTaskGrid.Enabled = !running;
+            _tcpAddButton.Enabled = !running;
+            _tcpRemoveButton.Enabled = !running;
+            UpdateSharedStatusLabelText();
+        }
+
+        private void UpdateSharedStatusLabelText()
+        {
+            _sharedStatusLabel.Text = $"{_statusLabel.Text} / {_tcpStatusLabel.Text}";
+        }
+
+        private void HandleTcpTaskCellBeginEdit(DataGridViewCellCancelEventArgs e)
+        {
+            if (_tcpPrinterComboColumn == null || e.RowIndex < 0 || e.ColumnIndex != _tcpPrinterComboColumn.Index)
+            {
+                return;
+            }
+
+            var task = _tcpTaskGrid.Rows[e.RowIndex].DataBoundItem as TcpPrinterTask;
+            _lastTcpPrinterSelection = task?.PrinterName ?? string.Empty;
+        }
+
+        private void HandleTcpTaskCellValueChanged(DataGridViewCellEventArgs e)
+        {
+            if (_tcpPrinterComboColumn == null || e.RowIndex < 0 || e.ColumnIndex != _tcpPrinterComboColumn.Index)
+            {
+                return;
+            }
+
+            if (!(_tcpTaskGrid.Rows[e.RowIndex].DataBoundItem is TcpPrinterTask task))
+            {
+                return;
+            }
+
+            var newPrinter = task.PrinterName;
+            if (string.IsNullOrWhiteSpace(newPrinter))
+            {
+                return;
+            }
+
+            if (!ConfirmHostBasedPrinter(newPrinter))
+            {
+                task.PrinterName = _lastTcpPrinterSelection;
+                _tcpTaskGrid.Refresh();
+            }
+            else
+            {
+                _lastTcpPrinterSelection = newPrinter;
+                PersistSettingsSilently();
+            }
+        }
+
+        private bool ConfirmHostBasedPrinter(string printerName)
+        {
+            if (string.IsNullOrWhiteSpace(printerName))
+            {
+                return true;
+            }
+
+            if (_hostPrinterDetector.ShouldWarn(printerName, out var warningMessage))
+            {
+                var result = MessageBox.Show(
+                    warningMessage + "\r\n\r\n此类打印机通常在每次打印前需要固件初始化，使用 TCP 9100 服务可能导致客户端任务无法结束或重复提交。\r\n\r\n是否仍然继续？",
+                    "检测到可能的 GDI 打印机",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+
+                if (result != DialogResult.Yes)
+                {
+                    AppendLog($"用户取消使用可能的 GDI 打印机: {printerName}");
+                    return false;
+                }
+
+                _hostPrinterDetector.MarkAcknowledged(printerName);
+                AppendLog($"用户确认继续使用可能的 GDI 打印机: {printerName}");
+            }
+
+            return true;
+        }
+
         private void SaveSettings(bool showMessage = true)
         {
-            _settings.BasePrefix = BuildCurrentPrefix();
-            _settings.PrinterMappings = _printerMappings.ToList();
-            
             // 管理防火墙规则：如果端口改变，删除旧规则，添加新规则
             var currentPort = (int)_portInput.Value;
             var oldPort = _settings.LastUsedPort;
             
-            // 保存新端口号
-            _settings.LastUsedPort = currentPort;
-            
-            AppSettingsStore.Save(_settings);
+            PersistSettingsSilently(force: true);
             
             // 切换防火墙规则（如果端口改变）
             EnsureFirewallRuleForPort(currentPort, oldPort);
@@ -973,14 +1510,14 @@ namespace IppServer.Host.Ui
         {
             if (!hostRunning)
             {
-                _statusLabel.Text = "状态：未启动";
+                _statusLabel.Text = "IPP 服务：未启动";
                 return;
             }
 
             var displayPrefix = prefix ?? _host?.DisplayBasePrefix ?? _settings.BasePrefix;
             _statusLabel.Text = ippRunning
-                ? $"状态：运行中 ({displayPrefix})"
-                : $"状态：IPP 服务已暂停 ({displayPrefix})";
+                ? $"IPP 服务：运行中 ({displayPrefix})"
+                : $"IPP 服务：暂停 ({displayPrefix})";
         }
 
         private void StartIppServiceFromUi()
@@ -1000,6 +1537,7 @@ namespace IppServer.Host.Ui
             AppendLog(result.Message);
             var prefix = _host?.DisplayBasePrefix ?? _settings.BasePrefix;
             UpdateStatus(true, prefix);
+            StartTcpServiceIfEnabled();
         }
 
         private void StopIppServiceFromUi()
@@ -1014,6 +1552,7 @@ namespace IppServer.Host.Ui
             AppendLog(result.Message);
             var prefix = _host?.DisplayBasePrefix ?? _settings.BasePrefix;
             UpdateStatus(true, prefix);
+            StopTcpServiceIfRunning();
         }
 
         private bool EnsureHostStarted()
@@ -1050,6 +1589,7 @@ namespace IppServer.Host.Ui
                 _host.Dispose();
                 _host = null;
             }
+            StopTcpServiceIfRunning();
             UpdateStatus(false);
             AppendLog("服务已停止。");
         }
@@ -1269,6 +1809,42 @@ namespace IppServer.Host.Ui
             return $"http://{host}:{port}{path}";
         }
 
+        private void SetPrinterMappingsList(BindingList<PrinterMapping> list)
+        {
+            if (_printerMappings != null)
+            {
+                _printerMappings.ListChanged -= PrinterMappings_ListChanged;
+            }
+
+            _printerMappings = list ?? new BindingList<PrinterMapping>();
+            _printerMappings.ListChanged += PrinterMappings_ListChanged;
+        }
+
+        private void SetTcpTaskList(BindingList<TcpPrinterTask> list)
+        {
+            if (_tcpTasks != null)
+            {
+                _tcpTasks.ListChanged -= TcpTasks_ListChanged;
+            }
+
+            _tcpTasks = list ?? new BindingList<TcpPrinterTask>();
+            _tcpTasks.ListChanged += TcpTasks_ListChanged;
+        }
+
+        private void ExecuteWithAutoSaveSuspended(Action action)
+        {
+            var previous = _suppressAutoSave;
+            _suppressAutoSave = true;
+            try
+            {
+                action();
+            }
+            finally
+            {
+                _suppressAutoSave = previous;
+            }
+        }
+
         private static List<string> GetLocalIpAddresses()
         {
             var ips = new List<string>();
@@ -1407,6 +1983,239 @@ namespace IppServer.Host.Ui
             public override string ToString() => Display;
         }
 
+        private sealed class HostBasedPrinterDetector
+        {
+            private static readonly string[] ModelKeywords =
+            {
+                "LASERJET 1000",
+                "LASERJET 1005",
+                "LASERJET 1006",
+                "LASERJET 1007",
+                "LASERJET 1008",
+                "LASERJET 1010",
+                "LASERJET 1012",
+                "LASERJET 1015",
+                "LASERJET 1018",
+                "LASERJET 1020",
+                "LASERJET 1022",
+                "LASERJET P1005",
+                "LASERJET P1006",
+                "LASERJET P1007",
+                "LASERJET P1008",
+                "LASERJET P1505",
+                "HP 1010",
+                "HP 1012",
+                "HP 1015",
+                "HP 1018",
+                "HP1018",
+                "HP 1020",
+                "HP1020"
+            };
+
+            private static readonly string[] DriverKeywords =
+            {
+                "HOST-BASED",
+                "HOSTBASED",
+                "GDI",
+                "SIHP",
+                "DOT4"
+            };
+
+            private readonly HashSet<string> _acknowledgedPrinters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            private readonly object _lock = new object();
+
+            public bool ShouldWarn(string printerName, out string warningMessage)
+            {
+                warningMessage = string.Empty;
+                if (string.IsNullOrWhiteSpace(printerName))
+                {
+                    return false;
+                }
+
+                lock (_lock)
+                {
+                    if (_acknowledgedPrinters.Contains(printerName))
+                    {
+                        return false;
+                    }
+                }
+
+                var driverName = GetDriverName(printerName);
+                var evidence = FindKeywordEvidence(printerName, driverName);
+                if (string.IsNullOrEmpty(evidence))
+                {
+                    evidence = InspectDriverFiles(printerName);
+                }
+
+                if (!string.IsNullOrEmpty(evidence))
+                {
+                    warningMessage = $"打印机 \"{printerName}\" 可能为 GDI/Host-Based 打印机。\r\n线索：{evidence}";
+                    return true;
+                }
+
+                return false;
+            }
+
+            public void MarkAcknowledged(string printerName)
+            {
+                if (string.IsNullOrWhiteSpace(printerName))
+                {
+                    return;
+                }
+
+                lock (_lock)
+                {
+                    _acknowledgedPrinters.Add(printerName);
+                }
+            }
+
+            private string GetDriverName(string printerName)
+            {
+                try
+                {
+                    using var searcher = new ManagementObjectSearcher("SELECT Name, DriverName FROM Win32_Printer");
+                    using var collection = searcher.Get();
+                    foreach (ManagementObject printer in collection)
+                    {
+                        var name = printer["Name"]?.ToString();
+                        if (string.Equals(name, printerName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return printer["DriverName"]?.ToString() ?? string.Empty;
+                        }
+                    }
+                }
+                catch
+                {
+                    // ignored
+                }
+
+                return string.Empty;
+            }
+
+            private static string FindKeywordEvidence(string printerName, string driverName)
+            {
+                var normalizedPrinter = (printerName ?? string.Empty).ToUpperInvariant();
+                var normalizedDriver = (driverName ?? string.Empty).ToUpperInvariant();
+
+                var modelMatch = ModelKeywords.FirstOrDefault(keyword => normalizedPrinter.Contains(keyword));
+                if (!string.IsNullOrEmpty(modelMatch))
+                {
+                    return $"打印机名称包含 \"{modelMatch}\"";
+                }
+
+                var driverMatch = DriverKeywords.FirstOrDefault(keyword => normalizedDriver.Contains(keyword));
+                if (!string.IsNullOrEmpty(driverMatch))
+                {
+                    return $"驱动名称包含 \"{driverMatch}\"";
+                }
+
+                return string.Empty;
+            }
+
+            private string InspectDriverFiles(string printerName)
+            {
+                IntPtr hPrinter = IntPtr.Zero;
+                IntPtr buffer = IntPtr.Zero;
+
+                try
+                {
+                    if (!OpenPrinter(printerName, out hPrinter, IntPtr.Zero))
+                    {
+                        return string.Empty;
+                    }
+
+                    int needed = 0;
+                    if (!GetPrinterDriver(hPrinter, null, 2, IntPtr.Zero, 0, ref needed))
+                    {
+                        var error = Marshal.GetLastWin32Error();
+                        if (error != ErrorInsufficientBuffer || needed <= 0)
+                        {
+                            return string.Empty;
+                        }
+                    }
+
+                    buffer = Marshal.AllocHGlobal(needed);
+                    if (!GetPrinterDriver(hPrinter, null, 2, buffer, needed, ref needed))
+                    {
+                        return string.Empty;
+                    }
+
+                    var info = Marshal.PtrToStructure<DRIVER_INFO_2>(buffer);
+                    var candidates = new[]
+                    {
+                        PtrToString(info.pName),
+                        PtrToString(info.pDriverPath),
+                        PtrToString(info.pDataFile),
+                        PtrToString(info.pConfigFile)
+                    };
+
+                    foreach (var entry in candidates)
+                    {
+                        if (string.IsNullOrEmpty(entry))
+                        {
+                            continue;
+                        }
+
+                        var upper = entry.ToUpperInvariant();
+                        var keyword = DriverKeywords.FirstOrDefault(k => upper.Contains(k));
+                        if (!string.IsNullOrEmpty(keyword))
+                        {
+                            return $"驱动文件包含 \"{keyword}\": {entry}";
+                        }
+
+                        if (upper.Contains("SIHP") || upper.EndsWith(".FLB", StringComparison.OrdinalIgnoreCase) || upper.EndsWith(".FLS", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return $"驱动文件疑似固件：{entry}";
+                        }
+                    }
+                }
+                catch
+                {
+                    return string.Empty;
+                }
+                finally
+                {
+                    if (buffer != IntPtr.Zero)
+                    {
+                        Marshal.FreeHGlobal(buffer);
+                    }
+                    if (hPrinter != IntPtr.Zero)
+                    {
+                        ClosePrinter(hPrinter);
+                    }
+                }
+
+                return string.Empty;
+            }
+
+            private static string PtrToString(IntPtr ptr)
+            {
+                return ptr == IntPtr.Zero ? string.Empty : Marshal.PtrToStringUni(ptr);
+            }
+
+            [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+            private struct DRIVER_INFO_2
+            {
+                public int cVersion;
+                public IntPtr pName;
+                public IntPtr pEnvironment;
+                public IntPtr pDriverPath;
+                public IntPtr pDataFile;
+                public IntPtr pConfigFile;
+            }
+
+            private const int ErrorInsufficientBuffer = 122;
+
+            [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+            private static extern bool GetPrinterDriver(IntPtr hPrinter, string pEnvironment, int level, IntPtr pDriverInfo, int cbBuf, ref int pcbNeeded);
+
+            [DllImport("winspool.drv", CharSet = CharSet.Unicode, SetLastError = true)]
+            private static extern bool OpenPrinter(string pPrinterName, out IntPtr phPrinter, IntPtr pDefault);
+
+            [DllImport("winspool.drv", SetLastError = true)]
+            private static extern bool ClosePrinter(IntPtr hPrinter);
+        }
+
         private void ClearLog()
         {
             if (InvokeRequired)
@@ -1416,6 +2225,24 @@ namespace IppServer.Host.Ui
             }
 
             _logTextBox.Clear();
+        }
+
+        private void PrinterMappings_ListChanged(object sender, ListChangedEventArgs e)
+        {
+            if (_suppressAutoSave || _settings == null)
+            {
+                return;
+            }
+            PersistSettingsSilently();
+        }
+
+        private void TcpTasks_ListChanged(object sender, ListChangedEventArgs e)
+        {
+            if (_suppressAutoSave || _settings == null)
+            {
+                return;
+            }
+            PersistSettingsSilently();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1444,6 +2271,7 @@ namespace IppServer.Host.Ui
                 _configWatcher?.Dispose();
                 _trayIcon?.Dispose();
                 _appIcon?.Dispose();
+                _tcpServer?.Dispose();
             }
             base.Dispose(disposing);
         }
@@ -1497,10 +2325,18 @@ namespace IppServer.Host.Ui
             PersistSettingsSilently();
         }
 
-        private void PersistSettingsSilently()
+        private void PersistSettingsSilently(bool force = false)
         {
+            if ((!force && (_suppressAutoSave || _settings == null)) || _settings == null)
+            {
+                return;
+            }
+
             _settings.BasePrefix = BuildCurrentPrefix();
             _settings.PrinterMappings = _printerMappings.ToList();
+            _settings.EnableTcp9100Service = _enableTcpServiceCheckBox.Checked;
+            _settings.TcpPrinterTasks = _tcpTasks.ToList();
+            _settings.LastUsedPort = (int)_portInput.Value;
             AppSettingsStore.Save(_settings);
         }
 
