@@ -1052,7 +1052,6 @@ namespace IppServer.Host.Ui
             {
                 _interfaceOptions.Clear();
                 _interfaceOptions.Add(new InterfaceOption("所有网卡 (0.0.0.0)", "+"));
-                _interfaceOptions.Add(new InterfaceOption("本机回环 (127.0.0.1)", "127.0.0.1"));
 
                 foreach (var ip in GetLocalIpAddresses().Distinct().OrderBy(ip => ip))
                 {
@@ -1100,8 +1099,9 @@ namespace IppServer.Host.Ui
 
         private void LoadInstalledPrinters()
         {
+            var printers = GetFilteredPrinterNames();
             _installedPrinters.Clear();
-            foreach (string printer in PrinterSettings.InstalledPrinters)
+            foreach (var printer in printers)
             {
                 _installedPrinters.Add(printer);
             }
@@ -1597,19 +1597,20 @@ namespace IppServer.Host.Ui
         private void UpdateStatus(bool hostRunning, string prefix = null)
         {
             var ippRunning = hostRunning && (_host?.IsIppServiceEnabled ?? false);
+            var editingLocked = ippRunning;
 
-            _startButton.Enabled = !hostRunning || !ippRunning;
-            _stopButton.Enabled = hostRunning && ippRunning;
-            _interfaceCombo.Enabled = !hostRunning;
-            _refreshInterfacesButton.Enabled = !hostRunning;
-            _portInput.Enabled = !hostRunning;
-            _pathTextBox.Enabled = !hostRunning;
-            _installedPrintersListBox.Enabled = !hostRunning;
-            _queueNameTextBox.Enabled = !hostRunning;
-            _addMappingButton.Enabled = !hostRunning;
-            _removeMappingButton.Enabled = !hostRunning;
-            _mappingGrid.Enabled = !hostRunning;
-            _refreshPrintersButton.Enabled = !hostRunning;
+            _startButton.Enabled = !ippRunning;
+            _stopButton.Enabled = ippRunning;
+            _interfaceCombo.Enabled = !editingLocked;
+            _refreshInterfacesButton.Enabled = !editingLocked;
+            _portInput.Enabled = !editingLocked;
+            _pathTextBox.Enabled = !editingLocked;
+            _installedPrintersListBox.Enabled = !editingLocked;
+            _queueNameTextBox.Enabled = !editingLocked;
+            _addMappingButton.Enabled = !editingLocked;
+            _removeMappingButton.Enabled = !editingLocked;
+            _mappingGrid.Enabled = !editingLocked;
+            _refreshPrintersButton.Enabled = !editingLocked;
 
             UpdateServiceStatusLabel(hostRunning, ippRunning, prefix);
             UpdateTrayMenuState();
@@ -1629,10 +1630,7 @@ namespace IppServer.Host.Ui
             }
 
             var prefix = _host?.DisplayBasePrefix ?? _settings.BasePrefix;
-            _startButton.Enabled = !isRunning;
-            _stopButton.Enabled = isRunning;
-            UpdateServiceStatusLabel(_host != null, isRunning, prefix);
-            UpdateTrayMenuState();
+            UpdateStatus(_host != null, prefix);
         }
 
         private void AppendLog(string message)
@@ -1917,6 +1915,132 @@ namespace IppServer.Host.Ui
 
             return ips.Distinct().ToList();
         }
+
+        private List<string> GetFilteredPrinterNames()
+        {
+            var filtered = new List<string>();
+            var fallback = new List<string>();
+
+            try
+            {
+                using (var searcher = new ManagementObjectSearcher("SELECT Name, PortName, Network, DriverName FROM Win32_Printer"))
+                using (var results = searcher.Get())
+                {
+                    foreach (ManagementObject printer in results)
+                    {
+                        var name = (printer["Name"] as string)?.Trim();
+                        if (string.IsNullOrEmpty(name))
+                        {
+                            continue;
+                        }
+
+                        fallback.Add(name);
+                        if (IsPhysicalOrNetworkPrinter(printer))
+                        {
+                            filtered.Add(name);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"读取打印机信息失败，已显示全部打印机：{ex.Message}");
+            }
+
+            if (filtered.Count == 0)
+            {
+                if (fallback.Count == 0)
+                {
+                    foreach (string printer in PrinterSettings.InstalledPrinters)
+                    {
+                        fallback.Add(printer);
+                    }
+                }
+                return fallback.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase).ToList();
+            }
+
+            return filtered.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase).ToList();
+        }
+
+        private static bool IsPhysicalOrNetworkPrinter(ManagementBaseObject printer)
+        {
+            var port = (printer["PortName"] as string)?.Trim() ?? string.Empty;
+            var name = (printer["Name"] as string)?.Trim() ?? string.Empty;
+            var driver = (printer["DriverName"] as string)?.Trim() ?? string.Empty;
+            var isNetwork = printer["Network"] is bool flag && flag;
+
+            if (isNetwork)
+            {
+                return true;
+            }
+
+            if (string.IsNullOrEmpty(port))
+            {
+                return false;
+            }
+
+            var upperPort = port.ToUpperInvariant();
+            var upperName = name.ToUpperInvariant();
+            var upperDriver = driver.ToUpperInvariant();
+
+            if (IsVirtualPort(upperPort))
+            {
+                return false;
+            }
+
+            if (ContainsVirtualKeyword(upperName) || ContainsVirtualKeyword(upperDriver))
+            {
+                return false;
+            }
+
+            return HardwarePortPrefixes.Any(prefix => upperPort.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool IsVirtualPort(string port)
+        {
+            foreach (var blocked in VirtualPortNames)
+            {
+                if (port.StartsWith(blocked, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ContainsVirtualKeyword(string source)
+        {
+            if (string.IsNullOrEmpty(source))
+            {
+                return false;
+            }
+
+            foreach (var keyword in VirtualPrinterKeywords)
+            {
+                if (source.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static readonly string[] HardwarePortPrefixes =
+        {
+            "USB", "DOT4", "LPT", "COM", "IP_", "TCP", "WSD", "CN", "BRN", "\\\\", "HPSTANDARDTCPPORT", "RNP", "LAN"
+        };
+
+        private static readonly string[] VirtualPortNames =
+        {
+            "FILE:", "PORTPROMPT:", "NUL:", "XPSPORT:", "SHRFAX:", "FAX:", "DOCUPRINT", "HPFAX", "SMARTPORT"
+        };
+
+        private static readonly string[] VirtualPrinterKeywords =
+        {
+            "PDF", "XPS", "FAX", "ONENOTE", "SNAGIT", "虚拟", "MICROSOFT PRINT"
+        };
 
         private static bool IsPortAvailable(string hostValue, int port)
         {
