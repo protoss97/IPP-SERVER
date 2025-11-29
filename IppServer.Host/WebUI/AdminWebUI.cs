@@ -38,6 +38,15 @@ namespace IppServer.Host.WebUI
         private Func<(bool Success, string Message)> _startIppServiceCallback;
         private Func<(bool Success, string Message)> _stopIppServiceCallback;
         private Func<(bool Success, string Message)> _restartIppServiceCallback;
+        // TCP 9100 服务回调
+        private Func<bool> _getTcpServiceStateCallback;
+        private Func<(bool Success, string Message)> _startTcpServiceCallback;
+        private Func<(bool Success, string Message)> _stopTcpServiceCallback;
+        private Func<List<Configuration.TcpPrinterTask>> _getTcpTasksCallback;
+        private Func<Configuration.TcpPrinterTask, (bool Success, string Message)> _addTcpTaskCallback;
+        private Func<int, (bool Success, string Message)> _removeTcpTaskCallback;
+        private Func<int, Configuration.TcpPrinterTask, (bool Success, string Message)> _updateTcpTaskCallback;
+        private Func<List<IppServerHost.TcpJob>> _getTcpJobsCallback;
 
         public AdminWebUI(
             ServerConfig config,
@@ -72,7 +81,8 @@ namespace IppServer.Host.WebUI
             _clearLogsCallback = clearLogsCallback;
             _exportLogsCallback = exportLogsCallback;
         }
-
+        
+        // 带 TCP 服务回调的构造函数重载
         public AdminWebUI(
             ServerConfig config,
             HttpListener listener,
@@ -92,7 +102,15 @@ namespace IppServer.Host.WebUI
             Func<bool> getIppServiceStateCallback,
             Func<(bool Success, string Message)> startIppServiceCallback,
             Func<(bool Success, string Message)> stopIppServiceCallback,
-            Func<(bool Success, string Message)> restartIppServiceCallback)
+            Func<(bool Success, string Message)> restartIppServiceCallback,
+            Func<bool> getTcpServiceStateCallback,
+            Func<(bool Success, string Message)> startTcpServiceCallback,
+            Func<(bool Success, string Message)> stopTcpServiceCallback,
+            Func<List<Configuration.TcpPrinterTask>> getTcpTasksCallback,
+            Func<Configuration.TcpPrinterTask, (bool Success, string Message)> addTcpTaskCallback,
+            Func<int, (bool Success, string Message)> removeTcpTaskCallback,
+            Func<int, Configuration.TcpPrinterTask, (bool Success, string Message)> updateTcpTaskCallback,
+            Func<List<IppServerHost.TcpJob>> getTcpJobsCallback)
             : this(
                 config,
                 listener,
@@ -115,6 +133,15 @@ namespace IppServer.Host.WebUI
                 startIppServiceCallback,
                 stopIppServiceCallback,
                 restartIppServiceCallback);
+            ConfigureTcpServiceCallbacks(
+                getTcpServiceStateCallback,
+                startTcpServiceCallback,
+                stopTcpServiceCallback,
+                getTcpTasksCallback,
+                addTcpTaskCallback,
+                removeTcpTaskCallback,
+                updateTcpTaskCallback,
+                getTcpJobsCallback);
         }
 
         public void ConfigureServiceControlCallbacks(
@@ -127,6 +154,26 @@ namespace IppServer.Host.WebUI
             _startIppServiceCallback = startIppServiceCallback;
             _stopIppServiceCallback = stopIppServiceCallback;
             _restartIppServiceCallback = restartIppServiceCallback;
+        }
+        
+        public void ConfigureTcpServiceCallbacks(
+            Func<bool> getTcpServiceStateCallback,
+            Func<(bool Success, string Message)> startTcpServiceCallback,
+            Func<(bool Success, string Message)> stopTcpServiceCallback,
+            Func<List<Configuration.TcpPrinterTask>> getTcpTasksCallback,
+            Func<Configuration.TcpPrinterTask, (bool Success, string Message)> addTcpTaskCallback,
+            Func<int, (bool Success, string Message)> removeTcpTaskCallback,
+            Func<int, Configuration.TcpPrinterTask, (bool Success, string Message)> updateTcpTaskCallback,
+            Func<List<IppServerHost.TcpJob>> getTcpJobsCallback)
+        {
+            _getTcpServiceStateCallback = getTcpServiceStateCallback;
+            _startTcpServiceCallback = startTcpServiceCallback;
+            _stopTcpServiceCallback = stopTcpServiceCallback;
+            _getTcpTasksCallback = getTcpTasksCallback;
+            _addTcpTaskCallback = addTcpTaskCallback;
+            _removeTcpTaskCallback = removeTcpTaskCallback;
+            _updateTcpTaskCallback = updateTcpTaskCallback;
+            _getTcpJobsCallback = getTcpJobsCallback;
         }
         
         /// <summary>
@@ -321,6 +368,9 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         <div class=""sidebar-item"" data-section=""printers"">
             <i>🖨️</i>打印机管理
         </div>
+        <div class=""sidebar-item"" data-section=""tcp"">
+            <i>🔌</i>TCP/IP 打印服务
+        </div>
         <div class=""sidebar-item"" data-section=""system"">
             <i>⚙️</i>系统管理
         </div>
@@ -337,6 +387,9 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         </div>
         <div class=""content-section"" id=""printers"">
             {BuildPrintersSection(baseUrl, port)}
+        </div>
+        <div class=""content-section"" id=""tcp"">
+            {BuildTcpSection()}
         </div>
         <div class=""content-section"" id=""system"">
             {BuildSystemSection()}
@@ -431,6 +484,11 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         {
             return @"<div class=""card""><h2>打印机管理</h2><div class=""loading""><div class=""spinner""></div><p>正在加载打印机列表...</p></div></div>";
         }
+        
+        private string BuildTcpSection()
+        {
+            return @"<div class=""card""><h2>TCP 9100 打印服务管理</h2><div class=""loading""><div class=""spinner""></div><p>正在加载 TCP 服务配置...</p></div></div>";
+        }
 
         private string BuildSystemSection()
         {
@@ -449,7 +507,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         <div class=""tab-content"">
             <div id=""tab-status"" class=""tab-pane active"">
     <div class=""form-group"">
-        <label>服务状态</label>
+        <label>IPP 打印服务状态</label>
         <div style=""margin-top: 10px;"">
             <span id=""ippServiceStatus"" class=""status-badge {statusClass}"">{statusText}</span>
         </div>
@@ -459,8 +517,24 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         <button id=""btnStopService"" class=""btn btn-danger"" onclick=""controlService('stop')"" {(!isRunning ? "disabled" : "")}>停止服务</button>
         <button id=""btnRestartService"" class=""btn btn-warning"" onclick=""controlService('restart')"" {(!isRunning ? "disabled" : "")}>重启服务</button>
     </div>
+    <div class=""form-group"" style=""margin-top: 30px;"">
+        <label>TCP/IP打印服务状态</label>
+        <div style=""margin-top: 10px;"">
+            <span id=""tcpServiceStatus"" class=""status-badge status-stopped"">未知</span>
+        </div>
+    </div>
+    <div class=""form-group"" style=""margin-top: 15px;"">
+        <label style=""display: flex; align-items: center; cursor: pointer;"">
+            <input type=""checkbox"" id=""chkEnableTcpWithIpp"" style=""margin-right: 8px; width: 18px; height: 18px; cursor: pointer;"" onchange=""updateTcpAutoStart(this.checked)"">
+            <span>TCP/IP 打印服务随 IPP 打印服务启动</span>
+        </label>
+    </div>
+    <div class=""btn-group"">
+        <button id=""btnStartTcpService"" class=""btn btn-primary"" onclick=""controlTcpService('start')"">启动 TCP 服务</button>
+        <button id=""btnStopTcpService"" class=""btn btn-danger"" onclick=""controlTcpService('stop')"">停止 TCP 服务</button>
+    </div>
     <div style=""margin-top: 20px; padding: 10px; background: #f8f9fa; border-radius: 4px;"">
-        <p id=""serviceStatusHint"" style=""margin: 0; color: #666; font-size: 12px;"">提示：停止服务后将拒绝所有 IPP 打印请求，但 Web 管理界面仍可使用。</p>
+        <p id=""serviceStatusHint"" style=""margin: 0; color: #666; font-size: 12px;"">提示：停止服务后将拒绝对应的打印请求。</p>
         <p id=""serviceStatusMessage"" style=""margin: 5px 0 0 0; color: #007bff; font-size: 12px;""></p>
                 </div>
             </div>
@@ -694,6 +768,9 @@ function showSection(sectionId, clickedItem) {
     if (sectionId === 'jobs') {
         setTimeout(loadJobs, 100);
     }
+    if (sectionId === 'tcp') {
+        setTimeout(loadTcpTasks, 100);
+    }
     if (sectionId === 'system') {
         initSystemTabs();
     }
@@ -860,6 +937,19 @@ function loadServiceStatus() {
         .then(function(data) {
             var isRunning = data.ippServiceRunning !== false;
             updateServiceControls(isRunning);
+            
+            // 更新 TCP 服务状态
+            var tcpRunning = data.tcpServiceRunning === true;
+            updateTcpServiceControls(tcpRunning);
+            
+            // 更新 TCP 随 IPP 启动复选框
+            if (data.enableTcp9100Service !== undefined) {
+                var chk = document.getElementById('chkEnableTcpWithIpp');
+                if (chk) {
+                    chk.checked = data.enableTcp9100Service === true;
+                }
+            }
+            
             var hint = document.getElementById('serviceStatusMessage');
             if (hint) {
                 hint.textContent = '';
@@ -872,6 +962,123 @@ function loadServiceStatus() {
                 hint.textContent = '无法获取服务状态：' + error.message;
             }
         });
+}
+
+function updateTcpAutoStart(checked) {
+    var statusMsg = document.getElementById('serviceStatusMessage');
+    if (statusMsg) {
+        statusMsg.textContent = '正在更新设置...';
+        statusMsg.style.color = '#007bff';
+    }
+    
+    // 加载当前设置
+    fetch(getSystemApiBase() + '/settings')
+        .then(function(response) {
+            if (!response.ok) {
+                throw new Error('HTTP ' + response.status);
+            }
+            return response.json();
+        })
+        .then(function(data) {
+            // 更新 enableTcp9100Service 设置
+            data.enableTcp9100Service = checked;
+            
+            // 保存设置
+            return fetch(getSystemApiBase() + '/settings', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(data)
+            });
+        })
+        .then(function(response) {
+            if (!response.ok) {
+                throw new Error('HTTP ' + response.status);
+            }
+            return response.json();
+        })
+        .then(function(result) {
+            if (statusMsg) {
+                statusMsg.textContent = result.message || '设置已保存';
+                statusMsg.style.color = '#28a745';
+            }
+            // 如果取消勾选且TCP服务正在运行，停止TCP服务
+            if (!checked) {
+                var tcpRunning = document.getElementById('tcpServiceStatus');
+                if (tcpRunning && tcpRunning.textContent === '运行中') {
+                    setTimeout(function() {
+                        controlTcpService('stop');
+                    }, 500);
+                }
+            }
+        })
+        .catch(function(error) {
+            console.error('更新设置失败：', error);
+            if (statusMsg) {
+                statusMsg.textContent = '更新设置失败：' + error.message;
+                statusMsg.style.color = '#dc3545';
+            }
+            // 恢复复选框状态
+            var chk = document.getElementById('chkEnableTcpWithIpp');
+            if (chk) {
+                chk.checked = !checked;
+            }
+        });
+}
+
+function updateTcpServiceControls(isRunning) {
+    var badge = document.getElementById('tcpServiceStatus');
+    if (badge) {
+        badge.textContent = isRunning ? '运行中' : '已停止';
+        badge.classList.remove('status-completed', 'status-stopped');
+        badge.classList.add(isRunning ? 'status-completed' : 'status-stopped');
+    }
+    var btnStart = document.getElementById('btnStartTcpService');
+    var btnStop = document.getElementById('btnStopTcpService');
+    if (btnStart) btnStart.disabled = isRunning;
+    if (btnStop) btnStop.disabled = !isRunning;
+}
+
+function controlTcpService(action) {
+    if (!action) return;
+    
+    var statusMsg = document.getElementById('serviceStatusMessage');
+    if (statusMsg) {
+        statusMsg.textContent = '正在执行 TCP 服务 ' + action + ' 操作...';
+    }
+    
+    document.querySelectorAll('#tab-status .btn-group button[id*=""Tcp""]').forEach(btn => btn.disabled = true);
+    
+    var apiPath = getSystemApiBase() + '/tcp/' + action;
+    fetch(apiPath, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+    })
+    .then(function(response) {
+        return response.json();
+    })
+    .then(function(data) {
+        if (statusMsg) {
+            statusMsg.textContent = data.message || (data.success ? '操作成功' : '操作失败');
+            statusMsg.style.color = data.success ? '#28a745' : '#dc3545';
+        }
+        if (data.success) {
+            setTimeout(function() {
+                loadServiceStatus();
+            }, 500);
+        }
+    })
+    .catch(function(error) {
+        if (statusMsg) {
+            statusMsg.textContent = '操作失败：' + error.message;
+            statusMsg.style.color = '#dc3545';
+        }
+    })
+    .finally(function() {
+        document.querySelectorAll('#tab-status .btn-group button[id*=""Tcp""]').forEach(btn => btn.disabled = false);
+        setTimeout(function() {
+            loadServiceStatus();
+        }, 1000);
+    });
 }
 
 function loadSystemSettings() {
@@ -1321,16 +1528,48 @@ function initJobTabs() {
 }
 
 function loadJobs() {
-    fetch(getJobsApiBase())
-        .then(response => {
-            if (!response.ok) {
-                throw new Error('HTTP ' + response.status);
-            }
-            return response.json();
-        })
-        .then(data => {
-            jobsCache = Array.isArray(data.jobs) ? data.jobs : [];
-            updateJobCounters(data.summary);
+    // 同时加载 IPP 作业和 TCP 作业
+    Promise.all([
+        fetch(getJobsApiBase()).then(r => r.ok ? r.json() : { jobs: [], summary: {} }),
+        fetch(getTcpApiBase() + '/jobs').then(r => r.ok ? r.json() : []).catch(() => [])
+    ])
+        .then(([ippData, tcpJobs]) => {
+            // 合并 IPP 作业和 TCP 作业
+            var ippJobs = Array.isArray(ippData.jobs) ? ippData.jobs : [];
+            var allJobs = ippJobs.concat(tcpJobs.map(function(tcpJob) {
+                return {
+                    id: 'TCP-' + tcpJob.jobId,
+                    name: 'TCP 打印任务',
+                    queue: 'TCP:' + tcpJob.port,
+                    printer: tcpJob.printerName,
+                    clientIp: tcpJob.clientIp,
+                    user: 'TCP客户端',
+                    documentFormat: tcpJob.printMode || 'RAW',
+                    sizeText: formatBytes(tcpJob.dataSizeBytes || 0),
+                    status: tcpJob.status || 'pending',
+                    statusText: tcpJob.status === 'completed' ? '已完成' : tcpJob.status === 'printing' ? '打印中' : tcpJob.status === 'cancelled' ? '已取消' : '等待中',
+                    createdAt: tcpJob.createdTime || '',
+                    completedAt: tcpJob.completedTime || '',
+                    error: tcpJob.errorMessage || '',
+                    canStop: tcpJob.status === 'printing',
+                    canReprint: false,
+                    isTcpJob: true
+                };
+            }));
+            
+            jobsCache = allJobs;
+            
+            // 重新计算统计
+            var summary = {
+                total: allJobs.length,
+                pending: allJobs.filter(j => j.status === 'pending').length,
+                printing: allJobs.filter(j => j.status === 'printing').length,
+                completed: allJobs.filter(j => j.status === 'completed').length,
+                stopped: allJobs.filter(j => j.status === 'stopped' || j.status === 'cancelled').length,
+                error: allJobs.filter(j => j.status === 'error').length
+            };
+            
+            updateJobCounters(summary);
             renderJobsTable();
         })
         .catch(err => {
@@ -1340,6 +1579,14 @@ function loadJobs() {
                 tbody.innerHTML = '<tr><td colspan=""8""><div class=""jobs-empty"">加载失败，请稍后重试</div></td></tr>';
             }
         });
+}
+
+function formatBytes(bytes) {
+    if (bytes === 0) return '0 B';
+    var k = 1024;
+    var sizes = ['B', 'KB', 'MB', 'GB'];
+    var i = Math.floor(Math.log(bytes) / Math.log(k));
+    return Math.round(bytes / Math.pow(k, i) * 100) / 100 + ' ' + sizes[i];
 }
 
 function updateJobCounters(summary) {
@@ -1379,8 +1626,11 @@ function renderJobsTable() {
         const sizeInfo = job.sizeText || '-';
         const pages = job.pages && job.pages > 0 ? job.pages : '-';
         const completedAt = job.completedAt ? '<small style=""color:#6b7280"">完成：' + job.completedAt + '</small>' : '';
+        // 格式化作业ID：TCP任务显示为#TCP-{id}，IPP任务显示为#IPP-{id}
+        var jobIdPrefix = job.isTcpJob ? 'TCP' : 'IPP';
+        var formattedJobId = job.isTcpJob ? job.id : (jobIdPrefix + '-' + job.id);
         return '<tr>' +
-            '<td><strong>#' + job.id + '</strong></td>' +
+            '<td><strong>#' + formattedJobId + '</strong></td>' +
             '<td><div>' + escapeHtml(job.name || '(未指定)') + '</div>' +
                 (formatInfo ? '<small style=""color:#6b7280"">' + formatInfo + '</small>' : '') +
                 (queueInfo ? '<small style=""color:#6b7280; display:block;"">' + queueInfo + '</small>' : '') +
@@ -1809,6 +2059,247 @@ function removePrinterQueue(printerName) {
         });
 }
 
+function getTcpApiBase() {
+    var apiPath = '/printers/api/tcp';
+    if (window.location.pathname.indexOf('/printers/') === -1) {
+        apiPath = '/api/tcp';
+    }
+    return apiPath;
+}
+
+function loadTcpTasks() {
+    var container = document.getElementById('tcp');
+    if (!container) return;
+    
+    container.innerHTML = '<div class=""loading""><div class=""spinner""></div><p>正在加载 TCP 服务配置...</p></div>';
+    
+    fetch(getTcpApiBase() + '/tasks')
+        .then(function(response) {
+            if (!response.ok) {
+                throw new Error('HTTP ' + response.status);
+            }
+            return response.json();
+        })
+        .then(function(data) {
+            renderTcpTasks(data, container);
+        })
+        .catch(function(error) {
+            container.innerHTML = '<div class=""error"">加载 TCP 服务配置失败：' + error.message + '</div>';
+        });
+}
+
+function renderTcpTasks(tasks, container) {
+    var html = '<div class=""card""><h2>TCP/IP 打印服务管理</h2>';
+    html += '<div style=""margin-bottom: 20px;""><button class=""btn btn-primary"" onclick=""showAddTcpTaskDialog()"">添加共享打印机</button></div>';
+    
+    if (!tasks || tasks.length === 0) {
+        html += '<div class=""empty-state""><i>📭</i><p>当前没有配置 TCP/IP 打印任务</p></div>';
+    } else {
+        html += '<table class=""queue-table""><thead><tr><th>打印机</th><th>端口</th><th>打印模式</th><th>操作</th></tr></thead><tbody>';
+        tasks.forEach(function(task, index) {
+            html += '<tr>';
+            html += '<td>' + escapeHtml(task.printerName || '') + '</td>';
+            html += '<td>' + (task.port || 9100) + '</td>';
+            html += '<td>' + escapeHtml(task.printMode || '自动') + '</td>';
+            html += '<td>';
+            html += '<button class=""copy-btn"" onclick=""showEditTcpTaskDialog(' + index + ', \'' + escapeHtml(task.printerName || '') + '\', ' + (task.port || 9100) + ', \'' + escapeHtml(task.printMode || '自动') + '\')"">编辑</button> ';
+            html += '<button class=""copy-btn"" style=""background: #dc3545;"" onclick=""removeTcpTask(' + index + ', \'' + escapeHtml(task.printerName || '') + '\')"">删除</button>';
+            html += '</td>';
+            html += '</tr>';
+        });
+        html += '</tbody></table>';
+    }
+    html += '</div>';
+    
+    container.innerHTML = html;
+}
+
+function showAddTcpTaskDialog() {
+    // 获取所有物理打印机列表
+    var apiPath = '/printers/api/printers';
+    if (window.location.pathname.indexOf('/printers/') === -1) {
+        apiPath = '/api/printers';
+    }
+    fetch(apiPath)
+        .then(function(response) { return response.json(); })
+        .then(function(data) {
+            if (data.error) {
+                alert('错误：' + data.error);
+                return;
+            }
+            
+            var dialog = document.createElement('div');
+            dialog.style.cssText = 'position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); z-index: 10000; display: flex; align-items: center; justify-content: center;';
+            dialog.innerHTML = '<div style=""background: white; padding: 20px; border-radius: 8px; min-width: 400px; max-width: 90%;"">' +
+                '<h3 style=""margin-top: 0;"">添加 TCP/IP 打印任务</h3>' +
+                '<div class=""form-group"">' +
+                '<label>打印机：</label>' +
+                '<select id=""addTcpPrinterName"" style=""width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;"">' +
+                data.printers.map(p => '<option value=""' + escapeHtml(p.name) + '"">' + escapeHtml(p.name) + '</option>').join('') +
+                '</select>' +
+                '</div>' +
+                '<div class=""form-group"" style=""margin-top: 15px;"">' +
+                '<label>端口：</label>' +
+                '<input type=""number"" id=""addTcpPort"" value=""9100"" min=""1"" max=""65535"" style=""width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;"" />' +
+                '</div>' +
+                '<div class=""form-group"" style=""margin-top: 15px;"">' +
+                '<label>打印模式：</label>' +
+                '<select id=""addTcpPrintMode"" style=""width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;"">' +
+                '<option value=""自动"">自动</option>' +
+                '<option value=""RAW"">RAW</option>' +
+                '<option value=""XPS"">XPS</option>' +
+                '</select>' +
+                '</div>' +
+                '<div style=""margin-top: 20px; display: flex; gap: 10px; justify-content: flex-end;"">' +
+                '<button class=""btn btn-primary"" onclick=""confirmAddTcpTask()"">添加</button>' +
+                '<button class=""btn btn-warning"" onclick=""this.parentElement.parentElement.parentElement.remove();"">取消</button>' +
+                '</div>' +
+                '</div>';
+            document.body.appendChild(dialog);
+        })
+        .catch(function(err) {
+            alert('加载打印机列表失败：' + err.message);
+        });
+}
+
+function confirmAddTcpTask() {
+    var printerName = document.getElementById('addTcpPrinterName').value;
+    var port = parseInt(document.getElementById('addTcpPort').value) || 9100;
+    var printMode = document.getElementById('addTcpPrintMode').value || '自动';
+    
+    if (!printerName) {
+        alert('请选择打印机');
+        return;
+    }
+    
+    if (port < 1 || port > 65535) {
+        alert('端口范围必须在 1 - 65535 之间');
+        return;
+    }
+    
+    fetch(getTcpApiBase() + '/tasks', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ printerName: printerName, port: port, printMode: printMode })
+    })
+    .then(function(response) { return response.json(); })
+    .then(function(data) {
+        if (data.error) {
+            alert('错误：' + data.error);
+        } else {
+            alert(data.message || '已成功添加 TCP 任务');
+            loadTcpTasks();
+        }
+        var dialog = document.querySelector('div[style*=""position: fixed""]');
+        if (dialog) dialog.remove();
+    })
+    .catch(function(err) {
+        alert('添加 TCP 任务失败：' + err.message);
+    });
+}
+
+function showEditTcpTaskDialog(index, printerName, port, printMode) {
+    var apiPath = '/printers/api/printers';
+    if (window.location.pathname.indexOf('/printers/') === -1) {
+        apiPath = '/api/printers';
+    }
+    fetch(apiPath)
+        .then(function(response) { return response.json(); })
+        .then(function(data) {
+            if (data.error) {
+                alert('错误：' + data.error);
+                return;
+            }
+            
+            var dialog = document.createElement('div');
+            dialog.style.cssText = 'position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); z-index: 10000; display: flex; align-items: center; justify-content: center;';
+            dialog.innerHTML = '<div style=""background: white; padding: 20px; border-radius: 8px; min-width: 400px; max-width: 90%;"">' +
+                '<h3 style=""margin-top: 0;"">编辑 TCP/IP 打印任务</h3>' +
+                '<div class=""form-group"">' +
+                '<label>打印机：</label>' +
+                '<select id=""editTcpPrinterName"" style=""width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;"">' +
+                data.printers.map(p => '<option value=""' + escapeHtml(p.name) + '"" ' + (p.name === printerName ? 'selected' : '') + '>' + escapeHtml(p.name) + '</option>').join('') +
+                '</select>' +
+                '</div>' +
+                '<div class=""form-group"" style=""margin-top: 15px;"">' +
+                '<label>端口：</label>' +
+                '<input type=""number"" id=""editTcpPort"" value=""' + port + '"" min=""1"" max=""65535"" style=""width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;"" />' +
+                '</div>' +
+                '<div class=""form-group"" style=""margin-top: 15px;"">' +
+                '<label>打印模式：</label>' +
+                '<select id=""editTcpPrintMode"" style=""width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 4px;"">' +
+                '<option value=""自动"" ' + (printMode === '自动' ? 'selected' : '') + '>自动</option>' +
+                '<option value=""RAW"" ' + (printMode === 'RAW' ? 'selected' : '') + '>RAW</option>' +
+                '<option value=""XPS"" ' + (printMode === 'XPS' ? 'selected' : '') + '>XPS</option>' +
+                '</select>' +
+                '</div>' +
+                '<div style=""margin-top: 20px; display: flex; gap: 10px; justify-content: flex-end;"">' +
+                '<button class=""btn btn-primary"" onclick=""confirmEditTcpTask(' + index + ')"">保存</button>' +
+                '<button class=""btn btn-warning"" onclick=""this.parentElement.parentElement.parentElement.remove();"">取消</button>' +
+                '</div>' +
+                '</div>';
+            document.body.appendChild(dialog);
+        })
+        .catch(function(err) {
+            alert('加载打印机列表失败：' + err.message);
+        });
+}
+
+function confirmEditTcpTask(index) {
+    var printerName = document.getElementById('editTcpPrinterName').value;
+    var port = parseInt(document.getElementById('editTcpPort').value) || 9100;
+    var printMode = document.getElementById('editTcpPrintMode').value || '自动';
+    
+    if (!printerName) {
+        alert('请选择打印机');
+        return;
+    }
+    
+    if (port < 1 || port > 65535) {
+        alert('端口范围必须在 1 - 65535 之间');
+        return;
+    }
+    
+    fetch(getTcpApiBase() + '/tasks/' + index, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ printerName: printerName, port: port, printMode: printMode })
+    })
+    .then(function(response) { return response.json(); })
+    .then(function(data) {
+        if (data.error) {
+            alert('错误：' + data.error);
+        } else {
+            alert(data.message || '已成功更新 TCP 任务');
+            loadTcpTasks();
+        }
+        var dialog = document.querySelector('div[style*=""position: fixed""]');
+        if (dialog) dialog.remove();
+    })
+    .catch(function(err) {
+        alert('更新 TCP 任务失败：' + err.message);
+    });
+}
+
+function removeTcpTask(index, printerName) {
+    if (!confirm('确定要删除 TCP 任务：' + printerName + ' 吗？')) {
+        return;
+    }
+    fetch(getTcpApiBase() + '/tasks/' + index, { method: 'DELETE' })
+        .then(function(response) { return response.json(); })
+        .then(function(data) {
+            if (data.error) {
+                alert('错误：' + data.error);
+            } else {
+                alert(data.message || '已成功删除 TCP 任务');
+                loadTcpTasks();
+            }
+        })
+        .catch(function(err) {
+            alert('删除 TCP 任务失败：' + err.message);
+        });
+}
+
 function controlService(action) {
     if (!action) {
         return;
@@ -1894,6 +2385,12 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
             if (path == "api/printers" || path.StartsWith("api/printers/"))
             {
                 await HandlePrintersApiAsync(request, response, token).ConfigureAwait(false);
+                return;
+            }
+            
+            if (path == "api/tcp" || path.StartsWith("api/tcp/"))
+            {
+                await HandleTcpApiAsync(request, response, token).ConfigureAwait(false);
                 return;
             }
             
@@ -2004,6 +2501,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                         var dto = new Dictionary<string, object>
                         {
                             ["id"] = job.JobId,
+                            ["isTcpJob"] = false, // IPP任务标记
                             ["name"] = job.JobName ?? "(未指定)",
                             ["printer"] = job.PrinterName ?? "未知",
                             ["queue"] = queueName,
@@ -2110,14 +2608,17 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 var localIps = _getLocalIpAddresses();
                 var port = _extractPortFromPrefix(currentConfig.BasePrefix);
                 
+                var settings = Configuration.AppSettingsStore.Load();
                 var result = new Dictionary<string, object>
                 {
                     ["isRunning"] = _listener.IsListening,
                     ["ippServiceRunning"] = _getIppServiceStateCallback?.Invoke() ?? true,
+                    ["tcpServiceRunning"] = _getTcpServiceStateCallback?.Invoke() ?? false,
                     ["installedPrinters"] = System.Drawing.Printing.PrinterSettings.InstalledPrinters.Count,
                     ["sharedQueues"] = currentConfig.QueueToPrinter.Count,
                     ["baseUrl"] = localIps.Count > 0 ? $"http://{localIps[0]}:{port}" : currentConfig.BasePrefix.TrimEnd('/'),
-                    ["enableMdns"] = _enableMdnsDiscovery
+                    ["enableMdns"] = _enableMdnsDiscovery,
+                    ["enableTcp9100Service"] = settings.EnableTcp9100Service
                 };
                 
                 await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
@@ -2161,6 +2662,39 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 }
             }
 
+            // TCP 服务控制
+            if (remainingPath == "tcp/start" || remainingPath == "tcp/stop")
+            {
+                if (!string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    var methodError = new Dictionary<string, object> { ["success"] = false, ["message"] = "仅支持 POST 请求" };
+                    await WriteJsonResponse(response, HttpStatusCode.MethodNotAllowed, methodError).ConfigureAwait(false);
+                    return;
+                }
+                
+                if (remainingPath == "tcp/start")
+                {
+                    var result = _startTcpServiceCallback?.Invoke() ?? (false, "TCP 服务回调未设置");
+                    await WriteJsonResponse(response, HttpStatusCode.OK, new Dictionary<string, object>
+                    {
+                        ["success"] = result.Success,
+                        ["message"] = result.Message
+                    }).ConfigureAwait(false);
+                    return;
+                }
+                
+                if (remainingPath == "tcp/stop")
+                {
+                    var result = _stopTcpServiceCallback?.Invoke() ?? (false, "TCP 服务回调未设置");
+                    await WriteJsonResponse(response, HttpStatusCode.OK, new Dictionary<string, object>
+                    {
+                        ["success"] = result.Success,
+                        ["message"] = result.Message
+                    }).ConfigureAwait(false);
+                    return;
+                }
+            }
+            
             if (remainingPath.StartsWith("service", StringComparison.OrdinalIgnoreCase))
             {
                 if (!string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
@@ -2294,6 +2828,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                     ["autoStart"] = settings.AutoStart,
                     ["runOnBoot"] = settings.RunOnBoot,
                     ["enableMdns"] = settings.EnableMdnsDiscovery,
+                    ["enableTcp9100Service"] = settings.EnableTcp9100Service,
                     ["interfaces"] = interfaces
                 };
                 
@@ -2325,6 +2860,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 var autoStart = data.ContainsKey("autoStart") && bool.TryParse(data["autoStart"]?.ToString(), out var asVal) ? asVal : false;
                 var runOnBoot = data.ContainsKey("runOnBoot") && bool.TryParse(data["runOnBoot"]?.ToString(), out var robVal) ? robVal : false;
                 var enableMdns = data.ContainsKey("enableMdns") && bool.TryParse(data["enableMdns"]?.ToString(), out var emVal) ? emVal : false;
+                var enableTcp9100Service = data.ContainsKey("enableTcp9100Service") && bool.TryParse(data["enableTcp9100Service"]?.ToString(), out var etVal) ? etVal : false;
                 
                 // 验证
                 if (port < 1 || port > 65535)
@@ -2350,6 +2886,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 settings.AutoStart = autoStart;
                 settings.RunOnBoot = runOnBoot;
                 settings.EnableMdnsDiscovery = enableMdns;
+                settings.EnableTcp9100Service = enableTcp9100Service;
                 settings.LastUsedPort = port;
                 
                 // 保存设置
@@ -2864,6 +3401,257 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
             catch (Exception ex)
             {
                 Log($"移除共享队列失败：{ex.Message}");
+                var error = new Dictionary<string, object> { ["error"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleTcpApiAsync(HttpListenerRequest request, HttpListenerResponse response, CancellationToken token)
+        {
+            var absolutePath = request.Url.AbsolutePath.TrimStart('/');
+            var path = absolutePath.ToLower();
+            
+            // 动态移除路径前缀
+            string remainingPath = null;
+            var apiMatch = System.Text.RegularExpressions.Regex.Match(path, @"^[^/]+/api/tcp/(.+)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (apiMatch.Success)
+            {
+                remainingPath = apiMatch.Groups[1].Value;
+            }
+            else if (path.StartsWith("api/tcp/", StringComparison.OrdinalIgnoreCase))
+            {
+                remainingPath = absolutePath.Substring("api/tcp/".Length);
+            }
+            else if (path == "api/tcp")
+            {
+                remainingPath = "";
+            }
+            
+            if (string.IsNullOrEmpty(remainingPath) || remainingPath == "tasks")
+            {
+                if (string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleGetTcpTasksAsync(response).ConfigureAwait(false);
+                    return;
+                }
+                if (string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    var body = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
+                    var bodyText = Encoding.UTF8.GetString(body);
+                    await HandleAddTcpTaskAsync(response, bodyText, token).ConfigureAwait(false);
+                    return;
+                }
+            }
+            
+            if (remainingPath.StartsWith("tasks/"))
+            {
+                var taskIndexStr = remainingPath.Substring("tasks/".Length);
+                if (int.TryParse(taskIndexStr, out var taskIndex))
+                {
+                    if (string.Equals(request.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var body = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
+                        var bodyText = Encoding.UTF8.GetString(body);
+                        await HandleUpdateTcpTaskAsync(response, taskIndex, bodyText, token).ConfigureAwait(false);
+                        return;
+                    }
+                    if (string.Equals(request.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await HandleRemoveTcpTaskAsync(response, taskIndex, token).ConfigureAwait(false);
+                        return;
+                    }
+                }
+            }
+            
+            if (remainingPath == "jobs")
+            {
+                if (string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleGetTcpJobsAsync(response).ConfigureAwait(false);
+                    return;
+                }
+            }
+            
+            var methodError = new Dictionary<string, object> { ["error"] = "Method not allowed or endpoint not found" };
+            await WriteJsonResponse(response, HttpStatusCode.MethodNotAllowed, methodError).ConfigureAwait(false);
+        }
+        
+        private async Task HandleGetTcpTasksAsync(HttpListenerResponse response)
+        {
+            try
+            {
+                var tasks = _getTcpTasksCallback?.Invoke() ?? new List<Configuration.TcpPrinterTask>();
+                var result = tasks.Select(t => new Dictionary<string, object>
+                {
+                    ["printerName"] = t.PrinterName,
+                    ["port"] = t.Port,
+                    ["printMode"] = t.PrintMode
+                }).ToList();
+                
+                await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"获取 TCP 任务列表失败：{ex.Message}");
+                var error = new Dictionary<string, object> { ["error"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleAddTcpTaskAsync(HttpListenerResponse response, string bodyText, CancellationToken token)
+        {
+            try
+            {
+                var data = ParseJsonToDictionary(bodyText);
+                var printerName = data.ContainsKey("printerName") ? data["printerName"]?.ToString() : "";
+                var port = data.ContainsKey("port") && int.TryParse(data["port"]?.ToString(), out var p) ? p : 9100;
+                var printMode = data.ContainsKey("printMode") ? data["printMode"]?.ToString() : "自动";
+                
+                if (string.IsNullOrWhiteSpace(printerName))
+                {
+                    var error = new Dictionary<string, object> { ["error"] = "printerName is required" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                if (port < 1 || port > 65535)
+                {
+                    var error = new Dictionary<string, object> { ["error"] = "端口范围必须在 1 - 65535 之间" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                var task = new Configuration.TcpPrinterTask
+                {
+                    PrinterName = printerName.Trim(),
+                    Port = port,
+                    PrintMode = string.IsNullOrWhiteSpace(printMode) ? "自动" : printMode.Trim()
+                };
+                
+                var result = _addTcpTaskCallback?.Invoke(task) ?? (false, "TCP 服务回调未设置");
+                
+                if (result.Success)
+                {
+                    Log($"通过WEB界面添加 TCP 任务：{task.PrinterName}@{task.Port} ({task.PrintMode})");
+                }
+                
+                await WriteJsonResponse(response, result.Success ? HttpStatusCode.OK : HttpStatusCode.BadRequest, 
+                    new Dictionary<string, object>
+                    {
+                        ["success"] = result.Success,
+                        ["message"] = result.Message
+                    }).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"添加 TCP 任务失败：{ex.Message}");
+                var error = new Dictionary<string, object> { ["error"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleUpdateTcpTaskAsync(HttpListenerResponse response, int index, string bodyText, CancellationToken token)
+        {
+            try
+            {
+                var data = ParseJsonToDictionary(bodyText);
+                var printerName = data.ContainsKey("printerName") ? data["printerName"]?.ToString() : "";
+                var port = data.ContainsKey("port") && int.TryParse(data["port"]?.ToString(), out var p) ? p : 9100;
+                var printMode = data.ContainsKey("printMode") ? data["printMode"]?.ToString() : "自动";
+                
+                if (string.IsNullOrWhiteSpace(printerName))
+                {
+                    var error = new Dictionary<string, object> { ["error"] = "printerName is required" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                if (port < 1 || port > 65535)
+                {
+                    var error = new Dictionary<string, object> { ["error"] = "端口范围必须在 1 - 65535 之间" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                var task = new Configuration.TcpPrinterTask
+                {
+                    PrinterName = printerName.Trim(),
+                    Port = port,
+                    PrintMode = string.IsNullOrWhiteSpace(printMode) ? "自动" : printMode.Trim()
+                };
+                
+                var result = _updateTcpTaskCallback?.Invoke(index, task) ?? (false, "TCP 服务回调未设置");
+                
+                if (result.Success)
+                {
+                    Log($"通过WEB界面更新 TCP 任务[{index}]：{task.PrinterName}@{task.Port} ({task.PrintMode})");
+                }
+                
+                await WriteJsonResponse(response, result.Success ? HttpStatusCode.OK : HttpStatusCode.BadRequest, 
+                    new Dictionary<string, object>
+                    {
+                        ["success"] = result.Success,
+                        ["message"] = result.Message
+                    }).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"更新 TCP 任务失败：{ex.Message}");
+                var error = new Dictionary<string, object> { ["error"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleRemoveTcpTaskAsync(HttpListenerResponse response, int index, CancellationToken token)
+        {
+            try
+            {
+                var result = _removeTcpTaskCallback?.Invoke(index) ?? (false, "TCP 服务回调未设置");
+                
+                if (result.Success)
+                {
+                    Log($"通过WEB界面删除 TCP 任务[{index}]");
+                }
+                
+                await WriteJsonResponse(response, result.Success ? HttpStatusCode.OK : HttpStatusCode.BadRequest, 
+                    new Dictionary<string, object>
+                    {
+                        ["success"] = result.Success,
+                        ["message"] = result.Message
+                    }).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"删除 TCP 任务失败：{ex.Message}");
+                var error = new Dictionary<string, object> { ["error"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleGetTcpJobsAsync(HttpListenerResponse response)
+        {
+            try
+            {
+                var jobs = _getTcpJobsCallback?.Invoke() ?? new List<IppServerHost.TcpJob>();
+                var jobList = jobs.Select(j => new Dictionary<string, object>
+                {
+                    ["jobId"] = j.JobId,
+                    ["port"] = j.Port,
+                    ["printerName"] = j.PrinterName,
+                    ["clientIp"] = j.ClientIp,
+                    ["printMode"] = j.PrintMode,
+                    ["dataSizeBytes"] = j.DataSizeBytes,
+                    ["status"] = j.JobState == 9 ? "completed" : j.JobState == 8 ? "cancelled" : j.JobState == 5 ? "printing" : "pending",
+                    ["errorMessage"] = j.ErrorMessage ?? "",
+                    ["createdTime"] = j.CreatedTime.ToString("yyyy-MM-dd HH:mm:ss"),
+                    ["completedTime"] = j.CompletedTime != default(DateTime) ? j.CompletedTime.ToString("yyyy-MM-dd HH:mm:ss") : ""
+                }).ToList();
+                
+                await WriteJsonResponse(response, HttpStatusCode.OK, jobList).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"获取 TCP 作业列表失败：{ex.Message}");
                 var error = new Dictionary<string, object> { ["error"] = ex.Message };
                 await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
             }

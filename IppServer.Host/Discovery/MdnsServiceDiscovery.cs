@@ -831,15 +831,22 @@ namespace IppServer.Host.Discovery
         {
             try
             {
-                // 检查是否有管理员权限（通过尝试执行netsh命令来判断）
+                // 检查是否有管理员权限
                 if (!IsRunningAsAdministrator())
                 {
                     logCallback?.Invoke("提示：未以管理员权限运行，无法自动添加mDNS防火墙规则（UDP 5353端口）。");
                     return;
                 }
 
-                // 添加UDP 5353端口的防火墙规则（mDNS使用）
+                // 检查规则是否已存在
                 var ruleName = "IPP Server - mDNS (UDP 5353)";
+                if (FirewallRuleExists(ruleName))
+                {
+                    logCallback?.Invoke($"mDNS防火墙规则 '{ruleName}' 已存在，跳过添加。");
+                    return;
+                }
+
+                // 添加UDP 5353端口的防火墙规则（mDNS使用）
                 var command = $"advfirewall firewall add rule name=\"{ruleName}\" dir=in action=allow protocol=UDP localport={MdnsPort}";
                 
                 var processInfo = new ProcessStartInfo
@@ -858,10 +865,24 @@ namespace IppServer.Host.Discovery
                     if (process != null)
                     {
                         var output = process.StandardOutput.ReadToEnd();
+                        var error = process.StandardError.ReadToEnd();
                         process.WaitForExit(3000);
                         if (process.ExitCode == 0)
                         {
                             logCallback?.Invoke($"已添加mDNS防火墙规则（UDP {MdnsPort}端口）。");
+                        }
+                        else
+                        {
+                            // 检查是否是因为规则已存在（netsh在某些情况下可能返回非0退出码）
+                            var errorMsg = !string.IsNullOrWhiteSpace(error) ? error : output;
+                            if (errorMsg.Contains("已存在") || errorMsg.Contains("already exists") || errorMsg.Contains("对象已存在"))
+                            {
+                                logCallback?.Invoke($"mDNS防火墙规则 '{ruleName}' 已存在。");
+                            }
+                            else
+                            {
+                                logCallback?.Invoke($"添加mDNS防火墙规则失败：{errorMsg.Trim()}");
+                            }
                         }
                     }
                 }
@@ -869,6 +890,55 @@ namespace IppServer.Host.Discovery
             catch (Exception ex)
             {
                 logCallback?.Invoke($"添加mDNS防火墙规则时发生错误：{ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// 检查防火墙规则是否存在
+        /// </summary>
+        private static bool FirewallRuleExists(string ruleName)
+        {
+            try
+            {
+                if (!IsRunningAsAdministrator())
+                {
+                    return false;
+                }
+
+                // 使用 netsh 命令检查防火墙规则是否存在（兼容 Windows 7/10/11）
+                var command = $"advfirewall firewall show rule name=\"{ruleName}\"";
+                var processInfo = new ProcessStartInfo
+                {
+                    FileName = "netsh",
+                    Arguments = command,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                };
+
+                using (var process = Process.Start(processInfo))
+                {
+                    if (process == null)
+                    {
+                        return false;
+                    }
+
+                    var output = process.StandardOutput.ReadToEnd();
+                    process.WaitForExit(3000);
+
+                    // 如果规则存在，netsh 会输出规则信息
+                    // 如果不存在，通常会输出 "未找到规则" 或类似的错误信息
+                    return !string.IsNullOrWhiteSpace(output) && 
+                           !output.Contains("未找到") && 
+                           !output.Contains("not found") &&
+                           output.Contains(ruleName);
+                }
+            }
+            catch
+            {
+                return false;
             }
         }
 

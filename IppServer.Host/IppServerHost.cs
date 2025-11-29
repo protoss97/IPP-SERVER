@@ -58,6 +58,39 @@ namespace IppServer.Host
         // Web管理界面
         private WebUI.AdminWebUI _adminWebUI;
         
+        /// <summary>
+        /// 获取 AdminWebUI 实例（用于外部配置回调）
+        /// </summary>
+        public WebUI.AdminWebUI AdminWebUI => _adminWebUI;
+        
+        // TCP 9100 服务回调（由 MainForm 提供）
+        private Func<bool> _getTcpServiceStateCallback;
+        private Func<(bool Success, string Message)> _startTcpServiceCallback;
+        private Func<(bool Success, string Message)> _stopTcpServiceCallback;
+        private Func<List<Configuration.TcpPrinterTask>> _getTcpTasksCallback;
+        private Func<Configuration.TcpPrinterTask, (bool Success, string Message)> _addTcpTaskCallback;
+        private Func<int, (bool Success, string Message)> _removeTcpTaskCallback;
+        private Func<int, Configuration.TcpPrinterTask, (bool Success, string Message)> _updateTcpTaskCallback;
+        
+        // TCP 作业跟踪（类似 IPP 作业）
+        private readonly ConcurrentDictionary<int, TcpJob> _tcpJobs = new ConcurrentDictionary<int, TcpJob>();
+        private readonly object _tcpJobsLock = new object();
+        private int _nextTcpJobId = 1;
+        
+        public class TcpJob
+        {
+            public int JobId { get; set; }
+            public int Port { get; set; }
+            public string PrinterName { get; set; }
+            public string ClientIp { get; set; }
+            public string PrintMode { get; set; }
+            public long DataSizeBytes { get; set; }
+            public int JobState { get; set; } // 3=processing, 9=completed, 8=cancelled, 5=processing
+            public string ErrorMessage { get; set; }
+            public DateTime CreatedTime { get; set; }
+            public DateTime CompletedTime { get; set; }
+        }
+        
         public class CompletedJob
         {
             public int JobId { get; set; }
@@ -125,7 +158,7 @@ namespace IppServer.Host
             _jobHistoryFile = Path.Combine(_jobCacheDirectory, "jobs-history.json");
             LoadJobHistory();
             
-            // 初始化Web管理界面
+            // 初始化Web管理界面（TCP 回调稍后通过 SetTcpServiceCallbacks 设置）
             _adminWebUI = new WebUI.AdminWebUI(
                 _config,
                 _listener,
@@ -145,7 +178,147 @@ namespace IppServer.Host
                 () => IsIppServiceEnabled,
                 StartIppService,
                 StopIppService,
-                RestartIppService); // 传递配置重载回调、作业控制、日志和服务控制
+                RestartIppService,
+                () => GetTcpServiceState(),
+                () => StartTcpService(),
+                () => StopTcpService(),
+                () => GetTcpTasks(),
+                (task) => AddTcpTask(task),
+                (index) => RemoveTcpTask(index),
+                (index, task) => UpdateTcpTask(index, task),
+                () => GetTcpJobs()); // 传递配置重载回调、作业控制、日志和服务控制
+        }
+        
+        /// <summary>
+        /// 更新 AdminWebUI 的 TCP 服务回调（在 SetTcpServiceCallbacks 后调用）
+        /// </summary>
+        public void UpdateAdminWebUITcpCallbacks()
+        {
+            if (_adminWebUI != null)
+            {
+                _adminWebUI.ConfigureTcpServiceCallbacks(
+                    () => GetTcpServiceState(),
+                    () => StartTcpService(),
+                    () => StopTcpService(),
+                    () => GetTcpTasks(),
+                    (task) => AddTcpTask(task),
+                    (index) => RemoveTcpTask(index),
+                    (index, task) => UpdateTcpTask(index, task),
+                    () => GetTcpJobs());
+            }
+        }
+        
+        /// <summary>
+        /// 设置 TCP 9100 服务回调（由 MainForm 调用）
+        /// </summary>
+        public void SetTcpServiceCallbacks(
+            Func<bool> getState,
+            Func<(bool Success, string Message)> start,
+            Func<(bool Success, string Message)> stop,
+            Func<List<Configuration.TcpPrinterTask>> getTasks,
+            Func<Configuration.TcpPrinterTask, (bool Success, string Message)> addTask,
+            Func<int, (bool Success, string Message)> removeTask,
+            Func<int, Configuration.TcpPrinterTask, (bool Success, string Message)> updateTask)
+        {
+            _getTcpServiceStateCallback = getState;
+            _startTcpServiceCallback = start;
+            _stopTcpServiceCallback = stop;
+            _getTcpTasksCallback = getTasks;
+            _addTcpTaskCallback = addTask;
+            _removeTcpTaskCallback = removeTask;
+            _updateTcpTaskCallback = updateTask;
+            // 更新 AdminWebUI 的回调
+            UpdateAdminWebUITcpCallbacks();
+        }
+        
+        /// <summary>
+        /// 记录 TCP 打印作业
+        /// </summary>
+        public int RecordTcpJob(int port, string printerName, string clientIp, string printMode, long dataSize)
+        {
+            lock (_tcpJobsLock)
+            {
+                var jobId = _nextTcpJobId++;
+                var job = new TcpJob
+                {
+                    JobId = jobId,
+                    Port = port,
+                    PrinterName = printerName,
+                    ClientIp = clientIp,
+                    PrintMode = printMode,
+                    DataSizeBytes = dataSize,
+                    JobState = 5, // processing
+                    CreatedTime = DateTime.Now
+                };
+                _tcpJobs[jobId] = job;
+                return jobId;
+            }
+        }
+        
+        /// <summary>
+        /// 更新 TCP 作业状态
+        /// </summary>
+        public void UpdateTcpJobState(int jobId, int state, string errorMessage = null)
+        {
+            if (_tcpJobs.TryGetValue(jobId, out var job))
+            {
+                job.JobState = state;
+                if (state == 9 || state == 8) // completed or cancelled
+                {
+                    job.CompletedTime = DateTime.Now;
+                }
+                if (!string.IsNullOrEmpty(errorMessage))
+                {
+                    job.ErrorMessage = errorMessage;
+                }
+            }
+        }
+        
+        /// <summary>
+        /// 获取所有 TCP 作业
+        /// </summary>
+        public List<TcpJob> GetTcpJobs()
+        {
+            lock (_tcpJobsLock)
+            {
+                return _tcpJobs.Values.OrderByDescending(j => j.CreatedTime).ToList();
+            }
+        }
+        
+        // TCP 服务回调包装方法
+        private bool GetTcpServiceState()
+        {
+            return _getTcpServiceStateCallback?.Invoke() ?? false;
+        }
+        
+        private (bool Success, string Message) StartTcpService()
+        {
+            return _startTcpServiceCallback?.Invoke() ?? (false, "TCP 服务回调未设置");
+        }
+        
+        private (bool Success, string Message) StopTcpService()
+        {
+            return _stopTcpServiceCallback?.Invoke() ?? (false, "TCP 服务回调未设置");
+        }
+        
+        private List<Configuration.TcpPrinterTask> GetTcpTasks()
+        {
+            return _getTcpTasksCallback?.Invoke() ?? new List<Configuration.TcpPrinterTask>();
+        }
+        
+        private (bool Success, string Message) AddTcpTask(Configuration.TcpPrinterTask task)
+        {
+            return _addTcpTaskCallback?.Invoke(task) ?? (false, "TCP 服务回调未设置");
+        }
+        
+        private (bool Success, string Message) RemoveTcpTask(int index)
+        {
+            return _removeTcpTaskCallback?.Invoke(index) ?? (false, "TCP 服务回调未设置");
+        }
+        
+        private (bool Success, string Message) UpdateTcpTask(int index, Configuration.TcpPrinterTask task)
+        {
+            return _updateTcpTaskCallback?.Invoke(index, task) ?? (false, "TCP 服务回调未设置");
         }
 
         public bool IsIppServiceEnabled
@@ -2691,11 +2864,9 @@ namespace IppServer.Host
             }
         }
 
-        private void Log(string message)
+        public void Log(string message)
         {
-            _logCallback?.Invoke(message);
-            
-            // 存储日志用于WEB界面显示
+            // 先存储日志用于WEB界面显示
             lock (_logsLock)
             {
                 _logs.Add(new LogEntry
@@ -2710,6 +2881,10 @@ namespace IppServer.Host
                     _logs.RemoveRange(0, _logs.Count - MaxLogEntries);
                 }
             }
+            
+            // 然后调用回调（通常是 AppendLog，用于GUI显示）
+            // 注意：如果回调内部又调用 Log，需要防止循环调用
+            _logCallback?.Invoke(message);
         }
         
         /// <summary>

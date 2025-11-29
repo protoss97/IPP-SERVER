@@ -14,7 +14,7 @@ namespace IppServer.Host.Printing
     {
         private static readonly string[] HardwarePortPrefixes =
         {
-            "USB", "DOT4", "LPT", "COM", "IP_", "TCP", "WSD", "CN", "BRN", "\\\\", "HPSTANDARDTCPPORT", "RNP", "LAN"
+            "USB", "DOT4", "LPT", "COM", "IP_", "IPP", "TCP", "WSD", "CN", "BRN", "\\\\", "HPSTANDARDTCPPORT", "RNP", "LAN"
         };
 
         private static readonly string[] VirtualPortNames =

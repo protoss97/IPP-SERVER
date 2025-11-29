@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Security.Principal;
 using System.Text;
 
@@ -11,6 +13,7 @@ namespace IppServer.Host.Configuration
     internal static class FirewallManager
     {
         private const string RuleNamePrefix = "IPP Server - Port ";
+        private const string TcpRuleName = "IPP Server - TCP Ports";
 
         /// <summary>
         /// 检查当前是否以管理员权限运行
@@ -380,6 +383,112 @@ namespace IppServer.Host.Configuration
             }
 
             return success;
+        }
+
+        /// <summary>
+        /// 更新TCP打印机防火墙规则（使用单条规则包含所有TCP端口，使用netsh，兼容Windows 7/10/11）
+        /// </summary>
+        /// <param name="ports">TCP端口列表</param>
+        /// <param name="logCallback">日志回调</param>
+        /// <returns>是否成功</returns>
+        public static bool UpdateTcpFirewallRule(IEnumerable<int> ports, Action<string> logCallback = null)
+        {
+            try
+            {
+                // 检查是否以管理员权限运行
+                if (!IsRunningAsAdministrator())
+                {
+                    logCallback?.Invoke("警告：未以管理员权限运行，无法自动管理TCP防火墙规则。");
+                    if (ports != null && ports.Any())
+                    {
+                        var portList = string.Join(", ", ports);
+                        logCallback?.Invoke($"请手动在Windows防火墙中开放TCP端口：{portList}");
+                    }
+                    return false;
+                }
+
+                // 过滤有效的端口
+                var validPorts = ports?.Where(p => p >= 1 && p <= 65535).Distinct().OrderBy(p => p).ToList() ?? new List<int>();
+
+                // 如果规则已存在，先删除（因为netsh不支持直接修改端口列表）
+                if (FirewallRuleExists(TcpRuleName))
+                {
+                    logCallback?.Invoke($"检测到TCP防火墙规则已存在，正在更新...");
+                    if (!RemoveTcpFirewallRule(logCallback))
+                    {
+                        logCallback?.Invoke("删除旧TCP防火墙规则失败，将尝试覆盖。");
+                    }
+                }
+
+                // 如果没有端口，只删除规则即可
+                if (validPorts.Count == 0)
+                {
+                    logCallback?.Invoke("没有TCP端口需要开放，已清理TCP防火墙规则。");
+                    return true;
+                }
+
+                // 创建包含所有端口的规则（netsh支持逗号分隔的多个端口）
+                var portListStr = string.Join(",", validPorts);
+                var command = $"advfirewall firewall add rule name=\"{TcpRuleName}\" dir=in action=allow protocol=TCP localport={portListStr}";
+                var result = ExecuteNetshCommand(command, logCallback);
+
+                if (result)
+                {
+                    logCallback?.Invoke($"已更新TCP防火墙规则：'{TcpRuleName}' (端口: {string.Join(", ", validPorts)})");
+                }
+                else
+                {
+                    logCallback?.Invoke($"更新TCP防火墙规则失败。请手动在Windows防火墙中开放TCP端口：{string.Join(", ", validPorts)}");
+                }
+
+                return result;
+            }
+            catch (Exception ex)
+            {
+                logCallback?.Invoke($"更新TCP防火墙规则时发生错误：{ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 删除TCP防火墙规则（删除单条规则，使用netsh，兼容Windows 7/10/11）
+        /// </summary>
+        /// <param name="logCallback">日志回调</param>
+        /// <returns>是否成功</returns>
+        public static bool RemoveTcpFirewallRule(Action<string> logCallback = null)
+        {
+            try
+            {
+                // 检查规则是否存在
+                if (!FirewallRuleExists(TcpRuleName))
+                {
+                    logCallback?.Invoke($"TCP防火墙规则 '{TcpRuleName}' 不存在，跳过删除。");
+                    return true;
+                }
+
+                // 检查是否以管理员权限运行
+                if (!IsRunningAsAdministrator())
+                {
+                    logCallback?.Invoke("警告：未以管理员权限运行，无法删除TCP防火墙规则。");
+                    return false;
+                }
+
+                // 使用 netsh 命令删除防火墙规则（兼容 Windows 7/10/11）
+                var command = $"advfirewall firewall delete rule name=\"{TcpRuleName}\"";
+                var result = ExecuteNetshCommand(command, logCallback);
+
+                if (result)
+                {
+                    logCallback?.Invoke($"已删除TCP防火墙规则：'{TcpRuleName}'");
+                }
+
+                return result;
+            }
+            catch (Exception ex)
+            {
+                logCallback?.Invoke($"删除TCP防火墙规则时发生错误：{ex.Message}");
+                return false;
+            }
         }
     }
 }

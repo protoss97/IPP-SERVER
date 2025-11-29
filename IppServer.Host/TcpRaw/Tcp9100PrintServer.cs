@@ -21,6 +21,8 @@ namespace IppServer.Host.TcpRaw
         private const int ErrorInsufficientBuffer = 122;
 
         private readonly Action<string> _log;
+        private Func<int, string, string, string, long, int> _recordJobCallback; // 记录作业回调：返回 jobId
+        private Action<int, int, string> _updateJobStateCallback; // 更新作业状态回调
         private readonly SemaphoreSlim _clientSemaphore = new SemaphoreSlim(MaxConcurrentClients);
         private readonly List<TcpListener> _listeners = new List<TcpListener>();
         private readonly List<Task> _listenerTasks = new List<Task>();
@@ -34,6 +36,17 @@ namespace IppServer.Host.TcpRaw
         public Tcp9100PrintServer(Action<string> logCallback)
         {
             _log = logCallback ?? (_ => { });
+        }
+        
+        /// <summary>
+        /// 设置作业记录回调（由 IppServerHost 通过 MainForm 设置）
+        /// </summary>
+        public void SetJobCallbacks(
+            Func<int, string, string, string, long, int> recordJob,
+            Action<int, int, string> updateJobState)
+        {
+            _recordJobCallback = recordJob;
+            _updateJobStateCallback = updateJobState;
         }
 
         public bool IsRunning
@@ -209,8 +222,9 @@ namespace IppServer.Host.TcpRaw
 
                     var printerName = _portToPrinter.TryGetValue(port, out var pn) ? pn : string.Empty;
                     var printMode = _portToPrintMode.TryGetValue(port, out var pm) ? pm : "自动";
+                    var clientIp = ((IPEndPoint)client.Client.RemoteEndPoint)?.Address?.ToString() ?? "未知";
 
-                    _log($"接收到 TCP 客户端，源: {((IPEndPoint)client.Client.RemoteEndPoint).Address}，端口 {port} -> 打印机 [{printerName}] 模式 {printMode}");
+                    _log($"接收到 TCP 客户端，源: {clientIp}，端口 {port} -> 打印机 [{printerName}] 模式 {printMode}");
 
                     await _clientSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
 
@@ -218,7 +232,7 @@ namespace IppServer.Host.TcpRaw
                     {
                         try
                         {
-                            await HandleClientAsync(client, printerName, printMode, cancellationToken).ConfigureAwait(false);
+                            await HandleClientAsync(client, printerName, printMode, port, clientIp, cancellationToken).ConfigureAwait(false);
                         }
                         catch (Exception ex)
                         {
@@ -241,8 +255,9 @@ namespace IppServer.Host.TcpRaw
             }
         }
 
-        private async Task HandleClientAsync(TcpClient client, string printerName, string printMode, CancellationToken cancellationToken)
+        private async Task HandleClientAsync(TcpClient client, string printerName, string printMode, int port, string clientIp, CancellationToken cancellationToken)
         {
+            int jobId = 0;
             using (client)
             using (var networkStream = client.GetStream())
             using (var ms = new MemoryStream())
@@ -259,6 +274,10 @@ namespace IppServer.Host.TcpRaw
                     catch (IOException ioEx)
                     {
                         _log($"读取客户端数据失败: {ioEx.Message}");
+                        if (jobId > 0)
+                        {
+                            _updateJobStateCallback?.Invoke(jobId, 8, "读取数据失败：" + ioEx.Message); // cancelled
+                        }
                         return;
                     }
 
@@ -282,7 +301,32 @@ namespace IppServer.Host.TcpRaw
                     return;
                 }
 
-                await Task.Run(() => PrintBytesToPrinter(ms.ToArray(), printerName, printMode), cancellationToken).ConfigureAwait(false);
+                // 记录作业
+                var dataSize = ms.Length;
+                if (_recordJobCallback != null)
+                {
+                    jobId = _recordJobCallback(port, printerName, clientIp, printMode, dataSize);
+                }
+
+                try
+                {
+                    await Task.Run(() => PrintBytesToPrinter(ms.ToArray(), printerName, printMode, jobId), cancellationToken).ConfigureAwait(false);
+                    // 更新作业状态为完成
+                    if (jobId > 0)
+                    {
+                        _updateJobStateCallback?.Invoke(jobId, 9, null); // completed
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _log($"打印失败：{ex.Message}");
+                    // 更新作业状态为错误
+                    if (jobId > 0)
+                    {
+                        _updateJobStateCallback?.Invoke(jobId, 8, ex.Message); // error (使用 cancelled 状态码，但通过 errorMessage 区分)
+                    }
+                    throw;
+                }
             }
         }
 
@@ -302,21 +346,36 @@ namespace IppServer.Host.TcpRaw
             }
         }
 
-        private void PrintBytesToPrinter(byte[] data, string printerName, string printMode)
+        private void PrintBytesToPrinter(byte[] data, string printerName, string printMode, int jobId = 0)
         {
             if (data == null || data.Length == 0)
             {
                 _log("没有可打印的数据。");
+                if (jobId > 0)
+                {
+                    _updateJobStateCallback?.Invoke(jobId, 8, "没有可打印的数据");
+                }
                 return;
             }
 
             var dataType = GetPrinterDataType(printerName, printMode);
-            var docName = $"TCP9100 Job {DateTime.Now:yyyyMMddHHmmss}";
+            var docName = jobId > 0 ? $"TCP9100 Job #{jobId}" : $"TCP9100 Job {DateTime.Now:yyyyMMddHHmmss}";
             _log($"发送打印任务到 [{printerName}]，长度 {data.Length} 字节。模式: {printMode} -> 数据类型: {dataType}");
+
+            // 更新作业状态为打印中
+            if (jobId > 0)
+            {
+                _updateJobStateCallback?.Invoke(jobId, 5, null); // processing
+            }
 
             if (!SendRawDataToPrinter(data, printerName, docName, dataType))
             {
-                _log($"打印机 [{printerName}] 无法完成任务。");
+                var errorMsg = $"打印机 [{printerName}] 无法完成任务。";
+                _log(errorMsg);
+                if (jobId > 0)
+                {
+                    _updateJobStateCallback?.Invoke(jobId, 8, errorMsg);
+                }
             }
         }
 

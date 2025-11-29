@@ -1210,6 +1210,9 @@ namespace IppServer.Host.Ui
                 Port = port,
                 PrintMode = "自动"
             });
+            
+            // 更新TCP防火墙规则
+            UpdateTcpFirewallRules();
         }
 
         private void RemoveTcpTask()
@@ -1217,6 +1220,8 @@ namespace IppServer.Host.Ui
             if (_tcpTaskGrid.CurrentRow?.DataBoundItem is TcpPrinterTask task)
             {
                 _tcpTasks.Remove(task);
+                // 更新TCP防火墙规则
+                UpdateTcpFirewallRules();
             }
         }
 
@@ -1277,6 +1282,9 @@ namespace IppServer.Host.Ui
 
             try
             {
+                // 启动服务前，确保防火墙规则已更新
+                UpdateTcpFirewallRules();
+                
                 _tcpServer.Start(_tcpTasks);
                 PersistSettingsSilently();
                 UpdateTcpServiceStatus();
@@ -1405,7 +1413,7 @@ namespace IppServer.Host.Ui
 
         private void HandleTcpTaskCellValueChanged(DataGridViewCellEventArgs e)
         {
-            if (_tcpPrinterComboColumn == null || e.RowIndex < 0 || e.ColumnIndex != _tcpPrinterComboColumn.Index)
+            if (e.RowIndex < 0)
             {
                 return;
             }
@@ -1415,20 +1423,39 @@ namespace IppServer.Host.Ui
                 return;
             }
 
-            var newPrinter = task.PrinterName;
-            if (string.IsNullOrWhiteSpace(newPrinter))
+            // 检查是否是打印机名称列
+            if (_tcpPrinterComboColumn != null && e.ColumnIndex == _tcpPrinterComboColumn.Index)
             {
-                return;
-            }
+                var newPrinter = task.PrinterName;
+                if (string.IsNullOrWhiteSpace(newPrinter))
+                {
+                    return;
+                }
 
-            if (!ConfirmHostBasedPrinter(newPrinter))
-            {
-                task.PrinterName = _lastTcpPrinterSelection;
-                _tcpTaskGrid.Refresh();
+                if (!ConfirmHostBasedPrinter(newPrinter))
+                {
+                    task.PrinterName = _lastTcpPrinterSelection;
+                    _tcpTaskGrid.Refresh();
+                }
+                else
+                {
+                    _lastTcpPrinterSelection = newPrinter;
+                    PersistSettingsSilently();
+                    // 更新TCP防火墙规则（端口可能未变，但打印机变化可能影响有效任务）
+                    UpdateTcpFirewallRules();
+                }
             }
-            else
+            // 检查是否是端口列（列索引为2，端口列）
+            else if (e.ColumnIndex == 2)
             {
-                _lastTcpPrinterSelection = newPrinter;
+                // 端口变化，更新防火墙规则
+                PersistSettingsSilently();
+                UpdateTcpFirewallRules();
+            }
+            // 检查是否是打印模式列（列索引为3）
+            else if (e.ColumnIndex == 3)
+            {
+                // 打印模式变化，不需要更新防火墙
                 PersistSettingsSilently();
             }
         }
@@ -1621,6 +1648,125 @@ namespace IppServer.Host.Ui
                 var config = ServerConfig.FromUserInput(_settings.BasePrefix, _settings.PrinterMappings);
                 _host = new IppServerHost(config, AppendLog, _settings.EnableMdnsDiscovery);
                 _host.IppServiceStateChanged += OnIppServiceStateChanged;
+                
+                // 设置 TCP 服务回调
+                _host.SetTcpServiceCallbacks(
+                    () => _tcpServer?.IsRunning ?? false,
+                    () => {
+                        try
+                        {
+                            StartTcpService(interactive: false);
+                            return (true, "TCP 服务已启动");
+                        }
+                        catch (Exception ex)
+                        {
+                            return (false, ex.Message);
+                        }
+                    },
+                    () => {
+                        try
+                        {
+                            StopTcpService(interactive: false);
+                            return (true, "TCP 服务已停止");
+                        }
+                        catch (Exception ex)
+                        {
+                            return (false, ex.Message);
+                        }
+                    },
+                    () => _tcpTasks?.ToList() ?? new List<TcpPrinterTask>(),
+                    (task) => {
+                        try
+                        {
+                            if (_tcpTasks == null) return (false, "TCP 任务列表未初始化");
+                            _tcpTasks.Add(task);
+                            PersistSettingsSilently();
+                            // 更新TCP防火墙规则
+                            UpdateTcpFirewallRules();
+                            return (true, "TCP 任务已添加");
+                        }
+                        catch (Exception ex)
+                        {
+                            return (false, ex.Message);
+                        }
+                    },
+                    (index) => {
+                        try
+                        {
+                            if (_tcpTasks == null || index < 0 || index >= _tcpTasks.Count)
+                                return (false, "无效的任务索引");
+                            _tcpTasks.RemoveAt(index);
+                            PersistSettingsSilently();
+                            // 更新TCP防火墙规则
+                            UpdateTcpFirewallRules();
+                            return (true, "TCP 任务已删除");
+                        }
+                        catch (Exception ex)
+                        {
+                            return (false, ex.Message);
+                        }
+                    },
+                    (index, task) => {
+                        try
+                        {
+                            if (_tcpTasks == null || index < 0 || index >= _tcpTasks.Count)
+                                return (false, "无效的任务索引");
+                            _tcpTasks[index] = task;
+                            PersistSettingsSilently();
+                            // 更新TCP防火墙规则
+                            UpdateTcpFirewallRules();
+                            return (true, "TCP 任务已更新");
+                        }
+                        catch (Exception ex)
+                        {
+                            return (false, ex.Message);
+                        }
+                    });
+                
+                // 重新设置IPP服务回调，包装启动逻辑以支持TCP服务自动启动
+                _host.AdminWebUI?.ConfigureServiceControlCallbacks(
+                    () => _host?.IsIppServiceEnabled ?? false,
+                    () => {
+                        var result = _host.StartIppService();
+                        if (result.Success)
+                        {
+                            // 检查设置并启动TCP服务
+                            StartTcpServiceIfEnabled();
+                        }
+                        return result;
+                    },
+                    () => {
+                        var result = _host.StopIppService();
+                        if (result.Success)
+                        {
+                            // 停止TCP服务
+                            StopTcpServiceIfRunning();
+                        }
+                        return result;
+                    },
+                    () => {
+                        var stopResult = _host.StopIppService();
+                        if (stopResult.Success)
+                        {
+                            StopTcpServiceIfRunning();
+                            var startResult = _host.StartIppService();
+                            if (startResult.Success)
+                            {
+                                StartTcpServiceIfEnabled();
+                            }
+                            return startResult;
+                        }
+                        return stopResult;
+                    });
+                
+                // 设置 TCP 服务的作业记录回调
+                if (_tcpServer != null && _host != null)
+                {
+                    _tcpServer.SetJobCallbacks(
+                        (port, printerName, clientIp, printMode, dataSize) => _host.RecordTcpJob(port, printerName, clientIp, printMode, dataSize),
+                        (jobId, state, errorMessage) => _host.UpdateTcpJobState(jobId, state, errorMessage));
+                }
+                
                 _host.Start();
                 var displayPrefix = _host.DisplayBasePrefix ?? config.BasePrefix;
                 UpdateStatus(true, displayPrefix);
@@ -1686,6 +1832,8 @@ namespace IppServer.Host.Ui
             UpdateStatus(_host != null, prefix);
         }
 
+        private bool _isLoggingToHost = false; // 防止循环调用的标志
+        
         private void AppendLog(string message)
         {
             if (InvokeRequired)
@@ -1698,6 +1846,25 @@ namespace IppServer.Host.Ui
             _logTextBox.AppendText(line + Environment.NewLine);
             _logTextBox.SelectionStart = _logTextBox.TextLength;
             _logTextBox.ScrollToCaret();
+            
+            // 同时将日志发送到 IppServerHost，以便 WebUI 可以显示
+            // 使用标志防止循环调用（因为 _host.Log 会调用 _logCallback，而 _logCallback 就是 AppendLog）
+            if (_host != null && !_isLoggingToHost)
+            {
+                try
+                {
+                    _isLoggingToHost = true;
+                    _host.Log(message);
+                }
+                catch
+                {
+                    // 忽略错误，避免影响GUI日志显示
+                }
+                finally
+                {
+                    _isLoggingToHost = false;
+                }
+            }
         }
 
         private static List<string> BuildAccessibleUrls(string basePrefix)
@@ -2313,6 +2480,8 @@ namespace IppServer.Host.Ui
                 return;
             }
             PersistSettingsSilently();
+            // TCP任务列表变化时，更新防火墙规则
+            UpdateTcpFirewallRules();
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -2565,6 +2734,35 @@ namespace IppServer.Host.Ui
             }
 
             Icon ??= SystemIcons.Application;
+        }
+
+        /// <summary>
+        /// 更新TCP打印机防火墙规则（使用单条规则管理所有TCP端口）
+        /// </summary>
+        private void UpdateTcpFirewallRules()
+        {
+            try
+            {
+                if (_tcpTasks == null || _tcpTasks.Count == 0)
+                {
+                    // 如果没有TCP任务，删除TCP防火墙规则
+                    FirewallManager.RemoveTcpFirewallRule(AppendLog);
+                    return;
+                }
+
+                // 获取所有TCP任务的端口列表（只包含已配置打印机的任务）
+                IEnumerable<int> ports = _tcpTasks
+                    .Where(t => !string.IsNullOrWhiteSpace(t.PrinterName) && t.Port > 0)
+                    .Select(t => t.Port)
+                    .Distinct();
+
+                // 更新防火墙规则（单条规则包含所有端口）
+                FirewallManager.UpdateTcpFirewallRule(ports, AppendLog);
+            }
+            catch (Exception ex)
+            {
+                AppendLog($"更新TCP防火墙规则时发生错误：{ex.Message}");
+            }
         }
 
         /// <summary>
