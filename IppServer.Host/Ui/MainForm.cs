@@ -291,7 +291,8 @@ namespace IppServer.Host.Ui
                 BackColor = System.Drawing.Color.White
             };
             rootLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+            // 底部状态栏高度控制得更紧凑一些
+            rootLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
 
             _tabControl.Dock = DockStyle.Fill;
             rootLayout.Controls.Add(_tabControl, 0, 0);
@@ -608,20 +609,53 @@ namespace IppServer.Host.Ui
             var panel = new Panel
             {
                 Dock = DockStyle.Fill,
-                Padding = new Padding(12, 2, 12, 2),
+                // 紧凑的上下内边距，让状态栏高度更贴合文字
+                Padding = new Padding(12, 4, 12, 4),
                 BackColor = Color.FromArgb(245, 245, 245)
             };
 
-            _sharedStatusLabel.Dock = DockStyle.Fill;
+            // 使用水平布局：前缀 + IPP 状态 + TCP 状态，分别可以设置颜色
+            var layout = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                AutoSize = false,
+                Padding = new Padding(0, 0, 0, 0)
+            };
+
+            _sharedStatusLabel.AutoSize = true;
             _sharedStatusLabel.TextAlign = ContentAlignment.MiddleLeft;
             _sharedStatusLabel.Font = new Font(Font, FontStyle.Bold);
-            panel.Controls.Add(_sharedStatusLabel);
+            _sharedStatusLabel.Text = "服务状态：";
+            layout.Controls.Add(_sharedStatusLabel);
+
             _statusLabel.AutoSize = false;
-            _statusLabel.Dock = DockStyle.Fill;
-            _statusLabel.Text = "IPP 服务：未启动";
+            _statusLabel.AutoSize = true;
+            _statusLabel.Margin = new Padding(8, 0, 0, 0);
+            _statusLabel.Text = "IPP 服务：未就绪";
+            _statusLabel.ForeColor = Color.Gray;
+            layout.Controls.Add(_statusLabel);
+
+            // 两个服务状态之间的竖线分隔符
+            var separatorLabel = new Label
+            {
+                AutoSize = true,
+                Text = "|",
+                ForeColor = Color.Gray,
+                Margin = new Padding(8, 0, 8, 0)
+            };
+            layout.Controls.Add(separatorLabel);
+
             _tcpStatusLabel.AutoSize = false;
-            _tcpStatusLabel.Dock = DockStyle.Fill;
-            _tcpStatusLabel.Text = "TCP 服务：未启动";
+            _tcpStatusLabel.AutoSize = true;
+            _tcpStatusLabel.Margin = new Padding(0, 0, 0, 0);
+            _tcpStatusLabel.Text = "TCP 9100 服务：离线";
+            _tcpStatusLabel.ForeColor = Color.Gray;
+
+            layout.Controls.Add(_tcpStatusLabel);
+
+            panel.Controls.Add(layout);
 
             UpdateSharedStatusLabelText();
 
@@ -1339,7 +1373,9 @@ namespace IppServer.Host.Ui
         private void UpdateTcpServiceStatus()
         {
             var running = _tcpServer?.IsRunning ?? false;
-            _tcpStatusLabel.Text = running ? "TCP 服务：运行中" : "TCP 服务：未启动";
+            // 企业级运维风格文案：在线 / 离线
+            _tcpStatusLabel.Text = running ? "TCP 9100 服务：在线" : "TCP 9100 服务：离线";
+            _tcpStatusLabel.ForeColor = running ? Color.ForestGreen : Color.DarkGray;
             _tcpStartButton.Enabled = !running;
             _tcpStopButton.Enabled = running;
             _tcpTaskGrid.Enabled = !running;
@@ -1350,7 +1386,8 @@ namespace IppServer.Host.Ui
 
         private void UpdateSharedStatusLabelText()
         {
-            _sharedStatusLabel.Text = $"{_statusLabel.Text} / {_tcpStatusLabel.Text}";
+            // 目前仅作为前缀标签，颜色在单独的状态标签上体现
+            _sharedStatusLabel.Text = "服务状态：";
         }
 
         private void HandleTcpTaskCellBeginEdit(DataGridViewCellCancelEventArgs e)
@@ -1510,14 +1547,28 @@ namespace IppServer.Host.Ui
         {
             if (!hostRunning)
             {
-                _statusLabel.Text = "IPP 服务：未启动";
+                // Web 宿主未就绪时，认为 IPP 服务整体“未就绪”
+                _statusLabel.Text = "IPP 服务：未就绪";
+                _statusLabel.ForeColor = Color.Gray;
+                UpdateSharedStatusLabelText();
                 return;
             }
 
             var displayPrefix = prefix ?? _host?.DisplayBasePrefix ?? _settings.BasePrefix;
-            _statusLabel.Text = ippRunning
-                ? $"IPP 服务：运行中 ({displayPrefix})"
-                : $"IPP 服务：暂停 ({displayPrefix})";
+            if (ippRunning)
+            {
+                // 宿主就绪且 IPP 服务开启：在线
+                _statusLabel.Text = $"IPP 服务：在线 ({displayPrefix})";
+                _statusLabel.ForeColor = Color.ForestGreen;
+            }
+            else
+            {
+                // 宿主已就绪但 IPP 未启用/已停止：离线
+                _statusLabel.Text = $"IPP 服务：离线 ({displayPrefix})";
+                _statusLabel.ForeColor = Color.DarkGray;
+            }
+
+            UpdateSharedStatusLabelText();
         }
 
         private void StartIppServiceFromUi()
