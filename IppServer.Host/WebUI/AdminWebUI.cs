@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using IppServer.Host.Configuration;
+using IppServer.Host.Printing;
 
 namespace IppServer.Host.WebUI
 {
@@ -2990,29 +2991,11 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
 
         #region 辅助方法
 
-        private static bool IsVirtualPrinter(string printerName)
-        {
-            if (string.IsNullOrEmpty(printerName))
-            {
-                return true;
-            }
-
-            var name = printerName.ToLower();
-            var virtualKeywords = new[] { "pdf", "xps", "fax", "onenote", "microsoft print to pdf", "microsoft xps document writer", "send to onenote", "snagit", "cutepdf", "bullzip", "primo", "dopdf" };
-            return virtualKeywords.Any(keyword => name.Contains(keyword));
-        }
-
         private static List<string> GetPhysicalPrinters()
         {
-            var physicalPrinters = new List<string>();
-            foreach (string printer in PrinterSettings.InstalledPrinters)
-            {
-                if (!IsVirtualPrinter(printer))
-                {
-                    physicalPrinters.Add(printer);
-                }
-            }
-            return physicalPrinters;
+            // 使用公共的打印机过滤工具类，与 GUI 端保持一致的过滤逻辑
+            // 该工具类使用 WMI + 端口/驱动名称综合判断，比仅通过名称关键字更准确
+            return Printing.PrinterFilter.GetPhysicalPrinters();
         }
 
         private static Dictionary<string, object> GetPrinterDetails(string printerName)

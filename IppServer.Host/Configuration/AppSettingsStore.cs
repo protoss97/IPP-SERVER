@@ -8,6 +8,7 @@ namespace IppServer.Host.Configuration
     internal static class AppSettingsStore
     {
         private const string FileName = "appsettings.json";
+        private const string CompanyFolderName = "IppServer";
 
         private static readonly DataContractJsonSerializer Serializer =
             new(typeof(AppSettings), new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true });
@@ -51,9 +52,15 @@ namespace IppServer.Host.Configuration
             }
         }
 
-        private static string GetPath()
+        /// <summary>
+        /// 获取配置文件完整路径（面向单位/服务器版本）：
+        /// 使用公共应用数据目录：%ProgramData%\IppServer\appsettings.json
+        /// </summary>
+        public static string GetPath()
         {
-            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, FileName);
+            var baseDir = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            var appDir = Path.Combine(baseDir, CompanyFolderName);
+            return Path.Combine(appDir, FileName);
         }
     }
 }

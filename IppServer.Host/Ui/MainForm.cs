@@ -12,6 +12,7 @@ using System.Windows.Forms;
 using System.Management;
 using System.Runtime.InteropServices;
 using IppServer.Host.Configuration;
+using IppServer.Host.Printing;
 using IppServer.Host.TcpRaw;
 using Microsoft.Win32;
 using System.Reflection;
@@ -117,7 +118,8 @@ namespace IppServer.Host.Ui
         {
             try
             {
-                var configPath = System.IO.Path.Combine(System.AppDomain.CurrentDomain.BaseDirectory, "appsettings.json");
+                // 与 AppSettingsStore 使用相同的配置文件路径（%ProgramData%\IppServer\appsettings.json）
+                var configPath = Configuration.AppSettingsStore.GetPath();
                 var configDir = System.IO.Path.GetDirectoryName(configPath);
                 var configFile = System.IO.Path.GetFileName(configPath);
                 
@@ -1969,129 +1971,22 @@ namespace IppServer.Host.Ui
 
         private List<string> GetFilteredPrinterNames()
         {
-            var filtered = new List<string>();
-            var fallback = new List<string>();
-
             try
             {
-                using (var searcher = new ManagementObjectSearcher("SELECT Name, PortName, Network, DriverName FROM Win32_Printer"))
-                using (var results = searcher.Get())
-                {
-                    foreach (ManagementObject printer in results)
-                    {
-                        var name = (printer["Name"] as string)?.Trim();
-                        if (string.IsNullOrEmpty(name))
-                        {
-                            continue;
-                        }
-
-                        fallback.Add(name);
-                        if (IsPhysicalOrNetworkPrinter(printer))
-                        {
-                            filtered.Add(name);
-                        }
-                    }
-                }
+                return Printing.PrinterFilter.GetPhysicalPrinters();
             }
             catch (Exception ex)
             {
                 AppendLog($"读取打印机信息失败，已显示全部打印机：{ex.Message}");
-            }
-
-            if (filtered.Count == 0)
-            {
-                if (fallback.Count == 0)
+                // 回退到显示所有打印机
+                var allPrinters = new List<string>();
+                foreach (string printer in PrinterSettings.InstalledPrinters)
                 {
-                    foreach (string printer in PrinterSettings.InstalledPrinters)
-                    {
-                        fallback.Add(printer);
-                    }
+                    allPrinters.Add(printer);
                 }
-                return fallback.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase).ToList();
+                return allPrinters.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase).ToList();
             }
-
-            return filtered.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase).ToList();
         }
-
-        private static bool IsPhysicalOrNetworkPrinter(ManagementBaseObject printer)
-        {
-            var port = (printer["PortName"] as string)?.Trim() ?? string.Empty;
-            var name = (printer["Name"] as string)?.Trim() ?? string.Empty;
-            var driver = (printer["DriverName"] as string)?.Trim() ?? string.Empty;
-            var isNetwork = printer["Network"] is bool flag && flag;
-
-            if (isNetwork)
-            {
-                return true;
-            }
-
-            if (string.IsNullOrEmpty(port))
-            {
-                return false;
-            }
-
-            var upperPort = port.ToUpperInvariant();
-            var upperName = name.ToUpperInvariant();
-            var upperDriver = driver.ToUpperInvariant();
-
-            if (IsVirtualPort(upperPort))
-            {
-                return false;
-            }
-
-            if (ContainsVirtualKeyword(upperName) || ContainsVirtualKeyword(upperDriver))
-            {
-                return false;
-            }
-
-            return HardwarePortPrefixes.Any(prefix => upperPort.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
-        }
-
-        private static bool IsVirtualPort(string port)
-        {
-            foreach (var blocked in VirtualPortNames)
-            {
-                if (port.StartsWith(blocked, StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private static bool ContainsVirtualKeyword(string source)
-        {
-            if (string.IsNullOrEmpty(source))
-            {
-                return false;
-            }
-
-            foreach (var keyword in VirtualPrinterKeywords)
-            {
-                if (source.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        private static readonly string[] HardwarePortPrefixes =
-        {
-            "USB", "DOT4", "LPT", "COM", "IP_", "TCP", "WSD", "CN", "BRN", "\\\\", "HPSTANDARDTCPPORT", "RNP", "LAN"
-        };
-
-        private static readonly string[] VirtualPortNames =
-        {
-            "FILE:", "PORTPROMPT:", "NUL:", "XPSPORT:", "SHRFAX:", "FAX:", "DOCUPRINT", "HPFAX", "SMARTPORT"
-        };
-
-        private static readonly string[] VirtualPrinterKeywords =
-        {
-            "PDF", "XPS", "FAX", "ONENOTE", "SNAGIT", "虚拟", "MICROSOFT PRINT"
-        };
 
         private static bool IsPortAvailable(string hostValue, int port)
         {
@@ -2513,6 +2408,21 @@ namespace IppServer.Host.Ui
             _settings.TcpPrinterTasks = _tcpTasks.ToList();
             _settings.LastUsedPort = (int)_portInput.Value;
             AppSettingsStore.Save(_settings);
+
+            // 如果宿主已创建，则在配置变更后通知宿主进行热更新，
+            // 这样 Web 管理界面看到的共享队列与 GUI 始终保持一致。
+            // ReloadConfig 只读取配置并更新 ServerConfig，不会再次写文件，避免循环。
+            if (_host != null)
+            {
+                try
+                {
+                    _host.ReloadConfig();
+                }
+                catch (Exception ex)
+                {
+                    AppendLog($"通知服务重载配置失败：{ex.Message}");
+                }
+            }
         }
 
         private bool HasValidPrinterMappings(out string error)

@@ -108,8 +108,20 @@ namespace IppServer.Host
             _logCallback = logCallback;
             _enableMdnsDiscovery = enableMdnsDiscovery;
             _listener.Prefixes.Add(config.BasePrefix);
-            _jobCacheDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "job-cache");
+            
+            // 添加根路径监听前缀，以便处理根路径请求并自动跳转到管理界面
+            var rootPrefix = BuildRootPrefix(config.BasePrefix);
+            if (!string.IsNullOrEmpty(rootPrefix) && rootPrefix != config.BasePrefix)
+            {
+                _listener.Prefixes.Add(rootPrefix);
+            }
+
+            // 作业缓存目录改为公共应用数据目录下：%ProgramData%\IppServer\job-cache
+            var programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+            var appDataDir = Path.Combine(programData, "IppServer");
+            _jobCacheDirectory = Path.Combine(appDataDir, "job-cache");
             Directory.CreateDirectory(_jobCacheDirectory);
+
             _jobHistoryFile = Path.Combine(_jobCacheDirectory, "jobs-history.json");
             LoadJobHistory();
             
@@ -415,6 +427,59 @@ namespace IppServer.Host
             }
         }
         
+        private static string BuildRootPrefix(string prefix)
+        {
+            if (string.IsNullOrEmpty(prefix))
+            {
+                return "http://+:8631/";
+            }
+            
+            try
+            {
+                // 提取协议、主机和端口，构建根路径前缀
+                // 例如：http://+:8631/printers/ -> http://+:8631/
+                var match = System.Text.RegularExpressions.Regex.Match(prefix, @"^(https?://[^/]+)/", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (match.Success)
+                {
+                    return match.Groups[1].Value + "/";
+                }
+                
+                // 如果正则表达式失败，尝试使用 Uri 解析
+                var uri = new Uri(prefix);
+                var scheme = uri.Scheme;
+                var host = uri.Host;
+                var port = uri.Port;
+                
+                // 如果原始前缀包含 + 或 *，保持通配符
+                if (prefix.Contains("://+") || prefix.Contains("://*"))
+                {
+                    var wildcard = prefix.Contains("://+") ? "+" : "*";
+                    return $"{scheme}://{wildcard}:{port}/";
+                }
+                
+                // 否则使用解析出的主机
+                return $"{scheme}://{host}:{port}/";
+            }
+            catch
+            {
+                // 如果解析失败，尝试使用正则表达式提取
+                try
+                {
+                    var match = System.Text.RegularExpressions.Regex.Match(prefix, @"^(https?://[^/]+)/", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                    if (match.Success)
+                    {
+                        return match.Groups[1].Value + "/";
+                    }
+                }
+                catch
+                {
+                    // 忽略
+                }
+                
+                return "http://+:8631/";
+            }
+        }
+        
         private static List<string> GetLocalIpAddresses()
         {
             var ips = new List<string>();
@@ -533,6 +598,22 @@ namespace IppServer.Host
 
             try
             {
+                // 根路径自动跳转到管理界面（优先处理）
+                if (string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) && 
+                    (absolutePath == "/" || absolutePath == ""))
+                {
+                    string rootPath;
+                    lock (_configLock)
+                    {
+                        rootPath = ExtractPathFromPrefix(_config.BasePrefix);
+                    }
+                    var adminPath = rootPath.TrimEnd('/') + "/admin";
+                    response.StatusCode = (int)HttpStatusCode.Redirect;
+                    response.RedirectLocation = adminPath;
+                    response.Close();
+                    return;
+                }
+
                 // Web管理API（支持任意HTTP方法）
                 // 动态识别API路径：/{prefix}/api/... 或 /api/...
                 if (path.StartsWith("api/", StringComparison.OrdinalIgnoreCase) ||
@@ -548,7 +629,7 @@ namespace IppServer.Host
                     
                     // 管理界面路由 - 支持 /{prefix}/admin 和 /admin
                     // 动态识别路径格式：/{prefix}/admin 或 /admin
-                    if (normalizedPath == "admin" || normalizedPath == "admin/" || normalizedPath == "" ||
+                    if (normalizedPath == "admin" || normalizedPath == "admin/" ||
                         System.Text.RegularExpressions.Regex.IsMatch(normalizedPath, @"^[^/]+/admin/?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                     {
                         await _adminWebUI.WriteAdminPageAsync(response).ConfigureAwait(false);
@@ -1542,19 +1623,96 @@ namespace IppServer.Host
 
         private string BuildStatusHtml()
         {
+            // 判断是否监听所有网卡
+            string basePrefix;
+            lock (_configLock)
+            {
+                basePrefix = _config.BasePrefix;
+            }
+            var isListenAll = basePrefix.Contains("://+") || basePrefix.Contains("://*") || basePrefix.Contains("://0.0.0.0");
+            var localIps = GetLocalIpAddresses();
+            var port = ExtractPortFromPrefix(basePrefix);
+            var path = ExtractPathFromPrefix(basePrefix);
+            
             var sb = new StringBuilder();
-            sb.Append("<!DOCTYPE html><html lang=\"zh-cn\"><head><meta charset=\"utf-8\"/>");
+            sb.Append("<!DOCTYPE html><html lang=\"zh-cn\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>");
             sb.Append("<title>IPP Server 状态</title>");
-            sb.Append("<style>body{font-family:'Segoe UI',sans-serif;background:#f6f7fb;color:#222;padding:24px;}h1{margin-top:0;}table{border-collapse:collapse;width:100%;margin-bottom:24px;}th,td{border:1px solid #d9dce3;padding:8px;text-align:left;}th{background:#eceef3;}code{background:#eef;padding:2px 4px;border-radius:4px;}ul{padding-left:18px;}section{margin-bottom:32px;}button{background:#0078d4;color:white;border:none;padding:6px 12px;border-radius:4px;cursor:pointer;font-size:14px;}button:hover{background:#005a9e;}button:disabled{background:#ccc;cursor:not-allowed;}.test-msg{margin-top:8px;padding:8px;border-radius:4px;display:none;}.test-msg.success{background:#d4edda;color:#155724;border:1px solid #c3e6cb;}.test-msg.error{background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;}</style>");
-            sb.Append("<script>function testPrint(queueName,printerName){var btn=event.target;var originalText=btn.textContent;btn.disabled=true;btn.textContent='测试中...';var msgDiv=document.getElementById('test-msg-'+queueName);if(msgDiv){msgDiv.style.display='none';}var url='/printers/'+encodeURIComponent(queueName)+'?test=1&format=json';fetch(url,{method:'GET',headers:{'Accept':'application/json'}}).then(function(response){return response.json();}).then(function(data){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg '+(data.success?'success':'error');msgDiv.textContent=data.message;msgDiv.style.display='block';}if(data.success){setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},5000);}}).catch(function(error){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='测试打印失败：'+error.message;msgDiv.style.display='block';}});}</script>");
+            sb.Append("<style>");
+            sb.Append("*{box-sizing:border-box;margin:0;padding:0;}");
+            sb.Append("body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);min-height:100vh;padding:20px;color:#333;}");
+            sb.Append(".container{max-width:1200px;margin:0 auto;background:#fff;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,0.2);overflow:hidden;}");
+            sb.Append(".header{background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:#fff;padding:30px;position:relative;}");
+            sb.Append(".header h1{font-size:28px;font-weight:600;margin-bottom:10px;}");
+            sb.Append(".admin-link{position:absolute;top:30px;right:30px;background:rgba(255,255,255,0.2);color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:500;transition:all 0.3s;border:1px solid rgba(255,255,255,0.3);}");
+            sb.Append(".admin-link:hover{background:rgba(255,255,255,0.3);transform:translateY(-2px);box-shadow:0 4px 12px rgba(0,0,0,0.2);}");
+            sb.Append(".content{padding:30px;}");
+            sb.Append(".section{margin-bottom:30px;background:#f8f9fa;border-radius:8px;padding:20px;border:1px solid #e9ecef;}");
+            sb.Append(".section h2{font-size:20px;color:#495057;margin-bottom:15px;padding-bottom:10px;border-bottom:2px solid #dee2e6;}");
+            sb.Append(".address-list{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px;}");
+            sb.Append(".address-item{background:#e7f3ff;border:1px solid #b3d9ff;padding:8px 12px;border-radius:6px;font-family:'Courier New',monospace;font-size:13px;color:#0066cc;}");
+            sb.Append("table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.05);}");
+            sb.Append("th{background:#667eea;color:#fff;padding:12px;text-align:left;font-weight:600;font-size:14px;}");
+            sb.Append("td{padding:12px;border-bottom:1px solid #e9ecef;font-size:14px;}");
+            sb.Append("tr:hover{background:#f8f9fa;}");
+            sb.Append("code{background:#e7f3ff;color:#0066cc;padding:4px 8px;border-radius:4px;font-family:'Courier New',monospace;font-size:13px;border:1px solid #b3d9ff;}");
+            sb.Append("ul{list-style:none;padding:0;}");
+            sb.Append("ul li{background:#fff;padding:10px 15px;margin-bottom:8px;border-radius:6px;border-left:3px solid #667eea;box-shadow:0 2px 4px rgba(0,0,0,0.05);}");
+            sb.Append("ol{padding-left:20px;}");
+            sb.Append("ol li{margin-bottom:10px;line-height:1.6;}");
+            sb.Append(".btn{background:linear-gradient(135deg,#667eea 0%,#764ba2 100%);color:#fff;border:none;padding:8px 16px;border-radius:6px;cursor:pointer;font-size:14px;font-weight:500;transition:all 0.3s;box-shadow:0 2px 4px rgba(102,126,234,0.3);}");
+            sb.Append(".btn:hover{transform:translateY(-2px);box-shadow:0 4px 8px rgba(102,126,234,0.4);}");
+            sb.Append(".btn:active{transform:translateY(0);}");
+            sb.Append(".btn:disabled{background:#ccc;cursor:not-allowed;transform:none;box-shadow:none;}");
+            sb.Append(".btn-copy{background:#28a745;margin-left:8px;}");
+            sb.Append(".btn-copy:hover{background:#218838;box-shadow:0 4px 8px rgba(40,167,69,0.4);}");
+            sb.Append(".btn-group{display:flex;align-items:center;gap:8px;}");
+            sb.Append(".test-msg{margin-top:10px;padding:10px;border-radius:6px;display:none;font-size:13px;}");
+            sb.Append(".test-msg.success{background:#d4edda;color:#155724;border:1px solid #c3e6cb;}");
+            sb.Append(".test-msg.error{background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;}");
+            sb.Append(".empty-state{text-align:center;padding:40px;color:#6c757d;}");
+            sb.Append(".empty-state p{font-size:16px;}");
+            sb.Append("footer{text-align:center;padding:20px;color:#6c757d;border-top:1px solid #e9ecef;margin-top:30px;}");
+            sb.Append("@media (max-width:768px){.header{padding:20px;}.header h1{font-size:24px;}.admin-link{position:static;display:inline-block;margin-top:10px;}.content{padding:20px;}.address-list{flex-direction:column;}table{font-size:12px;}th,td{padding:8px;}}</style>");
+            sb.Append("<script>function testPrint(queueName,printerName){var btn=event.target;var originalText=btn.textContent;btn.disabled=true;btn.textContent='测试中...';var msgDiv=document.getElementById('test-msg-'+queueName);if(msgDiv){msgDiv.style.display='none';}var url='/printers/'+encodeURIComponent(queueName)+'?test=1&format=json';fetch(url,{method:'GET',headers:{'Accept':'application/json'}}).then(function(response){return response.json();}).then(function(data){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg '+(data.success?'success':'error');msgDiv.textContent=data.message;msgDiv.style.display='block';}if(data.success){setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},5000);}}).catch(function(error){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='测试打印失败：'+error.message;msgDiv.style.display='block';}});}function copyUri(uri,queueName){var btn=event.target;var originalText=btn.textContent;btn.disabled=true;btn.textContent='复制中...';var msgDiv=document.getElementById('test-msg-'+queueName);if(msgDiv){msgDiv.style.display='none';}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(uri).then(function(){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg success';msgDiv.textContent='地址已复制到剪贴板';msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}).catch(function(err){fallbackCopy(uri,btn,originalText,msgDiv);});}else{fallbackCopy(uri,btn,originalText,msgDiv);}}function fallbackCopy(text,btn,originalText,msgDiv){var textArea=document.createElement('textarea');textArea.value=text;textArea.style.position='fixed';textArea.style.left='-999999px';textArea.style.top='-999999px';document.body.appendChild(textArea);textArea.focus();textArea.select();try{var successful=document.execCommand('copy');btn.disabled=false;btn.textContent=originalText;if(successful){if(msgDiv){msgDiv.className='test-msg success';msgDiv.textContent='地址已复制到剪贴板';msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}else{if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='复制失败，请手动复制地址';msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}}catch(err){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='复制失败：'+err.message;msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}document.body.removeChild(textArea);}</script>");
             sb.Append("</head><body>");
+            sb.Append("<div class=\"container\">");
+            sb.Append("<div class=\"header\">");
             sb.Append("<h1>IPP Server 状态</h1>");
-            sb.AppendFormat("<p><strong>监听地址：</strong><code>{0}</code></p>", WebUtility.HtmlEncode(GetDisplayBasePrefix() ?? _config.BasePrefix));
+            var adminPath = path.TrimEnd('/') + "/admin";
+            sb.AppendFormat("<a href=\"{0}\" class=\"admin-link\">进入管理界面 →</a>", WebUtility.HtmlEncode(adminPath));
+            sb.Append("</div>");
+            sb.Append("<div class=\"content\">");
+            
+            // 监听地址部分
+            sb.Append("<div class=\"section\">");
+            sb.Append("<h2>监听地址</h2>");
+            if (isListenAll && localIps.Count > 0)
+            {
+                sb.Append("<p style=\"margin-bottom:10px;color:#6c757d;\">当前监听所有网卡，客户端可使用以下任一地址连接：</p>");
+                sb.Append("<div class=\"address-list\">");
+                foreach (var ip in localIps)
+                {
+                    var httpUrl = $"http://{ip}:{port}{path}";
+                    var ippUrl = $"ipp://{ip}:{port}{path}";
+                    sb.AppendFormat("<div class=\"address-item\">{0}</div>", WebUtility.HtmlEncode(httpUrl));
+                    sb.AppendFormat("<div class=\"address-item\">{0}</div>", WebUtility.HtmlEncode(ippUrl));
+                }
+                sb.Append("</div>");
+            }
+            else
+            {
+                var displayPrefix = GetDisplayBasePrefix() ?? basePrefix;
+                sb.AppendFormat("<p style=\"margin-bottom:10px;color:#6c757d;\">监听地址：</p>");
+                sb.AppendFormat("<div class=\"address-list\"><div class=\"address-item\">{0}</div></div>", WebUtility.HtmlEncode(displayPrefix));
+            }
+            sb.Append("</div>");
 
-            sb.Append("<section><h2>已共享的打印机</h2>");
+            // 已共享的打印机部分
+            sb.Append("<div class=\"section\">");
+            sb.Append("<h2>已共享的打印机</h2>");
             if (_config.QueueToPrinter.Count == 0)
             {
-                sb.Append("<p>当前尚未配置任何队列。请在管理控制台中添加本地打印机。</p>");
+                sb.Append("<div class=\"empty-state\"><p>当前尚未配置任何队列。请在管理控制台中添加本地打印机。</p></div>");
             }
             else
             {
@@ -1578,32 +1736,38 @@ namespace IppServer.Host
                     var sample = string.IsNullOrWhiteSpace(sampleBase)
                         ? BuildPrinterUri(kvp.Key)
                         : $"{sampleBase}/{WebUtility.HtmlEncode(kvp.Key)}";
-                    sb.AppendFormat("<tr><td><code>{0}</code></td><td>{1}</td><td><code>{2}</code></td><td><button onclick=\"testPrint('{3}','{4}')\">测试打印</button><div id=\"test-msg-{5}\" class=\"test-msg\"></div></td></tr>", 
-                        queue, printer, sample, safeQueue, safePrinter, queue);
+                    var safeSample = sample.Replace("'", "\\'").Replace("\"", "&quot;");
+                    sb.AppendFormat("<tr><td><code>{0}</code></td><td>{1}</td><td><code>{2}</code></td><td><div class=\"btn-group\"><button class=\"btn\" onclick=\"testPrint('{3}','{4}')\">测试打印</button><button class=\"btn btn-copy\" onclick=\"copyUri('{5}','{3}')\">复制地址</button></div><div id=\"test-msg-{6}\" class=\"test-msg\"></div></td></tr>", 
+                        queue, printer, sample, safeQueue, safePrinter, safeSample, queue);
                 }
                 sb.Append("</tbody></table>");
             }
-            sb.Append("</section>");
+            sb.Append("</div>");
 
-            sb.Append("<section><h2>本机已安装打印机</h2>");
-            if (PrinterSettings.InstalledPrinters.Count == 0)
+            // 本机已安装打印机部分
+            sb.Append("<div class=\"section\">");
+            sb.Append("<h2>本机已安装打印机</h2>");
+            var physicalPrinters = PrinterFilter.GetPhysicalPrinters();
+            if (physicalPrinters.Count == 0)
             {
-                sb.Append("<p>未检测到任何打印机。</p>");
+                sb.Append("<div class=\"empty-state\"><p>未检测到任何物理打印机。</p></div>");
             }
             else
             {
                 sb.Append("<ul>");
-                foreach (string printer in PrinterSettings.InstalledPrinters)
+                foreach (string printer in physicalPrinters)
                 {
                     sb.AppendFormat("<li>{0}</li>", WebUtility.HtmlEncode(printer));
                 }
                 sb.Append("</ul>");
             }
-            sb.Append("</section>");
+            sb.Append("</div>");
 
-            sb.Append("<section><h2>客户端连接提示</h2>");
+            // 客户端连接提示部分
+            sb.Append("<div class=\"section\">");
+            sb.Append("<h2>客户端连接提示</h2>");
             sb.Append("<ol>");
-            sb.Append("<li>在 Windows “添加打印机”向导中选择 <strong>IPP 设备</strong>。</li>");
+            sb.Append("<li>在 Windows \"添加打印机\"向导中选择 <strong>IPP 设备</strong>。</li>");
             var exampleBase = GetDisplayBasePrefix();
             if (string.IsNullOrWhiteSpace(exampleBase))
             {
@@ -1611,9 +1775,6 @@ namespace IppServer.Host
             }
             if (string.IsNullOrWhiteSpace(exampleBase))
             {
-                var localIps = GetLocalIpAddresses();
-                var port = ExtractPortFromPrefix(_config.BasePrefix);
-                var path = ExtractPathFromPrefix(_config.BasePrefix);
                 var exampleIp = localIps.FirstOrDefault(ip => !ip.StartsWith("169.254.", StringComparison.Ordinal)) ?? localIps.FirstOrDefault() ?? "服务器IP";
                 exampleBase = $"http://{exampleIp}:{port}{path}";
             }
@@ -1625,11 +1786,13 @@ namespace IppServer.Host
             sb.AppendFormat("<li>输入 URI：<code>{0}</code>。</li>", WebUtility.HtmlEncode(exampleUri));
             sb.Append("<li>客户端需安装对应打印机驱动，与服务端保持一致。</li>");
             sb.Append("</ol>");
-            sb.Append("</section>");
+            sb.Append("</div>");
 
             sb.Append("<footer><small>IPP Server &copy; ")
               .Append(DateTime.Now.Year)
-              .Append("</small></footer></body></html>");
+              .Append("</small></footer>");
+            sb.Append("</div></div>");
+            sb.Append("</body></html>");
             return sb.ToString();
         }
 
@@ -2432,6 +2595,12 @@ namespace IppServer.Host
                 lock (_configLock)
                 {
                     _listener.Prefixes.Add(_config.BasePrefix);
+                    // 添加根路径监听前缀
+                    var rootPrefix = BuildRootPrefix(_config.BasePrefix);
+                    if (!string.IsNullOrEmpty(rootPrefix) && rootPrefix != _config.BasePrefix)
+                    {
+                        _listener.Prefixes.Add(rootPrefix);
+                    }
                 }
                 
                 // 创建新的 CancellationTokenSource
