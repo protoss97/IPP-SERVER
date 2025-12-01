@@ -502,6 +502,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         <div class=""tab-headers"">
             <button class=""tab-header active"" data-tab=""status"">服务状态</button>
             <button class=""tab-header"" data-tab=""settings"">系统参数</button>
+            <button class=""tab-header"" data-tab=""restriction"">IP/MAC限制</button>
             <button class=""tab-header"" data-tab=""logs"">运行日志</button>
         </div>
         <div class=""tab-content"">
@@ -541,6 +542,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
             <div id=""tab-settings"" class=""tab-pane"">
                 <div class=""loading""><div class=""spinner""></div><p>正在加载系统参数...</p></div>
             </div>
+            " + LoadRestrictionHtml() + @"
             <div id=""tab-logs"" class=""tab-pane"">
                 <div class=""loading""><div class=""spinner""></div><p>正在加载运行日志...</p></div>
             </div>
@@ -893,10 +895,14 @@ function initSystemTabs() {
             this.classList.add('active');
             
             // 切换TAB内容
-            document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+            document.querySelectorAll('.tab-pane').forEach(p => {
+                p.classList.remove('active');
+                p.style.display = 'none';
+            });
             var pane = document.getElementById('tab-' + tabId);
             if (pane) {
                 pane.classList.add('active');
+                pane.style.display = 'block';
                 
                 // 根据TAB加载数据
                 if (tabId === 'settings') {
@@ -905,6 +911,15 @@ function initSystemTabs() {
                     loadSystemLogs();
                 } else if (tabId === 'status') {
                     loadServiceStatus();
+                } else if (tabId === 'restriction') {
+                    // 延迟一下确保DOM已更新
+                    setTimeout(function() {
+                        if (typeof loadRestriction === 'function') {
+                            loadRestriction();
+                        } else {
+                            console.error('loadRestriction 函数未定义');
+                        }
+                    }, 50);
                 }
             }
         });
@@ -2350,6 +2365,7 @@ loadServiceStatus();
 // 页面加载时加载打印机列表
 setTimeout(loadPrinters, 500);
 setInterval(loadPrinters, 10000); // 每10秒刷新一次
+" + LoadRestrictionJs() + @"
 </script>";
         }
 
@@ -2651,6 +2667,12 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                     await HandleClearSystemLogsAsync(response).ConfigureAwait(false);
                     return;
                 }
+            }
+            
+            if (remainingPath == "restriction" || remainingPath.StartsWith("restriction/", StringComparison.OrdinalIgnoreCase))
+            {
+                await HandleRestrictionApiAsync(request, response, remainingPath, token).ConfigureAwait(false);
+                return;
             }
             
             if (remainingPath == "logs/export")
@@ -4077,6 +4099,675 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 }
             }
             return sb.ToString();
+        }
+
+        private async Task HandleRestrictionApiAsync(HttpListenerRequest request, HttpListenerResponse response, string remainingPath, CancellationToken token)
+        {
+            try
+            {
+                var pathParts = remainingPath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                
+                // GET /api/system/restriction - 获取限制配置
+                if (pathParts.Length == 1 && string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleGetRestrictionAsync(response).ConfigureAwait(false);
+                    return;
+                }
+                
+                // PUT /api/system/restriction - 更新限制配置（启用/禁用、模式）
+                if (pathParts.Length == 1 && string.Equals(request.HttpMethod, "PUT", StringComparison.OrdinalIgnoreCase))
+                {
+                    var body = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
+                    var bodyText = Encoding.UTF8.GetString(body);
+                    await HandleUpdateRestrictionAsync(response, bodyText).ConfigureAwait(false);
+                    return;
+                }
+                
+                // POST /api/system/restriction/ip - 添加IP规则
+                if (pathParts.Length == 2 && pathParts[1] == "ip" && string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    var body = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
+                    var bodyText = Encoding.UTF8.GetString(body);
+                    await HandleAddIpRuleAsync(response, bodyText).ConfigureAwait(false);
+                    return;
+                }
+                
+                // DELETE /api/system/restriction/ip/{index} - 删除IP规则
+                if (pathParts.Length == 3 && pathParts[1] == "ip" && string.Equals(request.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (int.TryParse(pathParts[2], out var index))
+                    {
+                        await HandleRemoveIpRuleAsync(response, index).ConfigureAwait(false);
+                        return;
+                    }
+                }
+                
+                // POST /api/system/restriction/mac - 添加MAC规则
+                if (pathParts.Length == 2 && pathParts[1] == "mac" && string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    var body = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
+                    var bodyText = Encoding.UTF8.GetString(body);
+                    await HandleAddMacRuleAsync(response, bodyText).ConfigureAwait(false);
+                    return;
+                }
+                
+                // DELETE /api/system/restriction/mac/{index} - 删除MAC规则
+                if (pathParts.Length == 3 && pathParts[1] == "mac" && string.Equals(request.HttpMethod, "DELETE", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (int.TryParse(pathParts[2], out var index))
+                    {
+                        await HandleRemoveMacRuleAsync(response, index).ConfigureAwait(false);
+                        return;
+                    }
+                }
+                
+                var error = new Dictionary<string, object> { ["error"] = "API endpoint not found" };
+                await WriteJsonResponse(response, HttpStatusCode.NotFound, error).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var error = new Dictionary<string, object> { ["error"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleGetRestrictionAsync(HttpListenerResponse response)
+        {
+            try
+            {
+                var settings = Configuration.AppSettingsStore.Load();
+                var restriction = settings.IpMacRestriction ?? Configuration.IpMacRestriction.CreateDefault();
+                
+                var result = new Dictionary<string, object>
+                {
+                    ["enabled"] = restriction.Enabled,
+                    ["whitelistMode"] = restriction.WhitelistMode,
+                    ["ipRules"] = restriction.IpRules ?? new List<string>(),
+                    ["macRules"] = restriction.MacRules ?? new List<string>()
+                };
+                
+                await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var error = new Dictionary<string, object> { ["error"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleUpdateRestrictionAsync(HttpListenerResponse response, string bodyText)
+        {
+            try
+            {
+                var data = ParseJsonToDictionary(bodyText);
+                var settings = Configuration.AppSettingsStore.Load();
+                
+                if (settings.IpMacRestriction == null)
+                {
+                    settings.IpMacRestriction = Configuration.IpMacRestriction.CreateDefault();
+                }
+                
+                if (data.ContainsKey("enabled"))
+                {
+                    settings.IpMacRestriction.Enabled = Convert.ToBoolean(data["enabled"]);
+                }
+                
+                if (data.ContainsKey("whitelistMode"))
+                {
+                    settings.IpMacRestriction.WhitelistMode = Convert.ToBoolean(data["whitelistMode"]);
+                }
+                
+                Configuration.AppSettingsStore.Save(settings);
+                
+                // 通知服务重载配置（GUI端会通过FileSystemWatcher自动检测并刷新）
+                _reloadConfigCallback?.Invoke();
+                
+                var result = new Dictionary<string, object> { ["success"] = true };
+                await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var error = new Dictionary<string, object> { ["success"] = false, ["message"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleAddIpRuleAsync(HttpListenerResponse response, string bodyText)
+        {
+            try
+            {
+                var data = ParseJsonToDictionary(bodyText);
+                var rule = data.ContainsKey("rule") ? data["rule"]?.ToString() : "";
+                
+                if (string.IsNullOrWhiteSpace(rule))
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "IP规则不能为空" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                if (!Configuration.IpMacValidator.ValidateIpRule(rule, out var errorMessage))
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = $"IP规则格式无效：{errorMessage}" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                var settings = Configuration.AppSettingsStore.Load();
+                if (settings.IpMacRestriction == null)
+                {
+                    settings.IpMacRestriction = Configuration.IpMacRestriction.CreateDefault();
+                }
+                
+                if (settings.IpMacRestriction.IpRules == null)
+                {
+                    settings.IpMacRestriction.IpRules = new List<string>();
+                }
+                
+                if (settings.IpMacRestriction.IpRules.Contains(rule))
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "该IP规则已存在" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                settings.IpMacRestriction.IpRules.Add(rule);
+                Configuration.AppSettingsStore.Save(settings);
+                
+                // 通知服务重载配置（GUI端会通过FileSystemWatcher自动检测并刷新）
+                _reloadConfigCallback?.Invoke();
+                
+                var result = new Dictionary<string, object> { ["success"] = true };
+                await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var error = new Dictionary<string, object> { ["success"] = false, ["message"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleRemoveIpRuleAsync(HttpListenerResponse response, int index)
+        {
+            try
+            {
+                var settings = Configuration.AppSettingsStore.Load();
+                if (settings.IpMacRestriction == null || settings.IpMacRestriction.IpRules == null || index < 0 || index >= settings.IpMacRestriction.IpRules.Count)
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "无效的索引" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                settings.IpMacRestriction.IpRules.RemoveAt(index);
+                Configuration.AppSettingsStore.Save(settings);
+                
+                // 通知服务重载配置（GUI端会通过FileSystemWatcher自动检测并刷新）
+                _reloadConfigCallback?.Invoke();
+                
+                var result = new Dictionary<string, object> { ["success"] = true };
+                await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var error = new Dictionary<string, object> { ["success"] = false, ["message"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleAddMacRuleAsync(HttpListenerResponse response, string bodyText)
+        {
+            try
+            {
+                var data = ParseJsonToDictionary(bodyText);
+                var rule = data.ContainsKey("rule") ? data["rule"]?.ToString() : "";
+                
+                if (string.IsNullOrWhiteSpace(rule))
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "MAC规则不能为空" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                if (!Configuration.IpMacValidator.ValidateMacRule(rule, out var errorMessage))
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = $"MAC规则格式无效：{errorMessage}" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                // 标准化MAC地址格式（支持多种输入格式）
+                rule = Configuration.IpMacValidator.NormalizeMacAddress(rule);
+                if (rule == null)
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "MAC规则格式无效，无法标准化" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                var settings = Configuration.AppSettingsStore.Load();
+                if (settings.IpMacRestriction == null)
+                {
+                    settings.IpMacRestriction = Configuration.IpMacRestriction.CreateDefault();
+                }
+                
+                if (settings.IpMacRestriction.MacRules == null)
+                {
+                    settings.IpMacRestriction.MacRules = new List<string>();
+                }
+                
+                if (settings.IpMacRestriction.MacRules.Contains(rule))
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "该MAC规则已存在" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                settings.IpMacRestriction.MacRules.Add(rule);
+                Configuration.AppSettingsStore.Save(settings);
+                
+                // 通知服务重载配置（GUI端会通过FileSystemWatcher自动检测并刷新）
+                _reloadConfigCallback?.Invoke();
+                
+                var result = new Dictionary<string, object> { ["success"] = true };
+                await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var error = new Dictionary<string, object> { ["success"] = false, ["message"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+            }
+        }
+        
+        private async Task HandleRemoveMacRuleAsync(HttpListenerResponse response, int index)
+        {
+            try
+            {
+                var settings = Configuration.AppSettingsStore.Load();
+                if (settings.IpMacRestriction == null || settings.IpMacRestriction.MacRules == null || index < 0 || index >= settings.IpMacRestriction.MacRules.Count)
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "无效的索引" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+                
+                settings.IpMacRestriction.MacRules.RemoveAt(index);
+                Configuration.AppSettingsStore.Save(settings);
+                
+                // 通知服务重载配置（GUI端会通过FileSystemWatcher自动检测并刷新）
+                _reloadConfigCallback?.Invoke();
+                
+                var result = new Dictionary<string, object> { ["success"] = true };
+                await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var error = new Dictionary<string, object> { ["success"] = false, ["message"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+            }
+        }
+
+        private string LoadRestrictionHtml()
+        {
+            try
+            {
+                var assembly = System.Reflection.Assembly.GetExecutingAssembly();
+                var resourceName = assembly.GetManifestResourceNames()
+                    .FirstOrDefault(n => n.EndsWith("restriction.html", StringComparison.OrdinalIgnoreCase));
+                
+                if (resourceName != null)
+                {
+                    using (var stream = assembly.GetManifestResourceStream(resourceName))
+                    using (var reader = new StreamReader(stream, Encoding.UTF8))
+                    {
+                        return reader.ReadToEnd();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"从程序集资源加载 restriction.html 失败：{ex.Message}");
+            }
+            // 如果加载失败，返回默认内容
+            return @"<div id=""tab-restriction"" class=""tab-pane""><div class=""loading""><div class=""spinner""></div><p>正在加载IP/MAC限制配置...</p></div></div>";
+        }
+        
+        private string LoadRestrictionJs()
+        {
+            try
+            {
+                var assembly = System.Reflection.Assembly.GetExecutingAssembly();
+                var resourceName = assembly.GetManifestResourceNames()
+                    .FirstOrDefault(n => n.EndsWith("restriction.js", StringComparison.OrdinalIgnoreCase));
+                
+                if (resourceName != null)
+                {
+                    using (var stream = assembly.GetManifestResourceStream(resourceName))
+                    using (var reader = new StreamReader(stream, Encoding.UTF8))
+                    {
+                        return reader.ReadToEnd();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"从程序集资源加载 restriction.js 失败：{ex.Message}");
+            }
+            // 如果加载失败，返回内联的JavaScript代码作为后备
+            return GetInlineRestrictionJs();
+        }
+        
+        private string GetInlineRestrictionJs()
+        {
+            // 内联JavaScript代码，作为文件加载失败时的后备方案
+            return @"
+// IP/MAC限制管理JavaScript代码（内联版本）
+var selectedIpRuleIndex = -1;
+var selectedMacRuleIndex = -1;
+
+function loadRestriction() {
+    var container = document.getElementById('tab-restriction');
+    if (!container) {
+        console.error('找不到 tab-restriction 容器');
+        return;
+    }
+    container.style.display = 'block';
+    var ipRulesList = document.getElementById('ipRulesList');
+    var macRulesList = document.getElementById('macRulesList');
+    if (!ipRulesList || !macRulesList) {
+        console.error('找不到规则列表容器');
+        setTimeout(function() { loadRestriction(); }, 100);
+        return;
+    }
+    if (ipRulesList) {
+        ipRulesList.innerHTML = '<div class=""loading""><div class=""spinner""></div><p>正在加载...</p></div>';
+    }
+    if (macRulesList) {
+        macRulesList.innerHTML = '<div class=""loading""><div class=""spinner""></div><p>正在加载...</p></div>';
+    }
+    var apiBase = typeof getSystemApiBase === 'function' ? getSystemApiBase() : '/api/system';
+    console.log('调用API:', apiBase + '/restriction');
+    fetch(apiBase + '/restriction')
+        .then(function(response) {
+            console.log('API响应状态:', response.status);
+            if (!response.ok) {
+                return response.text().then(function(text) {
+                    console.error('API错误响应:', text);
+                    throw new Error('HTTP ' + response.status + ': ' + text);
+                });
+            }
+            return response.json();
+        })
+        .then(function(data) {
+            console.log('API返回数据:', data);
+            renderRestriction(data);
+        })
+        .catch(function(error) {
+            console.error('加载IP/MAC限制配置失败：', error);
+            var errorText = (error.message || '未知错误').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/""/g, '&quot;').replace(/'/g, '&#39;');
+            var errorMsg = '<div class=""error"" style=""padding: 20px; color: #dc3545; text-align: center;"">加载IP/MAC限制配置失败：' + errorText + '</div>';
+            if (ipRulesList) ipRulesList.innerHTML = errorMsg;
+            if (macRulesList) macRulesList.innerHTML = errorMsg;
+        });
+}
+
+function renderRestriction(data) {
+    try {
+        var enabled = data.enabled || false;
+        var whitelistMode = data.whitelistMode || false;
+        var ipRules = data.ipRules || [];
+        var macRules = data.macRules || [];
+        var chkEnable = document.getElementById('chkEnableRestriction');
+        if (chkEnable) chkEnable.checked = enabled;
+        var blacklistRadio = document.querySelector('#tab-restriction input[name=""restrictionMode""][value=""blacklist""]');
+        var whitelistRadio = document.querySelector('#tab-restriction input[name=""restrictionMode""][value=""whitelist""]');
+        if (blacklistRadio) blacklistRadio.checked = !whitelistMode;
+        if (whitelistRadio) whitelistRadio.checked = whitelistMode;
+        updateRestrictionControlsState(enabled);
+        renderIpRulesList(ipRules);
+        renderMacRulesList(macRules);
+    } catch (error) {
+        console.error('渲染限制配置失败：', error);
+        var container = document.getElementById('tab-restriction');
+        if (container) {
+            var errorText = (error.message || '未知错误').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/""/g, '&quot;').replace(/'/g, '&#39;');
+            container.innerHTML = '<div class=""error"" style=""padding: 20px; color: #dc3545;"">渲染配置失败：' + errorText + '</div>';
+        }
+    }
+}
+
+function updateRestrictionControlsState(enabled) {
+    var container = document.getElementById('tab-restriction');
+    if (!container) return;
+    var controls = container.querySelectorAll('input[type=""radio""], button, table');
+    controls.forEach(function(ctrl) { ctrl.disabled = !enabled; });
+    var ipRulesList = document.getElementById('ipRulesList');
+    var macRulesList = document.getElementById('macRulesList');
+    if (ipRulesList) ipRulesList.style.opacity = enabled ? '1' : '0.5';
+    if (macRulesList) macRulesList.style.opacity = enabled ? '1' : '0.5';
+}
+
+function renderIpRulesList(ipRules) {
+    var container = document.getElementById('ipRulesList');
+    if (!container) { console.error('找不到 ipRulesList 容器'); return; }
+    if (ipRules.length === 0) {
+        container.innerHTML = '<p style=""color: #666; text-align: center; padding: 20px;"">暂无IP规则</p>';
+        return;
+    }
+    var html = '<table class=""queue-table"" style=""width: 100%;"">';
+    html += '<thead><tr><th style=""width: 60px;"">序号</th><th>IP规则</th></tr></thead>';
+    html += '<tbody>';
+    for (var i = 0; i < ipRules.length; i++) {
+        var rule = ipRules[i] || '';
+        var escapedRule = rule.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/""/g, '&quot;').replace(/'/g, '&#39;');
+        html += '<tr onclick=""selectIpRuleRow(this)"" style=""cursor: pointer;"">';
+        html += '<td>' + (i + 1) + '</td>';
+        html += '<td>' + escapedRule + '</td>';
+        html += '</tr>';
+    }
+    html += '</tbody></table>';
+    container.innerHTML = html;
+    selectedIpRuleIndex = -1;
+}
+
+function renderMacRulesList(macRules) {
+    var container = document.getElementById('macRulesList');
+    if (!container) { console.error('找不到 macRulesList 容器'); return; }
+    if (macRules.length === 0) {
+        container.innerHTML = '<p style=""color: #666; text-align: center; padding: 20px;"">暂无MAC规则</p>';
+        return;
+    }
+    var html = '<table class=""queue-table"" style=""width: 100%;"">';
+    html += '<thead><tr><th style=""width: 60px;"">序号</th><th>MAC规则</th></tr></thead>';
+    html += '<tbody>';
+    for (var i = 0; i < macRules.length; i++) {
+        var rule = macRules[i] || '';
+        var escapedRule = rule.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/""/g, '&quot;').replace(/'/g, '&#39;');
+        html += '<tr onclick=""selectMacRuleRow(this)"" style=""cursor: pointer;"">';
+        html += '<td>' + (i + 1) + '</td>';
+        html += '<td>' + escapedRule + '</td>';
+        html += '</tr>';
+    }
+    html += '</tbody></table>';
+    container.innerHTML = html;
+    selectedMacRuleIndex = -1;
+}
+
+function selectIpRuleRow(row) {
+    document.querySelectorAll('#ipRulesList tbody tr').forEach(function(r) { r.style.backgroundColor = ''; });
+    row.style.backgroundColor = '#e3f2fd';
+    selectedIpRuleIndex = Array.from(row.parentNode.children).indexOf(row);
+}
+
+function selectMacRuleRow(row) {
+    document.querySelectorAll('#macRulesList tbody tr').forEach(function(r) { r.style.backgroundColor = ''; });
+    row.style.backgroundColor = '#e3f2fd';
+    selectedMacRuleIndex = Array.from(row.parentNode.children).indexOf(row);
+}
+
+function updateRestrictionEnabled(enabled) {
+    var apiBase = typeof getSystemApiBase === 'function' ? getSystemApiBase() : '/api/system';
+    fetch(apiBase + '/restriction', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: enabled })
+    })
+    .then(function(response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+    })
+    .then(function(result) {
+        if (result.success) {
+            updateRestrictionControlsState(enabled);
+        } else {
+            alert('更新失败：' + (result.message || '未知错误'));
+            var chk = document.getElementById('chkEnableRestriction');
+            if (chk) chk.checked = !enabled;
+        }
+    })
+    .catch(function(error) {
+        alert('更新失败：' + error.message);
+        var chk = document.getElementById('chkEnableRestriction');
+        if (chk) chk.checked = !enabled;
+    });
+}
+
+function updateRestrictionMode(whitelistMode) {
+    var apiBase = typeof getSystemApiBase === 'function' ? getSystemApiBase() : '/api/system';
+    fetch(apiBase + '/restriction', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ whitelistMode: whitelistMode })
+    })
+    .then(function(response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+    })
+    .then(function(result) {
+        if (!result.success) {
+            alert('更新失败：' + (result.message || '未知错误'));
+            loadRestriction();
+        }
+    })
+    .catch(function(error) {
+        alert('更新失败：' + error.message);
+        loadRestriction();
+    });
+}
+
+function showAddIpRuleDialog() {
+    var rule = prompt('请输入IP规则（支持单个IP、CIDR网段如192.168.1.0/24、IP范围如192.168.1.1-192.168.1.100）：');
+    if (!rule || !rule.trim()) return;
+    addIpRule(rule.trim());
+}
+
+function addIpRule(rule) {
+    var apiBase = typeof getSystemApiBase === 'function' ? getSystemApiBase() : '/api/system';
+    fetch(apiBase + '/restriction/ip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rule: rule })
+    })
+    .then(function(response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+    })
+    .then(function(result) {
+        if (result.success) {
+            loadRestriction();
+        } else {
+            alert('添加失败：' + (result.message || '未知错误'));
+        }
+    })
+    .catch(function(error) {
+        alert('添加失败：' + error.message);
+    });
+}
+
+function removeSelectedIpRule() {
+    if (selectedIpRuleIndex < 0) {
+        alert('请先选择要删除的IP规则');
+        return;
+    }
+    if (!confirm('确定要删除选中的IP规则吗？')) return;
+    var apiBase = typeof getSystemApiBase === 'function' ? getSystemApiBase() : '/api/system';
+    fetch(apiBase + '/restriction/ip/' + selectedIpRuleIndex, {
+        method: 'DELETE'
+    })
+    .then(function(response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+    })
+    .then(function(result) {
+        if (result.success) {
+            selectedIpRuleIndex = -1;
+            loadRestriction();
+        } else {
+            alert('删除失败：' + (result.message || '未知错误'));
+        }
+    })
+    .catch(function(error) {
+        alert('删除失败：' + error.message);
+    });
+}
+
+function showAddMacRuleDialog() {
+    var rule = prompt('请输入MAC规则（支持完整MAC地址如00:11:22:33:44:55或通配符如00:11:22:*:*:*）：', '00:11:22:33:44:55');
+    if (!rule || !rule.trim()) return;
+    addMacRule(rule.trim());
+}
+
+function addMacRule(rule) {
+    rule = rule.toUpperCase().replace(/-/g, ':');
+    var apiBase = typeof getSystemApiBase === 'function' ? getSystemApiBase() : '/api/system';
+    fetch(apiBase + '/restriction/mac', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rule: rule })
+    })
+    .then(function(response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+    })
+    .then(function(result) {
+        if (result.success) {
+            loadRestriction();
+        } else {
+            alert('添加失败：' + (result.message || '未知错误'));
+        }
+    })
+    .catch(function(error) {
+        alert('添加失败：' + error.message);
+    });
+}
+
+function removeSelectedMacRule() {
+    if (selectedMacRuleIndex < 0) {
+        alert('请先选择要删除的MAC规则');
+        return;
+    }
+    if (!confirm('确定要删除选中的MAC规则吗？')) return;
+    var apiBase = typeof getSystemApiBase === 'function' ? getSystemApiBase() : '/api/system';
+    fetch(apiBase + '/restriction/mac/' + selectedMacRuleIndex, {
+        method: 'DELETE'
+    })
+    .then(function(response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.json();
+    })
+    .then(function(result) {
+        if (result.success) {
+            selectedMacRuleIndex = -1;
+            loadRestriction();
+        } else {
+            alert('删除失败：' + (result.message || '未知错误'));
+        }
+    })
+    .catch(function(error) {
+        alert('删除失败：' + error.message);
+    });
+}
+";
         }
 
         private void Log(string message)

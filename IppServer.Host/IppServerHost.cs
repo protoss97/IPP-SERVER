@@ -31,6 +31,8 @@ namespace IppServer.Host
         private readonly HttpListener _listener = new HttpListener();
         private ServerConfig _config; // 改为可变，支持热更新
         private readonly object _configLock = new object(); // 配置更新锁
+        private Configuration.IpMacRestriction _ipMacRestriction; // IP/MAC限制配置
+        private readonly object _restrictionLock = new object(); // 限制配置更新锁
         private CancellationTokenSource _cts = new CancellationTokenSource(); // 改为非 readonly，支持重启时替换
         private readonly Action<string> _logCallback;
         private Task _listenerLoop = Task.CompletedTask;
@@ -141,6 +143,13 @@ namespace IppServer.Host
             _logCallback = logCallback;
             _enableMdnsDiscovery = enableMdnsDiscovery;
             _listener.Prefixes.Add(config.BasePrefix);
+            
+            // 加载IP/MAC限制配置
+            var settings = Configuration.AppSettingsStore.Load();
+            lock (_restrictionLock)
+            {
+                _ipMacRestriction = settings.IpMacRestriction ?? Configuration.IpMacRestriction.CreateDefault();
+            }
             
             // 添加根路径监听前缀，以便处理根路径请求并自动跳转到管理界面
             var rootPrefix = BuildRootPrefix(config.BasePrefix);
@@ -768,9 +777,41 @@ namespace IppServer.Host
 
             var absolutePath = request.Url.AbsolutePath;
             var path = absolutePath.TrimStart('/');
+            var clientIp = request.RemoteEndPoint?.Address?.ToString() ?? "未知";
 
             try
             {
+                // IP/MAC地址限制验证（对所有请求进行验证）
+                Configuration.IpMacRestriction restriction;
+                lock (_restrictionLock)
+                {
+                    restriction = _ipMacRestriction;
+                }
+                
+                if (restriction != null && restriction.Enabled)
+                {
+                    // 尝试获取MAC地址
+                    var clientMac = Configuration.IpMacValidator.GetMacAddressFromIp(clientIp);
+                    
+                    if (!Configuration.IpMacValidator.IsAllowed(restriction, clientIp, clientMac, out var denyReason))
+                    {
+                        Log($"[{clientIp}] 访问被拒绝：{denyReason}");
+                        
+                        // 对于GET请求（浏览器访问），返回HTML错误页面
+                        if (string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await WriteAccessDeniedPageAsync(response, denyReason, clientIp).ConfigureAwait(false);
+                            return;
+                        }
+                        // 对于POST请求（IPP请求），直接关闭连接
+                        else
+                        {
+                            response.Close();
+                            return;
+                        }
+                    }
+                }
+
                 // 根路径自动跳转到管理界面（优先处理）
                 if (string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase) && 
                     (absolutePath == "/" || absolutePath == ""))
@@ -890,8 +931,12 @@ namespace IppServer.Host
                     return;
                 }
 
-                var clientIp = request.RemoteEndPoint?.Address?.ToString() ?? "未知";
                 var queueName = ExtractQueueName(request.Url);
+                
+                // IP/MAC限制验证已在前面统一处理，这里不再重复验证
+                
+                var payload = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
+                var ippRequest = IppRequestParser.Parse(payload);
                 
                 // 线程安全地获取当前配置
                 ServerConfig currentConfig;
@@ -913,9 +958,6 @@ namespace IppServer.Host
                     await WritePlainResponse(response, HttpStatusCode.ServiceUnavailable, "IPP 服务已停止，暂时无法处理打印请求。").ConfigureAwait(false);
                     return;
                 }
-
-                var payload = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
-                var ippRequest = IppRequestParser.Parse(payload);
 
                 // 诊断日志：记录收到的请求
                 Log($"[{clientIp}] 收到 IPP 请求：操作={ippRequest.Operation} (0x{(ushort)ippRequest.Operation:X4}), 请求ID={ippRequest.RequestId}, 版本={ippRequest.Version >> 8}.{ippRequest.Version & 0xFF}, 队列={queueName}");
@@ -982,19 +1024,16 @@ namespace IppServer.Host
             }
             catch (InvalidDataException ex)
             {
-                var clientIp = request?.RemoteEndPoint?.Address?.ToString() ?? "未知";
                 Log($"[{clientIp}] 请求解析失败：{ex.Message}");
                 await WritePlainResponse(response, HttpStatusCode.BadRequest, ex.Message).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
-                var clientIp = request?.RemoteEndPoint?.Address?.ToString() ?? "未知";
                 Log($"[{clientIp}] 打印任务被取消");
                 await WritePlainResponse(response, HttpStatusCode.ServiceUnavailable, "打印任务已取消。").ConfigureAwait(false);
             }
             catch (Exception ex)
             {
-                var clientIp = request?.RemoteEndPoint?.Address?.ToString() ?? "未知";
                 Log($"[{clientIp}] 处理请求失败：{ex.GetType().Name} - {ex.Message}");
                 response.StatusCode = (int)HttpStatusCode.InternalServerError;
                 try
@@ -1792,6 +1831,86 @@ namespace IppServer.Host
             response.ContentType = "text/html; charset=utf-8";
             response.ContentLength64 = buffer.Length;
             await response.OutputStream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+        }
+
+        private async Task WriteAccessDeniedPageAsync(HttpListenerResponse response, string denyReason, string clientIp)
+        {
+            var html = $@"<!DOCTYPE html>
+<html lang=""zh-CN"">
+<head>
+    <meta charset=""utf-8"">
+    <meta http-equiv=""X-UA-Compatible"" content=""IE=edge"">
+    <title>访问被拒绝</title>
+    <style>
+        body {{
+            font-family: 'Microsoft YaHei', 'Segoe UI', Arial, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            margin: 0;
+            padding: 0;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+        }}
+        .error-container {{
+            background: white;
+            border-radius: 10px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+            padding: 40px;
+            max-width: 500px;
+            text-align: center;
+        }}
+        .error-icon {{
+            font-size: 64px;
+            color: #dc3545;
+            margin-bottom: 20px;
+        }}
+        h1 {{
+            color: #333;
+            margin: 0 0 20px 0;
+            font-size: 24px;
+        }}
+        .error-message {{
+            color: #666;
+            line-height: 1.6;
+            margin-bottom: 30px;
+            font-size: 16px;
+        }}
+        .error-details {{
+            background: #f8f9fa;
+            border-left: 4px solid #dc3545;
+            padding: 15px;
+            margin: 20px 0;
+            text-align: left;
+            border-radius: 4px;
+        }}
+        .error-details strong {{
+            color: #dc3545;
+        }}
+    </style>
+</head>
+<body>
+    <div class=""error-container"">
+        <div class=""error-icon"">⚠️</div>
+        <h1>访问被拒绝</h1>
+        <div class=""error-message"">
+            <p>您的IP地址或MAC地址已被限制访问此打印服务。</p>
+            <div class=""error-details"">
+                <strong>拒绝原因：</strong>{System.Net.WebUtility.HtmlEncode(denyReason)}<br>
+                <strong>您的IP地址：</strong>{System.Net.WebUtility.HtmlEncode(clientIp)}<br>
+                <strong>解决方案：</strong>请联系系统管理员，将您的IP地址或MAC地址添加到允许列表中。
+            </div>
+        </div>
+    </div>
+</body>
+</html>";
+            
+            var htmlBytes = System.Text.Encoding.UTF8.GetBytes(html);
+            response.StatusCode = (int)HttpStatusCode.Forbidden;
+            response.ContentType = "text/html; charset=utf-8";
+            response.ContentLength64 = htmlBytes.Length;
+            await response.OutputStream.WriteAsync(htmlBytes, 0, htmlBytes.Length).ConfigureAwait(false);
+            response.OutputStream.Close();
         }
 
         private string BuildStatusHtml()
@@ -2684,6 +2803,12 @@ namespace IppServer.Host
                     // 从配置文件重新加载
                     var settings = Configuration.AppSettingsStore.Load();
                     var newConfig = ServerConfig.FromUserInput(settings.BasePrefix, settings.PrinterMappings);
+                    
+                    // 更新IP/MAC限制配置
+                    lock (_restrictionLock)
+                    {
+                        _ipMacRestriction = settings.IpMacRestriction ?? Configuration.IpMacRestriction.CreateDefault();
+                    }
                     
                     // 检测端口或路径是否改变
                     if (oldBasePrefix != null && _listener.IsListening)

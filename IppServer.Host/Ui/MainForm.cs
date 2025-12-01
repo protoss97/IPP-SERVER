@@ -28,6 +28,7 @@ namespace IppServer.Host.Ui
         private readonly TabPage _configTab = new TabPage("IPP打印服务");
         private readonly TabPage _tcpTab = new TabPage("TCP端口服务");
         private readonly TabPage _logTab = new TabPage("运行日志");
+        private readonly TabPage _restrictionTab = new TabPage("IP/MAC限制");
         private readonly ComboBox _interfaceCombo = new ComboBox();
         private readonly Button _refreshInterfacesButton = new Button();
         private readonly NumericUpDown _portInput = new NumericUpDown();
@@ -83,6 +84,19 @@ namespace IppServer.Host.Ui
         private bool _suppressAutoSave;
         private readonly HostBasedPrinterDetector _hostPrinterDetector = new HostBasedPrinterDetector();
         private string _lastTcpPrinterSelection = string.Empty;
+        
+        // IP/MAC限制管理控件
+        private readonly CheckBox _enableRestrictionCheckBox = new CheckBox();
+        private readonly RadioButton _whitelistRadioButton = new RadioButton();
+        private readonly RadioButton _blacklistRadioButton = new RadioButton();
+        private readonly DataGridView _ipRulesGrid = new DataGridView();
+        private readonly DataGridView _macRulesGrid = new DataGridView();
+        private readonly Button _addIpRuleButton = new Button();
+        private readonly Button _removeIpRuleButton = new Button();
+        private readonly Button _addMacRuleButton = new Button();
+        private readonly Button _removeMacRuleButton = new Button();
+        private readonly BindingList<string> _ipRulesList = new BindingList<string>();
+        private readonly BindingList<string> _macRulesList = new BindingList<string>();
 
         public MainForm(bool launchedFromAutorun = false)
         {
@@ -213,6 +227,12 @@ namespace IppServer.Host.Ui
                 return false;
             }
             
+            // 比较IP/MAC限制设置
+            if (!AreIpMacRestrictionsEqual(s1.IpMacRestriction, s2.IpMacRestriction))
+            {
+                return false;
+            }
+            
             if (s1.PrinterMappings == null && s2.PrinterMappings == null)
             {
                 return true;
@@ -241,6 +261,83 @@ namespace IppServer.Host.Ui
             }
             
             return AreTcpTasksEqual(s1.TcpPrinterTasks, s2.TcpPrinterTasks);
+        }
+        
+        private static bool AreIpMacRestrictionsEqual(Configuration.IpMacRestriction r1, Configuration.IpMacRestriction r2)
+        {
+            if (r1 == null && r2 == null)
+            {
+                return true;
+            }
+            
+            if (r1 == null || r2 == null)
+            {
+                return false;
+            }
+            
+            if (r1.Enabled != r2.Enabled)
+            {
+                return false;
+            }
+            
+            if (r1.WhitelistMode != r2.WhitelistMode)
+            {
+                return false;
+            }
+            
+            // 比较IP规则
+            if (r1.IpRules == null && r2.IpRules == null)
+            {
+                // 继续比较MAC规则
+            }
+            else if (r1.IpRules == null || r2.IpRules == null)
+            {
+                return false;
+            }
+            else if (r1.IpRules.Count != r2.IpRules.Count)
+            {
+                return false;
+            }
+            else
+            {
+                var rules1 = r1.IpRules.OrderBy(r => r).ToList();
+                var rules2 = r2.IpRules.OrderBy(r => r).ToList();
+                for (int i = 0; i < rules1.Count; i++)
+                {
+                    if (rules1[i] != rules2[i])
+                    {
+                        return false;
+                    }
+                }
+            }
+            
+            // 比较MAC规则
+            if (r1.MacRules == null && r2.MacRules == null)
+            {
+                return true;
+            }
+            
+            if (r1.MacRules == null || r2.MacRules == null)
+            {
+                return false;
+            }
+            
+            if (r1.MacRules.Count != r2.MacRules.Count)
+            {
+                return false;
+            }
+            
+            var macRules1 = r1.MacRules.OrderBy(r => r).ToList();
+            var macRules2 = r2.MacRules.OrderBy(r => r).ToList();
+            for (int i = 0; i < macRules1.Count; i++)
+            {
+                if (macRules1[i] != macRules2[i])
+                {
+                    return false;
+                }
+            }
+            
+            return true;
         }
 
         private static bool AreTcpTasksEqual(List<TcpPrinterTask> first, List<TcpPrinterTask> second)
@@ -321,6 +418,7 @@ namespace IppServer.Host.Ui
             _tabControl.TabPages.Add(_configTab);
 
             InitializeTcpTab();
+            InitializeRestrictionTab();
             InitializeLogTab();
         }
 
@@ -1051,6 +1149,50 @@ namespace IppServer.Host.Ui
             _runOnBootCheckBox.Checked = _settings.RunOnBoot;
             _enableMdnsCheckBox.Checked = _settings.EnableMdnsDiscovery;
             _enableTcpServiceCheckBox.Checked = _settings.EnableTcp9100Service;
+            
+            // 初始化IP/MAC限制配置
+            if (_settings.IpMacRestriction == null)
+            {
+                _settings.IpMacRestriction = Configuration.IpMacRestriction.CreateDefault();
+            }
+            var restriction = _settings.IpMacRestriction;
+            
+            // 确保列表不为null
+            if (restriction.IpRules == null)
+            {
+                restriction.IpRules = new List<string>();
+            }
+            if (restriction.MacRules == null)
+            {
+                restriction.MacRules = new List<string>();
+            }
+            
+            // 先加载列表数据，再设置控件值（避免触发事件时列表为空）
+            _ipRulesList.Clear();
+            foreach (var rule in restriction.IpRules)
+            {
+                if (!string.IsNullOrWhiteSpace(rule))
+                {
+                    _ipRulesList.Add(rule);
+                }
+            }
+            
+            _macRulesList.Clear();
+            foreach (var rule in restriction.MacRules)
+            {
+                if (!string.IsNullOrWhiteSpace(rule))
+                {
+                    _macRulesList.Add(rule);
+                }
+            }
+            
+            // 最后设置控件值，此时列表已加载完成
+            _enableRestrictionCheckBox.Checked = restriction.Enabled;
+            _whitelistRadioButton.Checked = restriction.WhitelistMode;
+            _blacklistRadioButton.Checked = !restriction.WhitelistMode;
+            
+            UpdateRestrictionControlsState();
+            
             _initializingOptions = false;
             UpdateAutoRunRegistration(_settings.RunOnBoot);
             UpdateTcpServiceStatus();
@@ -1426,20 +1568,20 @@ namespace IppServer.Host.Ui
             // 检查是否是打印机名称列
             if (_tcpPrinterComboColumn != null && e.ColumnIndex == _tcpPrinterComboColumn.Index)
             {
-                var newPrinter = task.PrinterName;
-                if (string.IsNullOrWhiteSpace(newPrinter))
-                {
-                    return;
-                }
+            var newPrinter = task.PrinterName;
+            if (string.IsNullOrWhiteSpace(newPrinter))
+            {
+                return;
+            }
 
-                if (!ConfirmHostBasedPrinter(newPrinter))
-                {
-                    task.PrinterName = _lastTcpPrinterSelection;
-                    _tcpTaskGrid.Refresh();
-                }
-                else
-                {
-                    _lastTcpPrinterSelection = newPrinter;
+            if (!ConfirmHostBasedPrinter(newPrinter))
+            {
+                task.PrinterName = _lastTcpPrinterSelection;
+                _tcpTaskGrid.Refresh();
+            }
+            else
+            {
+                _lastTcpPrinterSelection = newPrinter;
                     PersistSettingsSilently();
                     // 更新TCP防火墙规则（端口可能未变，但打印机变化可能影响有效任务）
                     UpdateTcpFirewallRules();
@@ -1833,7 +1975,7 @@ namespace IppServer.Host.Ui
         }
 
         private bool _isLoggingToHost = false; // 防止循环调用的标志
-        
+
         private void AppendLog(string message)
         {
             if (InvokeRequired)
@@ -2147,12 +2289,12 @@ namespace IppServer.Host.Ui
                 AppendLog($"读取打印机信息失败，已显示全部打印机：{ex.Message}");
                 // 回退到显示所有打印机
                 var allPrinters = new List<string>();
-                foreach (string printer in PrinterSettings.InstalledPrinters)
-                {
+                    foreach (string printer in PrinterSettings.InstalledPrinters)
+                    {
                     allPrinters.Add(printer);
                 }
                 return allPrinters.OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase).ToList();
-            }
+        }
         }
 
         private static bool IsPortAvailable(string hostValue, int port)
@@ -2576,6 +2718,17 @@ namespace IppServer.Host.Ui
             _settings.EnableTcp9100Service = _enableTcpServiceCheckBox.Checked;
             _settings.TcpPrinterTasks = _tcpTasks.ToList();
             _settings.LastUsedPort = (int)_portInput.Value;
+            
+            // 保存IP/MAC限制配置
+            if (_settings.IpMacRestriction == null)
+            {
+                _settings.IpMacRestriction = Configuration.IpMacRestriction.CreateDefault();
+            }
+            _settings.IpMacRestriction.Enabled = _enableRestrictionCheckBox.Checked;
+            _settings.IpMacRestriction.WhitelistMode = _whitelistRadioButton.Checked;
+            _settings.IpMacRestriction.IpRules = _ipRulesList.ToList();
+            _settings.IpMacRestriction.MacRules = _macRulesList.ToList();
+            
             AppSettingsStore.Save(_settings);
 
             // 如果宿主已创建，则在配置变更后通知宿主进行热更新，
@@ -2816,6 +2969,562 @@ namespace IppServer.Host.Ui
             catch (Exception ex)
             {
                 AppendLog($"管理防火墙规则时发生错误：{ex.Message}");
+            }
+        }
+
+        private void InitializeRestrictionTab()
+        {
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                RowCount = 3,
+                ColumnCount = 1,
+                Padding = new Padding(8)
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 120));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+
+            // 顶部：总开关和模式选择
+            layout.Controls.Add(CreateRestrictionHeaderPanel(), 0, 0);
+            
+            // 中间：IP规则管理
+            layout.Controls.Add(CreateIpRulesPanel(), 0, 1);
+            
+            // 底部：MAC规则管理
+            layout.Controls.Add(CreateMacRulesPanel(), 0, 2);
+
+            _restrictionTab.Padding = new Padding(3);
+            _restrictionTab.Controls.Add(layout);
+            _tabControl.TabPages.Add(_restrictionTab);
+        }
+
+        private Control CreateRestrictionHeaderPanel()
+        {
+            var panel = new GroupBox
+            {
+                Text = "IP/MAC地址限制设置",
+                Dock = DockStyle.Fill
+            };
+
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                RowCount = 3,
+                ColumnCount = 2,
+                Padding = new Padding(10)
+            };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 200));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 35));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+            // 启用限制开关
+            _enableRestrictionCheckBox.Text = "启用IP/MAC地址限制";
+            _enableRestrictionCheckBox.AutoSize = true;
+            _enableRestrictionCheckBox.CheckedChanged += (_, _) =>
+            {
+                if (_initializingOptions || _settings == null)
+                {
+                    return;
+                }
+                UpdateRestrictionControlsState();
+                PersistSettingsSilently();
+            };
+            layout.Controls.Add(_enableRestrictionCheckBox, 0, 0);
+            layout.SetColumnSpan(_enableRestrictionCheckBox, 2);
+
+            // 模式选择
+            var modeLabel = new Label
+            {
+                Text = "限制模式：",
+                AutoSize = true,
+                TextAlign = System.Drawing.ContentAlignment.MiddleLeft
+            };
+            layout.Controls.Add(modeLabel, 0, 1);
+
+            var modePanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight,
+                AutoSize = true
+            };
+            _blacklistRadioButton.Text = "黑名单（禁止列表中的地址）";
+            _blacklistRadioButton.AutoSize = true;
+            _blacklistRadioButton.Checked = true;
+            _blacklistRadioButton.CheckedChanged += (_, _) =>
+            {
+                if (_initializingOptions || _settings == null)
+                {
+                    return;
+                }
+                PersistSettingsSilently();
+            };
+            modePanel.Controls.Add(_blacklistRadioButton);
+
+            _whitelistRadioButton.Text = "白名单（仅允许列表中的地址）";
+            _whitelistRadioButton.AutoSize = true;
+            _whitelistRadioButton.CheckedChanged += (_, _) =>
+            {
+                if (_initializingOptions || _settings == null)
+                {
+                    return;
+                }
+                PersistSettingsSilently();
+            };
+            modePanel.Controls.Add(_whitelistRadioButton);
+            layout.Controls.Add(modePanel, 1, 1);
+
+            panel.Controls.Add(layout);
+            return panel;
+        }
+
+        private Control CreateIpRulesPanel()
+        {
+            var panel = new GroupBox
+            {
+                Text = "IP地址规则",
+                Dock = DockStyle.Fill
+            };
+
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                RowCount = 2,
+                ColumnCount = 1
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+
+            // IP规则列表
+            _ipRulesGrid.Dock = DockStyle.Fill;
+            _ipRulesGrid.AutoGenerateColumns = false;
+            _ipRulesGrid.AllowUserToAddRows = false;
+            _ipRulesGrid.AllowUserToDeleteRows = false;
+            _ipRulesGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            _ipRulesGrid.ReadOnly = true;
+            _ipRulesGrid.BorderStyle = BorderStyle.FixedSingle;
+            _ipRulesGrid.BackgroundColor = System.Drawing.Color.White;
+            _ipRulesGrid.GridColor = System.Drawing.Color.LightGray;
+            
+            // 设置默认单元格样式
+            _ipRulesGrid.DefaultCellStyle.BackColor = System.Drawing.Color.White;
+            _ipRulesGrid.DefaultCellStyle.ForeColor = System.Drawing.Color.Black;
+            _ipRulesGrid.DefaultCellStyle.SelectionBackColor = System.Drawing.Color.FromArgb(0, 120, 215);
+            _ipRulesGrid.DefaultCellStyle.SelectionForeColor = System.Drawing.Color.White;
+            _ipRulesGrid.DefaultCellStyle.Font = new System.Drawing.Font("Microsoft YaHei UI", 9F);
+            
+            // 设置表头样式
+            _ipRulesGrid.ColumnHeadersDefaultCellStyle.BackColor = System.Drawing.Color.FromArgb(240, 240, 240);
+            _ipRulesGrid.ColumnHeadersDefaultCellStyle.ForeColor = System.Drawing.Color.Black;
+            _ipRulesGrid.ColumnHeadersDefaultCellStyle.Font = new System.Drawing.Font("Microsoft YaHei UI", 9F, System.Drawing.FontStyle.Bold);
+            _ipRulesGrid.EnableHeadersVisualStyles = false;
+            
+            _ipRulesGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                HeaderText = "序号",
+                Width = 60,
+                ReadOnly = true,
+                DefaultCellStyle = new DataGridViewCellStyle
+                {
+                    BackColor = System.Drawing.Color.White,
+                    ForeColor = System.Drawing.Color.Black,
+                    Alignment = DataGridViewContentAlignment.MiddleCenter
+                }
+            });
+            _ipRulesGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                HeaderText = "IP规则",
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+                ReadOnly = true,
+                DataPropertyName = "", // 空字符串表示绑定到列表项本身
+                DefaultCellStyle = new DataGridViewCellStyle
+                {
+                    BackColor = System.Drawing.Color.White,
+                    ForeColor = System.Drawing.Color.Black,
+                    Alignment = DataGridViewContentAlignment.MiddleLeft,
+                    Padding = new Padding(5, 0, 5, 0)
+                }
+            });
+            _ipRulesGrid.DataSource = _ipRulesList;
+            _ipRulesGrid.CellFormatting += (sender, e) =>
+            {
+                if (e.ColumnIndex == 0 && e.RowIndex >= 0)
+                {
+                    // 序号列
+                    e.Value = (e.RowIndex + 1).ToString();
+                    e.FormattingApplied = true;
+                }
+                else if (e.ColumnIndex == 1 && e.RowIndex >= 0 && e.RowIndex < _ipRulesList.Count)
+                {
+                    // IP规则列 - 直接显示列表项的值
+                    e.Value = _ipRulesList[e.RowIndex];
+                    e.FormattingApplied = true;
+                }
+            };
+            layout.Controls.Add(_ipRulesGrid, 0, 0);
+
+            // 按钮面板
+            var buttonPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight
+            };
+            _addIpRuleButton.Text = "添加IP规则";
+            _addIpRuleButton.AutoSize = false;
+            _addIpRuleButton.Width = 120;
+            _addIpRuleButton.Height = 30;
+            _addIpRuleButton.Click += (_, _) => AddIpRule();
+            buttonPanel.Controls.Add(_addIpRuleButton);
+
+            _removeIpRuleButton.Text = "删除选中";
+            _removeIpRuleButton.AutoSize = false;
+            _removeIpRuleButton.Width = 120;
+            _removeIpRuleButton.Height = 30;
+            _removeIpRuleButton.Click += (_, _) => RemoveIpRule();
+            buttonPanel.Controls.Add(_removeIpRuleButton);
+            layout.Controls.Add(buttonPanel, 0, 1);
+
+            panel.Controls.Add(layout);
+            return panel;
+        }
+
+        private Control CreateMacRulesPanel()
+        {
+            var panel = new GroupBox
+            {
+                Text = "MAC地址规则",
+                Dock = DockStyle.Fill
+            };
+
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                RowCount = 2,
+                ColumnCount = 1
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+
+            // MAC规则列表
+            _macRulesGrid.Dock = DockStyle.Fill;
+            _macRulesGrid.AutoGenerateColumns = false;
+            _macRulesGrid.AllowUserToAddRows = false;
+            _macRulesGrid.AllowUserToDeleteRows = false;
+            _macRulesGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            _macRulesGrid.ReadOnly = true;
+            _macRulesGrid.BorderStyle = BorderStyle.FixedSingle;
+            _macRulesGrid.BackgroundColor = System.Drawing.Color.White;
+            _macRulesGrid.GridColor = System.Drawing.Color.LightGray;
+            
+            // 设置默认单元格样式
+            _macRulesGrid.DefaultCellStyle.BackColor = System.Drawing.Color.White;
+            _macRulesGrid.DefaultCellStyle.ForeColor = System.Drawing.Color.Black;
+            _macRulesGrid.DefaultCellStyle.SelectionBackColor = System.Drawing.Color.FromArgb(0, 120, 215);
+            _macRulesGrid.DefaultCellStyle.SelectionForeColor = System.Drawing.Color.White;
+            _macRulesGrid.DefaultCellStyle.Font = new System.Drawing.Font("Microsoft YaHei UI", 9F);
+            
+            // 设置表头样式
+            _macRulesGrid.ColumnHeadersDefaultCellStyle.BackColor = System.Drawing.Color.FromArgb(240, 240, 240);
+            _macRulesGrid.ColumnHeadersDefaultCellStyle.ForeColor = System.Drawing.Color.Black;
+            _macRulesGrid.ColumnHeadersDefaultCellStyle.Font = new System.Drawing.Font("Microsoft YaHei UI", 9F, System.Drawing.FontStyle.Bold);
+            _macRulesGrid.EnableHeadersVisualStyles = false;
+            
+            _macRulesGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                HeaderText = "序号",
+                Width = 60,
+                ReadOnly = true,
+                DefaultCellStyle = new DataGridViewCellStyle
+                {
+                    BackColor = System.Drawing.Color.White,
+                    ForeColor = System.Drawing.Color.Black,
+                    Alignment = DataGridViewContentAlignment.MiddleCenter
+                }
+            });
+            _macRulesGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                HeaderText = "MAC规则",
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
+                ReadOnly = true,
+                DataPropertyName = "", // 空字符串表示绑定到列表项本身
+                DefaultCellStyle = new DataGridViewCellStyle
+                {
+                    BackColor = System.Drawing.Color.White,
+                    ForeColor = System.Drawing.Color.Black,
+                    Alignment = DataGridViewContentAlignment.MiddleLeft,
+                    Padding = new Padding(5, 0, 5, 0)
+                }
+            });
+            _macRulesGrid.DataSource = _macRulesList;
+            _macRulesGrid.CellFormatting += (sender, e) =>
+            {
+                if (e.ColumnIndex == 0 && e.RowIndex >= 0)
+                {
+                    // 序号列
+                    e.Value = (e.RowIndex + 1).ToString();
+                    e.FormattingApplied = true;
+                }
+                else if (e.ColumnIndex == 1 && e.RowIndex >= 0 && e.RowIndex < _macRulesList.Count)
+                {
+                    // MAC规则列 - 直接显示列表项的值
+                    e.Value = _macRulesList[e.RowIndex];
+                    e.FormattingApplied = true;
+                }
+            };
+            layout.Controls.Add(_macRulesGrid, 0, 0);
+
+            // 按钮面板
+            var buttonPanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight
+            };
+            _addMacRuleButton.Text = "添加MAC规则";
+            _addMacRuleButton.AutoSize = false;
+            _addMacRuleButton.Width = 120;
+            _addMacRuleButton.Height = 30;
+            _addMacRuleButton.Click += (_, _) => AddMacRule();
+            buttonPanel.Controls.Add(_addMacRuleButton);
+
+            _removeMacRuleButton.Text = "删除选中";
+            _removeMacRuleButton.AutoSize = false;
+            _removeMacRuleButton.Width = 120;
+            _removeMacRuleButton.Height = 30;
+            _removeMacRuleButton.Click += (_, _) => RemoveMacRule();
+            buttonPanel.Controls.Add(_removeMacRuleButton);
+            layout.Controls.Add(buttonPanel, 0, 1);
+
+            panel.Controls.Add(layout);
+            return panel;
+        }
+
+        private void UpdateRestrictionControlsState()
+        {
+            var enabled = _enableRestrictionCheckBox.Checked;
+            _whitelistRadioButton.Enabled = enabled;
+            _blacklistRadioButton.Enabled = enabled;
+            _ipRulesGrid.Enabled = enabled;
+            _macRulesGrid.Enabled = enabled;
+            _addIpRuleButton.Enabled = enabled;
+            _removeIpRuleButton.Enabled = enabled;
+            _addMacRuleButton.Enabled = enabled;
+            _removeMacRuleButton.Enabled = enabled;
+        }
+
+        private void AddIpRule()
+        {
+            using (var dialog = new Form
+            {
+                Text = "添加IP规则",
+                Width = 500,
+                Height = 200,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                StartPosition = FormStartPosition.CenterParent
+            })
+            {
+                var layout = new TableLayoutPanel
+                {
+                    Dock = DockStyle.Fill,
+                    RowCount = 3,
+                    ColumnCount = 1,
+                    Padding = new Padding(10)
+                };
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+                layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+                var label = new Label
+                {
+                    Text = "请输入IP规则（支持单个IP、CIDR网段如192.168.1.0/24、IP范围如192.168.1.1-192.168.1.100）：",
+                    AutoSize = true,
+                    Dock = DockStyle.Fill
+                };
+                layout.Controls.Add(label, 0, 0);
+
+                var textBox = new TextBox
+                {
+                    Dock = DockStyle.Fill,
+                    Font = new System.Drawing.Font("Consolas", 9)
+                };
+                layout.Controls.Add(textBox, 0, 1);
+
+                var buttonPanel = new FlowLayoutPanel
+                {
+                    Dock = DockStyle.Fill,
+                    FlowDirection = FlowDirection.RightToLeft
+                };
+                var okButton = new Button { Text = "确定", DialogResult = DialogResult.OK, Width = 80 };
+                var cancelButton = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Width = 80 };
+                buttonPanel.Controls.Add(okButton);
+                buttonPanel.Controls.Add(cancelButton);
+                layout.Controls.Add(buttonPanel, 0, 2);
+
+                dialog.Controls.Add(layout);
+                dialog.AcceptButton = okButton;
+                dialog.CancelButton = cancelButton;
+
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                {
+                    var rule = textBox.Text.Trim();
+                    if (string.IsNullOrWhiteSpace(rule))
+                    {
+                        MessageBox.Show("IP规则不能为空。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+
+                    if (!Configuration.IpMacValidator.ValidateIpRule(rule, out var errorMessage))
+                    {
+                        MessageBox.Show($"IP规则格式无效：{errorMessage}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+
+                    if (_ipRulesList.Contains(rule))
+                    {
+                        MessageBox.Show("该IP规则已存在。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+
+                    _ipRulesList.Add(rule);
+                    PersistSettingsSilently();
+                    AppendLog($"已添加IP规则：{rule}");
+                }
+            }
+        }
+
+        private void RemoveIpRule()
+        {
+            if (_ipRulesGrid.SelectedRows.Count == 0)
+            {
+                MessageBox.Show("请先选择要删除的IP规则。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var selectedIndex = _ipRulesGrid.SelectedRows[0].Index;
+            if (selectedIndex >= 0 && selectedIndex < _ipRulesList.Count)
+            {
+                var rule = _ipRulesList[selectedIndex];
+                if (MessageBox.Show($"确定要删除IP规则：{rule}？", "确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    _ipRulesList.RemoveAt(selectedIndex);
+                    PersistSettingsSilently();
+                    AppendLog($"已删除IP规则：{rule}");
+                }
+            }
+        }
+
+        private void AddMacRule()
+        {
+            using (var dialog = new Form
+            {
+                Text = "添加MAC规则",
+                Width = 500,
+                Height = 200,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                StartPosition = FormStartPosition.CenterParent
+            })
+            {
+                var layout = new TableLayoutPanel
+                {
+                    Dock = DockStyle.Fill,
+                    RowCount = 3,
+                    ColumnCount = 1,
+                    Padding = new Padding(10)
+                };
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+                layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+                var label = new Label
+                {
+                    Text = "请输入MAC规则（支持完整MAC地址如00:11:22:33:44:55或通配符如00:11:22:*:*:*）：",
+                    AutoSize = true,
+                    Dock = DockStyle.Fill
+                };
+                layout.Controls.Add(label, 0, 0);
+
+                var textBox = new TextBox
+                {
+                    Dock = DockStyle.Fill,
+                    Font = new System.Drawing.Font("Consolas", 9),
+                    Text = "00:11:22:33:44:55"
+                };
+                layout.Controls.Add(textBox, 0, 1);
+
+                var buttonPanel = new FlowLayoutPanel
+                {
+                    Dock = DockStyle.Fill,
+                    FlowDirection = FlowDirection.RightToLeft
+                };
+                var okButton = new Button { Text = "确定", DialogResult = DialogResult.OK, Width = 80 };
+                var cancelButton = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Width = 80 };
+                buttonPanel.Controls.Add(okButton);
+                buttonPanel.Controls.Add(cancelButton);
+                layout.Controls.Add(buttonPanel, 0, 2);
+
+                dialog.Controls.Add(layout);
+                dialog.AcceptButton = okButton;
+                dialog.CancelButton = cancelButton;
+
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                {
+                    var rule = textBox.Text.Trim();
+                    if (string.IsNullOrWhiteSpace(rule))
+                    {
+                        MessageBox.Show("MAC规则不能为空。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+
+                    if (!Configuration.IpMacValidator.ValidateMacRule(rule, out var errorMessage))
+                    {
+                        MessageBox.Show($"MAC规则格式无效：{errorMessage}", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+
+                    // 标准化MAC地址格式（支持多种输入格式）
+                    rule = Configuration.IpMacValidator.NormalizeMacAddress(rule);
+                    if (rule == null)
+                    {
+                        MessageBox.Show("MAC规则格式无效，无法标准化。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+
+                    if (_macRulesList.Contains(rule))
+                    {
+                        MessageBox.Show("该MAC规则已存在。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+
+                    _macRulesList.Add(rule);
+                    PersistSettingsSilently();
+                    AppendLog($"已添加MAC规则：{rule}");
+                }
+            }
+        }
+
+        private void RemoveMacRule()
+        {
+            if (_macRulesGrid.SelectedRows.Count == 0)
+            {
+                MessageBox.Show("请先选择要删除的MAC规则。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            var selectedIndex = _macRulesGrid.SelectedRows[0].Index;
+            if (selectedIndex >= 0 && selectedIndex < _macRulesList.Count)
+            {
+                var rule = _macRulesList[selectedIndex];
+                if (MessageBox.Show($"确定要删除MAC规则：{rule}？", "确认", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    _macRulesList.RemoveAt(selectedIndex);
+                    PersistSettingsSilently();
+                    AppendLog($"已删除MAC规则：{rule}");
+                }
             }
         }
     }

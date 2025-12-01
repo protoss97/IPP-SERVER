@@ -345,7 +345,7 @@ namespace IppServer.Host.Discovery
                                 }
                                 
                                 logCallback?.Invoke($"使用dns-sd注册mDNS服务：{fullServiceName} (进程ID: {process.Id})");
-                                logCallback?.Invoke($"  注册命令：dns-sd {arguments}");
+                                // logCallback?.Invoke($"  注册命令：dns-sd {arguments}");
                             }
                             else
                             {

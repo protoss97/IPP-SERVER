@@ -224,6 +224,27 @@ namespace IppServer.Host.TcpRaw
                     var printMode = _portToPrintMode.TryGetValue(port, out var pm) ? pm : "自动";
                     var clientIp = ((IPEndPoint)client.Client.RemoteEndPoint)?.Address?.ToString() ?? "未知";
 
+                    // IP/MAC地址限制验证
+                    try
+                    {
+                        var settings = Configuration.AppSettingsStore.Load();
+                        var restriction = settings?.IpMacRestriction;
+                        if (restriction != null && restriction.Enabled)
+                        {
+                            var clientMac = Configuration.IpMacValidator.GetMacAddressFromIp(clientIp);
+                            if (!Configuration.IpMacValidator.IsAllowed(restriction, clientIp, clientMac, out var denyReason))
+                            {
+                                _log($"[TCP {port}] 客户端 {clientIp} 访问被拒绝：{denyReason}");
+                                client.Close();
+                                continue;
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _log($"[TCP {port}] 验证IP/MAC限制时发生错误：{ex.Message}，允许连接继续");
+                    }
+
                     _log($"接收到 TCP 客户端，源: {clientIp}，端口 {port} -> 打印机 [{printerName}] 模式 {printMode}");
 
                     await _clientSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);

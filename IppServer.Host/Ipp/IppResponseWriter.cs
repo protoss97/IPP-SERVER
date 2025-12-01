@@ -20,9 +20,16 @@ namespace IppServer.Host.Ipp
             return CreateBaseResponse(requestId, version, 0x0000, "utf-8", "en-us", null);
         }
 
-        public static byte[] CreateErrorResponse(int requestId, ushort statusCode, ushort version = 0x0101)
+        public static byte[] CreateErrorResponse(int requestId, ushort statusCode, ushort version = 0x0101, string statusMessage = null)
         {
-            return CreateBaseResponse(requestId, version, statusCode, "utf-8", "en-us", null);
+            return CreateBaseResponse(requestId, version, statusCode, "utf-8", "en-us", stream =>
+            {
+                // 添加自定义状态消息（如果提供）
+                if (!string.IsNullOrWhiteSpace(statusMessage))
+                {
+                    WriteStringAttribute(stream, 0x42, "status-message", statusMessage);
+                }
+            });
         }
 
         public static byte[] CreateCreateJobResponse(int requestId, ushort version, int jobId)

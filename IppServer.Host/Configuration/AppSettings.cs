@@ -31,6 +31,9 @@ namespace IppServer.Host.Configuration
         [DataMember(Order = 7)]
         public List<TcpPrinterTask> TcpPrinterTasks { get; set; } = new List<TcpPrinterTask>();
 
+        [DataMember(Order = 8, EmitDefaultValue = true)]
+        public IpMacRestriction IpMacRestriction { get; set; } = IpMacRestriction.CreateDefault();
+
         public static AppSettings CreateDefault()
         {
             return new AppSettings();
