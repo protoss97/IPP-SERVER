@@ -846,7 +846,7 @@ namespace IppServer.Host
                     if (normalizedPath == "admin" || normalizedPath == "admin/" ||
                         System.Text.RegularExpressions.Regex.IsMatch(normalizedPath, @"^[^/]+/admin/?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
                     {
-                        await _adminWebUI.WriteAdminPageAsync(response).ConfigureAwait(false);
+                        await _adminWebUI.WriteAdminPageAsync(request, response).ConfigureAwait(false);
                         return;
                     }
                     
@@ -921,7 +921,7 @@ namespace IppServer.Host
                     }
 
                     // 其他情况，显示管理界面
-                    await _adminWebUI.WriteAdminPageAsync(response).ConfigureAwait(false);
+                    await _adminWebUI.WriteAdminPageAsync(request, response).ConfigureAwait(false);
                     return;
                 }
 

@@ -34,6 +34,9 @@ namespace IppServer.Host.Configuration
         [DataMember(Order = 8, EmitDefaultValue = true)]
         public IpMacRestriction IpMacRestriction { get; set; } = IpMacRestriction.CreateDefault();
 
+        [DataMember(Order = 9, EmitDefaultValue = false)]
+        public string AdminPasswordHash { get; set; } // 管理员密码哈希（SHA256）
+
         public static AppSettings CreateDefault()
         {
             return new AppSettings();

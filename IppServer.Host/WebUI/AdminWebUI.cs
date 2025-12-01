@@ -47,6 +47,8 @@ namespace IppServer.Host.WebUI
         private Func<int, (bool Success, string Message)> _removeTcpTaskCallback;
         private Func<int, Configuration.TcpPrinterTask, (bool Success, string Message)> _updateTcpTaskCallback;
         private Func<List<IppServerHost.TcpJob>> _getTcpJobsCallback;
+        // 认证管理器
+        private readonly AuthManager _authManager = new AuthManager();
 
         public AdminWebUI(
             ServerConfig config,
@@ -187,14 +189,212 @@ namespace IppServer.Host.WebUI
             }
         }
 
-        public async Task WriteAdminPageAsync(HttpListenerResponse response)
+        public async Task WriteAdminPageAsync(HttpListenerRequest request, HttpListenerResponse response)
         {
+            // 检查认证状态
+            var cookieHeader = request.Headers["Cookie"];
+            var sessionId = _authManager.GetSessionIdFromCookie(cookieHeader);
+            
+            if (!_authManager.ValidateSession(sessionId))
+            {
+                // 未认证，返回登录页面
+                await WriteLoginPageAsync(response).ConfigureAwait(false);
+                return;
+            }
+            
+            // 已认证，返回管理页面
             var html = BuildAdminHtml();
             var buffer = Encoding.UTF8.GetBytes(html);
             response.StatusCode = (int)HttpStatusCode.OK;
             response.ContentType = "text/html; charset=utf-8";
             response.ContentLength64 = buffer.Length;
             await response.OutputStream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// 写入登录页面
+        /// </summary>
+        private async Task WriteLoginPageAsync(HttpListenerResponse response)
+        {
+            var html = BuildLoginHtml();
+            var buffer = Encoding.UTF8.GetBytes(html);
+            response.StatusCode = (int)HttpStatusCode.OK;
+            response.ContentType = "text/html; charset=utf-8";
+            response.ContentLength64 = buffer.Length;
+            await response.OutputStream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// 构建登录页面HTML
+        /// </summary>
+        private string BuildLoginHtml()
+        {
+            return @"<!DOCTYPE html>
+<html lang=""zh-CN"">
+<head>
+    <meta charset=""utf-8"">
+    <meta name=""viewport"" content=""width=device-width, initial-scale=1.0"">
+    <title>IPP Server - 管理员登录</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Microsoft YaHei', 'Segoe UI', Arial, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            padding: 20px;
+        }
+        .login-container {
+            background: white;
+            border-radius: 10px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+            padding: 40px;
+            width: 100%;
+            max-width: 400px;
+        }
+        .login-header {
+            text-align: center;
+            margin-bottom: 30px;
+        }
+        .login-header h1 {
+            color: #333;
+            font-size: 24px;
+            margin-bottom: 10px;
+        }
+        .login-header p {
+            color: #666;
+            font-size: 14px;
+        }
+        .form-group {
+            margin-bottom: 20px;
+        }
+        .form-group label {
+            display: block;
+            color: #333;
+            margin-bottom: 8px;
+            font-size: 14px;
+            font-weight: 500;
+        }
+        .form-group input {
+            width: 100%;
+            padding: 12px;
+            border: 1px solid #ddd;
+            border-radius: 5px;
+            font-size: 14px;
+            transition: border-color 0.3s;
+        }
+        .form-group input:focus {
+            outline: none;
+            border-color: #667eea;
+        }
+        .btn-login {
+            width: 100%;
+            padding: 12px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            border: none;
+            border-radius: 5px;
+            font-size: 16px;
+            font-weight: 500;
+            cursor: pointer;
+            transition: opacity 0.3s;
+        }
+        .btn-login:hover {
+            opacity: 0.9;
+        }
+        .btn-login:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+        .error-message {
+            background: #fee;
+            color: #c33;
+            padding: 10px;
+            border-radius: 5px;
+            margin-bottom: 20px;
+            font-size: 14px;
+            display: none;
+        }
+        .error-message.show {
+            display: block;
+        }
+        .info-message {
+            background: #e3f2fd;
+            color: #1976d2;
+            padding: 10px;
+            border-radius: 5px;
+            margin-bottom: 20px;
+            font-size: 13px;
+            line-height: 1.5;
+        }
+    </style>
+</head>
+<body>
+    <div class=""login-container"">
+        <div class=""login-header"">
+            <h1>🔐 管理员登录</h1>
+            <p>IPP Server 管理控制台</p>
+        </div>
+        <div class=""error-message"" id=""errorMessage""></div>
+        <div class=""info-message"" id=""infoMessage"">
+            <strong>提示：</strong>首次登录时，如果未设置密码，可以输入任意密码进行登录并设置新密码。
+        </div>
+        <form id=""loginForm"">
+            <div class=""form-group"">
+                <label for=""password"">管理员密码</label>
+                <input type=""password"" id=""password"" name=""password"" required autofocus placeholder=""请输入管理员密码"">
+            </div>
+            <button type=""submit"" class=""btn-login"" id=""loginBtn"">登录</button>
+        </form>
+    </div>
+    <script>
+        var apiBase = window.location.pathname.replace(/\/admin.*$/, '') + '/api/auth';
+        document.getElementById('loginForm').addEventListener('submit', async function(e) {
+            e.preventDefault();
+            var password = document.getElementById('password').value;
+            var loginBtn = document.getElementById('loginBtn');
+            var errorMsg = document.getElementById('errorMessage');
+            
+            if (!password) {
+                errorMsg.textContent = '请输入密码';
+                errorMsg.classList.add('show');
+                return;
+            }
+            
+            loginBtn.disabled = true;
+            loginBtn.textContent = '登录中...';
+            errorMsg.classList.remove('show');
+            
+            try {
+                var response = await fetch(apiBase + '/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password: password })
+                });
+                
+                var data = await response.json();
+                
+                if (response.ok && data.success) {
+                    // 登录成功，跳转到管理页面
+                    window.location.href = window.location.pathname.replace(/\/login.*$/, '/admin') || '/admin';
+                } else {
+                    errorMsg.textContent = data.message || '登录失败，请检查密码';
+                    errorMsg.classList.add('show');
+                    loginBtn.disabled = false;
+                    loginBtn.textContent = '登录';
+                }
+            } catch (error) {
+                errorMsg.textContent = '登录失败：' + error.message;
+                errorMsg.classList.add('show');
+                loginBtn.disabled = false;
+                loginBtn.textContent = '登录';
+            }
+        });
+    </script>
+</body>
+</html>";
         }
 
         private string BuildAdminHtml()
@@ -219,6 +419,9 @@ namespace IppServer.Host.WebUI
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif; background: #f5f7fa; color: #333; }
 .header { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; padding: 20px 30px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
 .header h1 { font-size: 24px; font-weight: 600; }
+.btn-logout { background: rgba(255,255,255,0.2); color: white; border: 1px solid rgba(255,255,255,0.3); padding: 8px 16px; border-radius: 4px; cursor: pointer; font-size: 14px; transition: all 0.3s; }
+.btn-logout:hover { background: rgba(255,255,255,0.3); border-color: rgba(255,255,255,0.5); }
+.btn-logout:active { background: rgba(255,255,255,0.4); }
 .container { display: flex; min-height: calc(100vh - 70px); }
 .sidebar { width: 250px; background: white; box-shadow: 2px 0 10px rgba(0,0,0,0.05); padding: 20px 0; }
 .sidebar-item { padding: 15px 30px; cursor: pointer; transition: all 0.3s; border-left: 3px solid transparent; }
@@ -355,7 +558,10 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
             
             return $@"
 <div class=""header"">
-    <h1>🖨️ IPP Server 管理界面</h1>
+    <div style=""display: flex; justify-content: space-between; align-items: center;"">
+        <h1 style=""margin: 0;"">🖨️ IPP Server 管理界面</h1>
+        <button id=""btnLogout"" class=""btn-logout"" onclick=""logout()"" title=""退出登录"">🚪 退出登录</button>
+    </div>
 </div>
 <div class=""container"">
     <div class=""sidebar"">
@@ -748,6 +954,36 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         {
             return @"
 <script>
+function logout() {
+    if (!confirm('确定要退出登录吗？')) {
+        return;
+    }
+    
+    var apiBase = window.location.pathname.replace(/\/admin.*$/, '') + '/api/auth';
+    fetch(apiBase + '/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' }
+    })
+    .then(function(response) {
+        return response.json();
+    })
+    .then(function(data) {
+        if (data.success) {
+            // 清除Cookie并跳转到登录页面
+            document.cookie = 'ipp_admin_session=; Path=/; Max-Age=0';
+            window.location.href = window.location.pathname.replace(/\/admin.*$/, '/admin') || '/admin';
+        } else {
+            alert('退出登录失败：' + (data.message || '未知错误'));
+        }
+    })
+    .catch(function(error) {
+        console.error('退出登录失败：', error);
+        // 即使API调用失败，也清除Cookie并跳转
+        document.cookie = 'ipp_admin_session=; Path=/; Max-Age=0';
+        window.location.href = window.location.pathname.replace(/\/admin.*$/, '/admin') || '/admin';
+    });
+}
+
 function showSection(sectionId, clickedItem) {
     // 隐藏所有内容区域
     document.querySelectorAll('.content-section').forEach(s => s.classList.remove('active'));
@@ -1166,6 +1402,25 @@ function renderSystemSettings(data, container) {
     html += '</div>';
     html += '</div>';
     
+    // 管理员密码修改
+    html += '<div class=""form-group"" style=""margin-top: 30px; padding-top: 20px; border-top: 2px solid #e0e0e0;"">';
+    html += '<label style=""font-size: 16px; font-weight: 600; color: #333; margin-bottom: 15px;"">🔐 管理员密码</label>';
+    html += '<div style=""background: #f8f9fa; padding: 15px; border-radius: 6px; margin-bottom: 15px;"">';
+    html += '<div style=""color: #666; font-size: 13px; margin-bottom: 10px;"">';
+    if (data.hasAdminPassword) {
+        html += '<span style=""color: #28a745; font-weight: 500;"">✓ 已设置密码</span>';
+    } else {
+        html += '<span style=""color: #ffc107; font-weight: 500;"">⚠ 未设置密码（首次登录可使用任意密码）</span>';
+    }
+    html += '</div>';
+    html += '<div class=""form-group"" style=""margin-bottom: 0;"">';
+    html += '<label for=""setting-admin-password"" style=""font-size: 14px; font-weight: normal;"">新密码（留空则不修改，至少6个字符）</label>';
+    html += '<input type=""password"" id=""setting-admin-password"" name=""adminPassword"" placeholder=""请输入新密码"" minlength=""6"">';
+    html += '<div class=""help-text"">密码长度至少为6个字符，建议使用强密码</div>';
+    html += '</div>';
+    html += '</div>';
+    html += '</div>';
+    
     html += '<div class=""btn-group"" style=""margin-top: 20px;"">';
     html += '<button type=""submit"" class=""btn btn-primary"">保存设置</button>';
     html += '<button type=""button"" class=""btn"" onclick=""loadSystemSettings()"">重置</button>';
@@ -1212,6 +1467,7 @@ function saveSystemSettings() {
     }
     
     var formData = new FormData(form);
+    var adminPassword = document.getElementById('setting-admin-password').value;
     var data = {
         interface: document.getElementById('setting-interface').value,
         port: parseInt(document.getElementById('setting-port').value),
@@ -1220,6 +1476,15 @@ function saveSystemSettings() {
         runOnBoot: document.getElementById('setting-run-on-boot').checked,
         enableMdns: document.getElementById('setting-enable-mdns').checked
     };
+    
+    // 如果输入了新密码，添加到数据中
+    if (adminPassword && adminPassword.trim()) {
+        if (adminPassword.length < 6) {
+            alert('密码长度至少为6个字符');
+            return;
+        }
+        data.adminPassword = adminPassword;
+    }
     
     // 验证
     if (data.port < 1 || data.port > 65535) {
@@ -2386,6 +2651,26 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
             }
             // 如果没有匹配到前缀，直接使用原路径（可能是 /api/... 格式）
             
+            // 登录API不需要认证
+            if (path == "api/auth/login" || path.StartsWith("api/auth/login"))
+            {
+                await HandleLoginApiAsync(request, response, token).ConfigureAwait(false);
+                return;
+            }
+            
+            // 登出API需要认证
+            if (path == "api/auth/logout" || path.StartsWith("api/auth/logout"))
+            {
+                await HandleLogoutApiAsync(request, response, token).ConfigureAwait(false);
+                return;
+            }
+            
+            // 其他API需要认证检查
+            if (!CheckAuthentication(request, response))
+            {
+                return; // CheckAuthentication已经发送了响应
+            }
+            
             if (path == "api/jobs" || path.StartsWith("api/jobs/"))
             {
                 await HandleJobsApiAsync(request, response, token).ConfigureAwait(false);
@@ -2412,6 +2697,121 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
             
             var error = new Dictionary<string, object> { ["error"] = "API endpoint not found" };
             await WriteJsonResponse(response, HttpStatusCode.NotFound, error).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// 检查认证状态
+        /// </summary>
+        private bool CheckAuthentication(HttpListenerRequest request, HttpListenerResponse response)
+        {
+            var cookieHeader = request.Headers["Cookie"];
+            var sessionId = _authManager.GetSessionIdFromCookie(cookieHeader);
+            
+            if (!_authManager.ValidateSession(sessionId))
+            {
+                var error = new Dictionary<string, object> 
+                { 
+                    ["error"] = "Unauthorized",
+                    ["message"] = "需要登录",
+                    ["requiresAuth"] = true
+                };
+                WriteJsonResponse(response, HttpStatusCode.Unauthorized, error).Wait();
+                return false;
+            }
+            
+            return true;
+        }
+
+        /// <summary>
+        /// 处理登录API
+        /// </summary>
+        private async Task HandleLoginApiAsync(HttpListenerRequest request, HttpListenerResponse response, CancellationToken token)
+        {
+            try
+            {
+                var body = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
+                var bodyText = Encoding.UTF8.GetString(body);
+                var data = ParseJsonToDictionary(bodyText);
+                var password = data.ContainsKey("password") ? data["password"]?.ToString() : "";
+
+                if (string.IsNullOrEmpty(password))
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "密码不能为空" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+
+                // 加载配置获取密码哈希
+                var settings = Configuration.AppSettingsStore.Load();
+                var passwordHash = settings.AdminPasswordHash;
+
+                // WebUI不允许首次登录（如果密码为空，拒绝登录）
+                // 首次密码必须通过GUI设置
+                if (string.IsNullOrEmpty(passwordHash))
+                {
+                    var error = new Dictionary<string, object> 
+                    { 
+                        ["success"] = false, 
+                        ["message"] = "未设置管理员密码。请通过GUI界面首次设置密码。",
+                        ["requiresGuiInit"] = true
+                    };
+                    await WriteJsonResponse(response, HttpStatusCode.Forbidden, error).ConfigureAwait(false);
+                    return;
+                }
+
+                // 创建Session（WebUI不允许首次登录）
+                var sessionId = _authManager.CreateSession(passwordHash, password, allowFirstTimeLogin: false);
+                
+                if (sessionId == null)
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "密码错误" };
+                    await WriteJsonResponse(response, HttpStatusCode.Unauthorized, error).ConfigureAwait(false);
+                    return;
+                }
+
+                // 设置Cookie
+                response.Headers.Add("Set-Cookie", $"ipp_admin_session={sessionId}; Path=/; HttpOnly; Max-Age={30 * 60}"); // 30分钟
+
+                var result = new Dictionary<string, object> 
+                { 
+                    ["success"] = true,
+                    ["message"] = string.IsNullOrEmpty(passwordHash) ? "首次登录成功，请在系统管理中设置新密码" : "登录成功"
+                };
+                await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var error = new Dictionary<string, object> { ["success"] = false, ["message"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// 处理登出API
+        /// </summary>
+        private async Task HandleLogoutApiAsync(HttpListenerRequest request, HttpListenerResponse response, CancellationToken token)
+        {
+            try
+            {
+                var cookieHeader = request.Headers["Cookie"];
+                var sessionId = _authManager.GetSessionIdFromCookie(cookieHeader);
+                
+                if (!string.IsNullOrEmpty(sessionId))
+                {
+                    _authManager.RemoveSession(sessionId);
+                }
+
+                // 清除Cookie
+                response.Headers.Add("Set-Cookie", "ipp_admin_session=; Path=/; HttpOnly; Max-Age=0");
+
+                var result = new Dictionary<string, object> { ["success"] = true, ["message"] = "已登出" };
+                await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                var error = new Dictionary<string, object> { ["success"] = false, ["message"] = ex.Message };
+                await WriteJsonResponse(response, HttpStatusCode.InternalServerError, error).ConfigureAwait(false);
+            }
         }
 
         private async Task HandleJobsApiAsync(HttpListenerRequest request, HttpListenerResponse response, CancellationToken token)
@@ -2851,7 +3251,8 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                     ["runOnBoot"] = settings.RunOnBoot,
                     ["enableMdns"] = settings.EnableMdnsDiscovery,
                     ["enableTcp9100Service"] = settings.EnableTcp9100Service,
-                    ["interfaces"] = interfaces
+                    ["interfaces"] = interfaces,
+                    ["hasAdminPassword"] = !string.IsNullOrEmpty(settings.AdminPasswordHash)
                 };
                 
                 await WriteJsonResponse(response, HttpStatusCode.OK, result).ConfigureAwait(false);
@@ -2883,6 +3284,44 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 var runOnBoot = data.ContainsKey("runOnBoot") && bool.TryParse(data["runOnBoot"]?.ToString(), out var robVal) ? robVal : false;
                 var enableMdns = data.ContainsKey("enableMdns") && bool.TryParse(data["enableMdns"]?.ToString(), out var emVal) ? emVal : false;
                 var enableTcp9100Service = data.ContainsKey("enableTcp9100Service") && bool.TryParse(data["enableTcp9100Service"]?.ToString(), out var etVal) ? etVal : false;
+                
+                // 处理密码修改
+                if (data.ContainsKey("adminPassword") && !string.IsNullOrEmpty(data["adminPassword"]?.ToString()))
+                {
+                    var newPassword = data["adminPassword"]?.ToString();
+                    if (newPassword.Length < 6)
+                    {
+                        var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "密码长度至少为6个字符" };
+                        await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                        return;
+                    }
+                    
+                    // 检查是否允许设置密码
+                    // 如果当前没有密码，且没有初始化令牌，则不允许通过WebUI设置
+                    var currentPasswordHash = settings.AdminPasswordHash;
+                    if (string.IsNullOrEmpty(currentPasswordHash))
+                    {
+                        if (!Configuration.AdminPasswordInitializer.IsInitialized())
+                        {
+                            var error = new Dictionary<string, object> 
+                            { 
+                                ["success"] = false, 
+                                ["message"] = "首次设置密码必须通过GUI界面完成。请使用GUI界面设置初始密码。",
+                                ["requiresGuiInit"] = true
+                            };
+                            await WriteJsonResponse(response, HttpStatusCode.Forbidden, error).ConfigureAwait(false);
+                            return;
+                        }
+                        // 有初始化令牌，允许设置密码，设置后删除令牌
+                        settings.AdminPasswordHash = AuthManager.HashPassword(newPassword);
+                        Configuration.AdminPasswordInitializer.RemoveInitToken();
+                    }
+                    else
+                    {
+                        // 修改已有密码
+                        settings.AdminPasswordHash = AuthManager.HashPassword(newPassword);
+                    }
+                }
                 
                 // 验证
                 if (port < 1 || port > 65535)

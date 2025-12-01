@@ -115,6 +115,16 @@ namespace IppServer.Host.Ui
             SetTcpTaskList(new BindingList<TcpPrinterTask>(_settings.TcpPrinterTasks ?? new List<TcpPrinterTask>()));
             _suppressAutoSave = false;
             _tcpServer = new Tcp9100PrintServer(AppendLog);
+            
+            // 如果未设置管理员密码，创建初始化令牌（允许GUI首次设置密码）
+            if (string.IsNullOrEmpty(_settings.AdminPasswordHash))
+            {
+                if (!Configuration.AdminPasswordInitializer.IsInitialized())
+                {
+                    Configuration.AdminPasswordInitializer.CreateInitToken();
+                    AppendLog("提示：未设置管理员密码，Web管理界面已锁定。请在GUI中设置管理员密码。");
+                }
+            }
 
             LoadApplicationIcon();
             InitializeLayout();
@@ -691,7 +701,7 @@ namespace IppServer.Host.Ui
             _stopButton.Text = "停止服务";
             _stopButton.Enabled = false;
             _saveButton.Text = "保存配置";
-            _installServiceButton.Text = "安装/更新服务";
+            _installServiceButton.Text = "设置管理员密码";
 
             buttonsPanel.Controls.Add(_installServiceButton);
             buttonsPanel.Controls.Add(_saveButton);
@@ -1082,7 +1092,7 @@ namespace IppServer.Host.Ui
             _startButton.Click += (_, _) => StartIppServiceFromUi();
             _stopButton.Click += (_, _) => StopIppServiceFromUi();
             _saveButton.Click += (_, _) => SaveSettings();
-            _installServiceButton.Click += (_, _) => InstallService();
+            _installServiceButton.Click += (_, _) => SetAdminPassword();
             _installedPrintersListBox.SelectedIndexChanged += (_, _) => SuggestQueueNameFromSelection(force: true);
             _installedPrintersListBox.MouseDoubleClick += (_, _) =>
             {
@@ -1957,9 +1967,166 @@ namespace IppServer.Host.Ui
             UpdateTrayMenuState();
         }
 
-        private static void InstallService()
+        private void SetAdminPassword()
         {
-            MessageBox.Show("服务安装功能将在后续版本提供。");
+            var settings = Configuration.AppSettingsStore.Load();
+            var hasPassword = !string.IsNullOrEmpty(settings.AdminPasswordHash);
+            
+            using (var dialog = new Form
+            {
+                Text = hasPassword ? "修改WEB管理员密码" : "设置WEB管理员密码",
+                Width = 450,
+                Height = hasPassword ? 200 : 220,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                StartPosition = FormStartPosition.CenterParent
+            })
+            {
+                var layout = new TableLayoutPanel
+                {
+                    Dock = DockStyle.Fill,
+                    Padding = new System.Windows.Forms.Padding(20, 15, 20, 8),
+                    ColumnCount = 1,
+                    RowCount = hasPassword ? 5 : 6
+                };
+                
+                // 设置行样式 - 紧凑布局
+                if (!hasPassword)
+                {
+                    layout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); // 提示信息
+                }
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20)); // 密码标签
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25)); // 密码输入框
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 20)); // 确认密码标签
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25)); // 确认密码输入框
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 28)); // 按钮行固定高度（紧凑）
+                
+                int currentRow = 0;
+                
+                if (!hasPassword)
+                {
+                    var infoLabel = new Label
+                    {
+                        Text = "首次设置管理员密码后，Web管理界面将需要密码登录。\r\n请妥善保管密码。",
+                        AutoSize = true,
+                        ForeColor = System.Drawing.Color.DarkBlue,
+                        Margin = new System.Windows.Forms.Padding(0, 0, 0, 6)
+                    };
+                    layout.Controls.Add(infoLabel, 0, currentRow++);
+                }
+                
+                var passwordLabel = new Label
+                {
+                    Text = hasPassword ? "新密码：" : "管理员密码：",
+                    AutoSize = false,
+                    Dock = DockStyle.Fill,
+                    TextAlign = System.Drawing.ContentAlignment.MiddleLeft,
+                    Margin = new System.Windows.Forms.Padding(0)
+                };
+                layout.Controls.Add(passwordLabel, 0, currentRow++);
+                
+                var passwordTextBox = new TextBox
+                {
+                    UseSystemPasswordChar = true,
+                    Dock = DockStyle.Fill,
+                    Margin = new System.Windows.Forms.Padding(0, 0, 0, 6)
+                };
+                layout.Controls.Add(passwordTextBox, 0, currentRow++);
+                
+                var confirmLabel = new Label
+                {
+                    Text = "确认密码：",
+                    AutoSize = false,
+                    Dock = DockStyle.Fill,
+                    TextAlign = System.Drawing.ContentAlignment.MiddleLeft,
+                    Margin = new System.Windows.Forms.Padding(0)
+                };
+                layout.Controls.Add(confirmLabel, 0, currentRow++);
+                
+                var confirmTextBox = new TextBox
+                {
+                    UseSystemPasswordChar = true,
+                    Dock = DockStyle.Fill,
+                    Margin = new System.Windows.Forms.Padding(0, 0, 0, 8)
+                };
+                layout.Controls.Add(confirmTextBox, 0, currentRow++);
+                
+                var buttonPanel = new FlowLayoutPanel
+                {
+                    Dock = DockStyle.Fill,
+                    FlowDirection = FlowDirection.RightToLeft,
+                    WrapContents = false,
+                    Padding = new System.Windows.Forms.Padding(0, 3, 0, 0)
+                };
+                
+                var okButton = new Button
+                {
+                    Text = "确定",
+                    DialogResult = DialogResult.OK,
+                    Width = 75,
+                    Height = 23,
+                    UseVisualStyleBackColor = true,
+                    Margin = new System.Windows.Forms.Padding(0)
+                };
+                
+                var cancelButton = new Button
+                {
+                    Text = "取消",
+                    DialogResult = DialogResult.Cancel,
+                    Width = 75,
+                    Height = 23,
+                    UseVisualStyleBackColor = true,
+                    Margin = new System.Windows.Forms.Padding(8, 0, 0, 0)
+                };
+                
+                buttonPanel.Controls.Add(okButton);
+                buttonPanel.Controls.Add(cancelButton);
+                layout.Controls.Add(buttonPanel, 0, currentRow);
+                
+                dialog.Controls.Add(layout);
+                dialog.AcceptButton = okButton;
+                dialog.CancelButton = cancelButton;
+                
+                if (dialog.ShowDialog() == DialogResult.OK)
+                {
+                    var password = passwordTextBox.Text;
+                    var confirm = confirmTextBox.Text;
+                    
+                    if (string.IsNullOrEmpty(password))
+                    {
+                        MessageBox.Show("密码不能为空。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    
+                    if (password.Length < 6)
+                    {
+                        MessageBox.Show("密码长度至少为6个字符。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    
+                    if (password != confirm)
+                    {
+                        MessageBox.Show("两次输入的密码不一致。", "错误", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    
+                    // 设置密码
+                    settings.AdminPasswordHash = WebUI.AuthManager.HashPassword(password);
+                    Configuration.AppSettingsStore.Save(settings);
+                    
+                    // 如果之前有初始化令牌，删除它（密码已设置）
+                    Configuration.AdminPasswordInitializer.RemoveInitToken();
+                    
+                    MessageBox.Show(
+                        hasPassword ? "管理员密码已修改。" : "管理员密码已设置。Web管理界面使用此密码登录。",
+                        "成功",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    
+                    AppendLog(hasPassword ? "WEB管理员密码已修改。" : "WEB管理员密码已设置。");
+                }
+            }
         }
 
         private void OnIppServiceStateChanged(bool isRunning)
