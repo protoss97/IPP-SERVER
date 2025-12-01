@@ -33,6 +33,7 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Ui\server.ico" />
+    <EmbeddedResource Include="Ui\myself.png" />
     <EmbeddedResource Include="WebUI\logo.png" />
     <EmbeddedResource Include="WebUI\restriction.html" />
     <EmbeddedResource Include="WebUI\restriction.js" />

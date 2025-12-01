@@ -29,6 +29,7 @@ namespace IppServer.Host.Ui
         private readonly TabPage _tcpTab = new TabPage("TCP端口服务");
         private readonly TabPage _logTab = new TabPage("运行日志");
         private readonly TabPage _restrictionTab = new TabPage("IP/MAC限制");
+        private readonly TabPage _aboutTab = new TabPage("关于");
         private readonly ComboBox _interfaceCombo = new ComboBox();
         private readonly Button _refreshInterfacesButton = new Button();
         private readonly NumericUpDown _portInput = new NumericUpDown();
@@ -430,6 +431,7 @@ namespace IppServer.Host.Ui
             InitializeTcpTab();
             InitializeRestrictionTab();
             InitializeLogTab();
+            InitializeAboutTab();
         }
 
         private Control CreateListenerGroup()
@@ -804,6 +806,162 @@ namespace IppServer.Host.Ui
 
             _logTab.Controls.Add(logLayout);
             _tabControl.TabPages.Add(_logTab);
+        }
+
+        private void InitializeAboutTab()
+        {
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 4,
+                Padding = new Padding(20),
+                BackColor = Color.White
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 120));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
+
+            var logoPanel = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 1
+            };
+            var logoPicture = new PictureBox
+            {
+                Width = 120,
+                Height = 120,
+                SizeMode = PictureBoxSizeMode.Zoom, // 保持原图比例缩放
+                Anchor = AnchorStyles.None,
+                Margin = new Padding(0)
+            };
+            logoPicture.Image = LoadAboutLogoImage();
+            logoPanel.Controls.Add(logoPicture, 0, 0);
+            layout.Controls.Add(logoPanel, 0, 0);
+
+            var titlePanel = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 2
+            };
+            titlePanel.RowStyles.Add(new RowStyle(SizeType.Percent, 60));
+            titlePanel.RowStyles.Add(new RowStyle(SizeType.Percent, 40));
+
+            var titleLabel = new Label
+            {
+                Text = "IPP Server 管理控制台",
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.BottomCenter,
+                Font = new Font(Font.FontFamily, 14, FontStyle.Bold)
+            };
+            titlePanel.Controls.Add(titleLabel, 0, 0);
+
+            var versionLabel = new Label
+            {
+                Text = $"版本：{GetVersionDisplayText()}",
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.TopCenter,
+                ForeColor = Color.DimGray
+            };
+            titlePanel.Controls.Add(versionLabel, 0, 1);
+            layout.Controls.Add(titlePanel, 0, 1);
+
+            var featureGroup = new GroupBox
+            {
+                Text = "核心功能",
+                Dock = DockStyle.Fill
+            };
+            var featureLabel = new Label
+            {
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.TopLeft,
+                Padding = new Padding(8, 4, 8, 4),
+                AutoSize = false,
+                Text = "- 支持 IPP 与 TCP9100 网络打印服务并行运行。\r\n" +
+                       "- GUI / WebUI 双向实时同步配置。\r\n" +
+                       "- IP/MAC 访问限制与日志追踪。\r\n" +
+                       "- Web 管理平台可进行简单认证与密码管理。\r\n" +
+                       "- 便捷导出日志与网络服务控制。"
+            };
+            featureGroup.Controls.Add(featureLabel);
+            layout.Controls.Add(featureGroup, 0, 2);
+
+            var infoGroup = new GroupBox
+            {
+                Text = "关于我们",
+                Dock = DockStyle.Fill
+            };
+            var infoLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 2,
+                RowCount = 5,
+                Padding = new Padding(10, 6, 10, 6)
+            };
+            infoLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
+            infoLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            infoLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            infoLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            infoLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            infoLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
+            infoLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            void AddInfoRow(string label, string value, int row)
+            {
+                infoLayout.Controls.Add(new Label
+                {
+                    Text = label,
+                    TextAlign = ContentAlignment.MiddleRight,
+                    Dock = DockStyle.Fill,
+                    ForeColor = Color.DimGray
+                }, 0, row);
+                infoLayout.Controls.Add(new Label
+                {
+                    Text = value,
+                    TextAlign = ContentAlignment.MiddleLeft,
+                    Dock = DockStyle.Fill
+                }, 1, row);
+            }
+
+            AddInfoRow("作   者：", "草原企鹅", 0);
+            AddInfoRow("联系方式：", "tyq@qq.com", 1);
+            AddInfoRow("微信：", "15242609", 2);
+            AddInfoRow("项目主页：", "https://github.com/btwise/ipp-server", 3);
+
+            infoGroup.Controls.Add(infoLayout);
+            layout.Controls.Add(infoGroup, 0, 3);
+
+            _aboutTab.Padding = new Padding(3);
+            _aboutTab.Controls.Add(layout);
+            _tabControl.TabPages.Add(_aboutTab);
+        }
+
+        private Image LoadAboutLogoImage()
+        {
+            try
+            {
+                var assembly = Assembly.GetExecutingAssembly();
+                var resourceName = assembly.GetManifestResourceNames()
+                    .FirstOrDefault(name => name.EndsWith(".myself.png", StringComparison.OrdinalIgnoreCase));
+                if (!string.IsNullOrEmpty(resourceName))
+                {
+                    using var stream = assembly.GetManifestResourceStream(resourceName);
+                    if (stream != null)
+                    {
+                        return Image.FromStream(stream);
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略自定义 LOGO 加载异常
+            }
+
+            // 回退到应用图标
+            return (_appIcon ?? Icon ?? SystemIcons.Application).ToBitmap();
         }
 
         private void InitializeTcpTab()
@@ -3164,6 +3322,18 @@ namespace IppServer.Host.Ui
             _restrictionTab.Padding = new Padding(3);
             _restrictionTab.Controls.Add(layout);
             _tabControl.TabPages.Add(_restrictionTab);
+        }
+
+        private string GetVersionDisplayText()
+        {
+            try
+            {
+                return Assembly.GetExecutingAssembly()?.GetName()?.Version?.ToString() ?? "未知";
+            }
+            catch
+            {
+                return "未知";
+            }
         }
 
         private Control CreateRestrictionHeaderPanel()
