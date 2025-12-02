@@ -50,6 +50,8 @@ namespace IppServer.Host
         private Discovery.MdnsServiceDiscovery _mdnsDiscovery;
         // 是否启用mDNS发现服务
         private readonly bool _enableMdnsDiscovery;
+        // 私有 UDP 发现服务（始终启用）
+        private readonly Discovery.PrivateDiscoveryServer _privateDiscovery;
         // 作业缓存目录（用于重打）
         private readonly string _jobCacheDirectory;
         private readonly string _jobHistoryFile;
@@ -166,6 +168,10 @@ namespace IppServer.Host
 
             _jobHistoryFile = Path.Combine(_jobCacheDirectory, "jobs-history.json");
             LoadJobHistory();
+            
+            // 初始化私有 UDP 发现服务，并同步当前配置（始终启用）
+            _privateDiscovery = new Discovery.PrivateDiscoveryServer(Log);
+            _privateDiscovery.UpdateConfig(_config.BasePrefix, _config.QueueToPrinter);
             
             // 初始化Web管理界面（TCP 回调稍后通过 SetTcpServiceCallbacks 设置）
             _adminWebUI = new WebUI.AdminWebUI(
@@ -474,6 +480,16 @@ namespace IppServer.Host
             else
             {
                 Log("mDNS发现服务已禁用（用户配置）");
+            }
+
+            // 启动私有 UDP 发现服务（无需单独开关）
+            try
+            {
+                _privateDiscovery?.Start();
+            }
+            catch (Exception ex)
+            {
+                Log($"启动私有发现服务时发生错误：{ex.Message}");
             }
         }
         
@@ -2763,6 +2779,16 @@ namespace IppServer.Host
                 // 忽略停止时的错误
             }
 
+            // 停止私有 UDP 发现服务
+            try
+            {
+                _privateDiscovery?.Stop();
+            }
+            catch (Exception ex)
+            {
+                Log($"停止私有发现服务时发生错误：{ex.Message}");
+            }
+
             // 停止mDNS服务发现
             try
             {
@@ -2808,6 +2834,16 @@ namespace IppServer.Host
                     lock (_restrictionLock)
                     {
                         _ipMacRestriction = settings.IpMacRestriction ?? Configuration.IpMacRestriction.CreateDefault();
+                    }
+
+                    // 更新私有 UDP 发现服务的共享打印机配置
+                    try
+                    {
+                        _privateDiscovery?.UpdateConfig(newConfig.BasePrefix, newConfig.QueueToPrinter);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"更新私有发现服务配置失败：{ex.Message}");
                     }
                     
                     // 检测端口或路径是否改变
