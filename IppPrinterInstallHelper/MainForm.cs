@@ -8,6 +8,9 @@ using System.Net.Sockets;
 using System.Text;
 using System.Windows.Forms;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Automation;
 
 namespace IppPrinterInstallHelper
 {
@@ -244,98 +247,180 @@ namespace IppPrinterInstallHelper
                 return;
             }
 
-            // 默认使用发现到的友好名称（去掉队列后缀）
-            var friendlyDisplay = RemoveQueueSuffix(printer.DisplayName);
-            var printerName = string.IsNullOrWhiteSpace(friendlyDisplay)
-                ? printer.DisplayName
-                : friendlyDisplay;
+            // 改为：调用系统“添加打印机”向导，并自动在“按名称选择共享打印机”页面填入 URI 并点击“下一步”
+            _nextButton.Enabled = false;
+            _subtitleLabel.Text = "正在打开系统添加打印机向导，请不要操作该向导窗口…";
 
-            // 第一步：选择驱动型号
-            string driverName = null;
-            using (var driverForm = new DriverSelectionForm())
+            Task.Run(() =>
             {
-                if (driverForm.ShowDialog(this) != DialogResult.OK)
+                try
                 {
-                    return;
+                    RunWizardAndAutoFill(printer.Uri);
                 }
-                driverName = driverForm.SelectedDriverName;
-            }
-
-            if (string.IsNullOrWhiteSpace(driverName))
-            {
-                return;
-            }
-
-            // 第二步：执行安装
-            bool success = TryInstallPrinter(printerName.Trim(), printer.Uri, driverName);
-
-            // 第三步：显示完成页（成功/失败信息、测试页、设为默认等）
-            using (var resultForm = new InstallResultForm(success, printerName.Trim(), printer.Uri))
-            {
-                resultForm.ShowDialog(this);
-            }
-
-            // 完成后自动关闭整个窗口，符合用户期望的向导行为
-            Close();
+                catch (Exception ex)
+                {
+                    Invoke((Action)(() =>
+                    {
+                        MessageBox.Show(this,
+                            "启动系统添加打印机向导失败：\n" + ex.Message,
+                            "错误",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Error);
+                    }));
+                }
+                finally
+                {
+                    // 启动向导后即可关闭当前窗口，后续流程由系统向导接管
+                    Invoke((Action)(Close));
+                }
+            });
         }
 
-        private bool TryInstallPrinter(string printerName, string printerUri, string driverName)
+        private static void RunWizardAndAutoFill(string ippUri)
         {
+            // 仅在 Windows 10/11 测试通过：使用 /im 直接打开“按名称或 TCP/IP 地址查找打印机”页面
+            var psi = new ProcessStartInfo("rundll32.exe", "printui.dll,PrintUIEntry /im")
+            {
+                UseShellExecute = false
+            };
+            var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                throw new InvalidOperationException("无法启动系统添加打印机向导进程。");
+            }
+
+            // 等待“添加打印机”窗口出现（中文系统标题），并限制在刚启动的进程内
+            AutomationElement mainWindow = null;
+            for (var i = 0; i < 100; i++)
+            {
+                var condition = new AndCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, "添加打印机"),
+                    new PropertyCondition(AutomationElement.ProcessIdProperty, proc.Id));
+
+                mainWindow = AutomationElement.RootElement.FindFirst(TreeScope.Children, condition);
+
+                if (mainWindow != null)
+                {
+                    break;
+                }
+
+                Thread.Sleep(200);
+            }
+
+            if (mainWindow == null)
+            {
+                throw new InvalidOperationException("未找到“添加打印机”窗口，请确认系统语言和界面是否匹配。");
+            }
+
+            // 将窗口置于前台，避免被其他窗口遮挡让用户误操作
             try
             {
-                // 使用 PrintUIEntry 安装 IPP 打印机：
-                // /if 安装本地或网络打印机
-                // /b 本地显示名称
-                // /r 端口名（这里是 IPP URI）
-                // /m 指定驱动名称（来自驱动选择窗口）
-                var args =
-                    $"printui.dll,PrintUIEntry /if /b \"{printerName}\" /r \"{printerUri}\" /m \"{driverName}\"";
-
-                var psi = new ProcessStartInfo
+                var hwnd = new IntPtr(mainWindow.Current.NativeWindowHandle);
+                if (hwnd != IntPtr.Zero)
                 {
-                    FileName = "rundll32.exe",
-                    Arguments = args,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-
-                using (var proc = Process.Start(psi))
-                {
-                    if (proc == null)
-                    {
-                        MessageBox.Show(this, "无法启动 printui.dll 命令。", "错误",
-                            MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        return false;
-                    }
-
-                    proc.WaitForExit();
-                    if (proc.ExitCode == 0)
-                    {
-                        return true;
-                    }
-
-                    var error = proc.StandardError.ReadToEnd();
-                    if (string.IsNullOrWhiteSpace(error))
-                    {
-                        error = proc.StandardOutput.ReadToEnd();
-                    }
-
-                    MessageBox.Show(this,
-                        $"打印机安装命令返回代码: {proc.ExitCode}。\n{error}",
-                        "添加打印机失败",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Error);
-                    return false;
+                    ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+                    SetForegroundWindow(hwnd);
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                MessageBox.Show(this, "添加打印机失败：\n" + ex.Message, "错误",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return false;
+                // 忽略前置失败，不影响后续 UIAutomation 操作
             }
+
+            // 选择“按名称选择共享打印机”单选框，使下面的编辑框和“下一步”按钮变为可用
+            var radioButtons = mainWindow.FindAll(
+                TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton));
+
+            if (radioButtons == null || radioButtons.Count < 2)
+            {
+                throw new InvalidOperationException("未找到“按名称选择共享打印机”选项。");
+            }
+
+            var shareByNameRadio = radioButtons[1];
+            var radioSelectPattern = shareByNameRadio.GetCurrentPattern(SelectionItemPattern.Pattern) as SelectionItemPattern;
+            if (radioSelectPattern != null)
+            {
+                radioSelectPattern.Select();
+            }
+            else
+            {
+                var radioInvokePattern = shareByNameRadio.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
+                if (radioInvokePattern != null)
+                {
+                    radioInvokePattern.Invoke();
+                }
+            }
+
+            Thread.Sleep(500);
+
+            // 查找第一个编辑框并填入 IPP URI
+            var edit = mainWindow.FindFirst(
+                TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
+
+            if (edit == null)
+            {
+                throw new InvalidOperationException("未找到 URI 输入编辑框。");
+            }
+
+            for (var i = 0; i < 20; i++)
+            {
+                var enabled = (bool)edit.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty);
+                if (enabled)
+                {
+                    break;
+                }
+                Thread.Sleep(200);
+            }
+
+            if (!(bool)edit.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty))
+            {
+                throw new InvalidOperationException("URI 输入编辑框未处于可用状态，无法填写。");
+            }
+
+            var vp = edit.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
+            if (vp == null)
+            {
+                throw new InvalidOperationException("无法访问编辑框的 ValuePattern。");
+            }
+
+            vp.SetValue(ippUri);
+
+            // 找到“下一步(N)”按钮并点击
+            var nextButton = mainWindow.FindFirst(
+                TreeScope.Descendants,
+                new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new PropertyCondition(AutomationElement.NameProperty, "下一步(N)")));
+
+            if (nextButton == null)
+            {
+                throw new InvalidOperationException("未找到“下一步(N)”按钮。");
+            }
+
+            for (var i = 0; i < 20; i++)
+            {
+                var enabled = (bool)nextButton.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty);
+                if (enabled)
+                {
+                    break;
+                }
+                Thread.Sleep(200);
+            }
+
+            if (!(bool)nextButton.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty))
+            {
+                throw new InvalidOperationException("“下一步(N)”按钮未处于可用状态，无法点击。");
+            }
+
+            var ip = nextButton.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
+            if (ip == null)
+            {
+                throw new InvalidOperationException("无法访问按钮的 InvokePattern。");
+            }
+
+            ip.Invoke();
         }
 
         private static List<DiscoveredPrinter> DiscoverPrinters()
@@ -580,9 +665,16 @@ namespace IppPrinterInstallHelper
         private const int SIID_PRINTER = 16;
         private const uint SHGSI_ICON = 0x000000100;
         private const uint SHGSI_LARGEICON = 0x000000000;
+        private const int SW_SHOWNORMAL = 1;
 
         [System.Runtime.InteropServices.DllImport("Shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         private static extern int SHGetStockIconInfo(int siid, uint uFlags, ref SHSTOCKICONINFO psii);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
 
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         private struct SHSTOCKICONINFO
