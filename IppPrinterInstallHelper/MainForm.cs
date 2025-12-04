@@ -166,7 +166,32 @@ namespace IppPrinterInstallHelper
 
                     Invoke((Action)(() =>
                     {
+                        // 去重：基于打印机类型和标识符（IPP 使用 URI，TCP_RAW 使用 IP:Port）
+                        var seenPrinters = new HashSet<string>();
+                        var uniquePrinters = new List<DiscoveredPrinter>();
+                        
                         foreach (var printer in discovered)
+                        {
+                            string key;
+                            if (printer.PrinterType == "TCP_RAW")
+                            {
+                                // TCP/IP RAW 打印机：使用 IP:Port 作为唯一标识
+                                key = $"TCP_RAW:{printer.TcpIp}:{printer.TcpPort}";
+                            }
+                            else
+                            {
+                                // IPP 打印机：使用 URI 作为唯一标识
+                                key = $"IPP:{printer.Uri}";
+                            }
+                            
+                            if (!seenPrinters.Contains(key))
+                            {
+                                seenPrinters.Add(key);
+                                uniquePrinters.Add(printer);
+                            }
+                        }
+                        
+                        foreach (var printer in uniquePrinters)
                         {
                             _printers.Add(printer);
                             var friendlyName = RemoveQueueSuffix(printer.DisplayName);
@@ -174,7 +199,11 @@ namespace IppPrinterInstallHelper
                             {
                                 Tag = printer
                             };
-                            item.SubItems.Add("打印机");
+                            // 显示打印机类型：IPP 或 TCP/IP RAW
+                            var typeText = printer.PrinterType == "TCP_RAW" 
+                                ? $"TCP/IP RAW ({printer.TcpIp}:{printer.TcpPort})" 
+                                : "IPP";
+                            item.SubItems.Add(typeText);
                             _printerListView.Items.Add(item);
                         }
 
@@ -253,12 +282,36 @@ namespace IppPrinterInstallHelper
 
             Task.Run(() =>
             {
+                bool shouldClose = true;
                 try
                 {
-                    RunWizardAndAutoFill(printer.Uri);
+                    if (printer.PrinterType == "TCP_RAW")
+                    {
+                        // 使用 Windows API 直接添加标准 TCP/IP 打印机
+                        // TCP/IP 打印机的自动化流程较长，需要等待所有步骤完成
+                        Invoke((Action)(() =>
+                        {
+                            _subtitleLabel.Text = "正在配置 TCP/IP 打印机，请稍候…";
+                        }));
+                        AddTcpIpPrinter(printer, (msg) =>
+                        {
+                            // 更新提示信息，让用户知道当前进度
+                            Invoke((Action)(() =>
+                            {
+                                _subtitleLabel.Text = msg;
+                            }));
+                        });
+                    }
+                    else
+                    {
+                        // 使用 UI 自动化添加 IPP 打印机
+                        // IPP 打印机流程较快，可以立即关闭
+                        RunWizardAndAutoFill(printer.Uri);
+                    }
                 }
                 catch (Exception ex)
                 {
+                    shouldClose = false; // 出错时不自动关闭，让用户看到错误信息
                     Invoke((Action)(() =>
                     {
                         MessageBox.Show(this,
@@ -266,14 +319,841 @@ namespace IppPrinterInstallHelper
                             "错误",
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Error);
+                        _nextButton.Enabled = true;
+                        _subtitleLabel.Text = "请选择一个打印机";
                     }));
                 }
                 finally
                 {
-                    // 启动向导后即可关闭当前窗口，后续流程由系统向导接管
-                    Invoke((Action)(Close));
+                    if (shouldClose)
+                    {
+                        // 自动化流程完成后关闭当前窗口，后续流程由系统向导接管
+                        Invoke((Action)(() =>
+                        {
+                            _subtitleLabel.Text = "自动化配置完成，窗口即将关闭…";
+                        }));
+                        Thread.Sleep(500); // 给用户一点时间看到提示
+                        Invoke((Action)(Close));
+                    }
                 }
             });
+        }
+
+        /// <summary>
+        /// 使用 Windows API 直接添加标准 TCP/IP 打印机
+        /// </summary>
+        private static void AddTcpIpPrinter(DiscoveredPrinter printer, Action<string> progressCallback = null)
+        {
+            try
+            {
+                // 使用和 IPP 相同的逻辑，直接打开 /im 页面（按名称或 TCP/IP 地址查找打印机）
+                // 然后自动选择 TCP/IP 选项并填写 IP 地址和端口
+                RunTcpIpWizardAndAutoFill(printer.TcpIp, printer.TcpPort, printer.DisplayName, progressCallback);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException($"添加 TCP/IP 打印机失败：{ex.Message}", ex);
+            }
+        }
+        
+        /// <summary>
+        /// 使用 UI 自动化填写 TCP/IP 打印机信息
+        /// </summary>
+        private static void RunTcpIpWizardAndAutoFill(string ip, int port, string printerName, Action<string> progressCallback = null)
+        {
+            // 使用和 IPP 相同的逻辑，直接打开 /im 页面（按名称或 TCP/IP 地址查找打印机）
+            var psi = new ProcessStartInfo("rundll32.exe", "printui.dll,PrintUIEntry /im")
+            {
+                UseShellExecute = false
+            };
+            var proc = Process.Start(psi);
+            if (proc == null)
+            {
+                throw new InvalidOperationException("无法启动系统添加打印机向导进程。");
+            }
+
+            // 等待"添加打印机"窗口出现（中文系统标题），并限制在刚启动的进程内
+            AutomationElement mainWindow = null;
+            for (var i = 0; i < 100; i++)
+            {
+                var condition = new AndCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, "添加打印机"),
+                    new PropertyCondition(AutomationElement.ProcessIdProperty, proc.Id));
+
+                mainWindow = AutomationElement.RootElement.FindFirst(TreeScope.Children, condition);
+
+                if (mainWindow != null)
+                {
+                    break;
+                }
+
+                Thread.Sleep(200);
+            }
+
+            if (mainWindow == null)
+            {
+                throw new InvalidOperationException("未找到\"添加打印机\"窗口，请确认系统语言和界面是否匹配。");
+            }
+
+            // 将窗口置于前台，避免被其他窗口遮挡让用户误操作
+            try
+            {
+                var hwnd = new IntPtr(mainWindow.Current.NativeWindowHandle);
+                if (hwnd != IntPtr.Zero)
+                {
+                    ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            catch
+            {
+                // 忽略前置失败，不影响后续 UIAutomation 操作
+            }
+
+            // 第一步：选择"使用 IP 地址或主机名添加打印机"单选按钮
+            var tcpIpRadio = mainWindow.FindFirst(
+                TreeScope.Descendants,
+                new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                    new PropertyCondition(AutomationElement.NameProperty, "使用 IP 地址或主机名添加打印机(I)")));
+
+            if (tcpIpRadio == null)
+            {
+                // 尝试其他可能的名称
+                tcpIpRadio = mainWindow.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                        new PropertyCondition(AutomationElement.NameProperty, "使用 IP 地址或主机名添加打印机")));
+            }
+
+            if (tcpIpRadio == null)
+            {
+                throw new InvalidOperationException("未找到\"使用 IP 地址或主机名添加打印机\"单选按钮。");
+            }
+
+            // 等待单选按钮可用
+            for (var i = 0; i < 20; i++)
+            {
+                var enabled = (bool)tcpIpRadio.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty);
+                if (enabled)
+                {
+                    break;
+                }
+                Thread.Sleep(200);
+            }
+
+            var selectionPattern = tcpIpRadio.GetCurrentPattern(SelectionItemPattern.Pattern) as SelectionItemPattern;
+            if (selectionPattern == null)
+            {
+                throw new InvalidOperationException("无法访问单选按钮的 SelectionItemPattern。");
+            }
+
+            selectionPattern.Select();
+            Thread.Sleep(500);
+
+            // 点击"下一步"按钮，进入配置页面
+            var nextButton = mainWindow.FindFirst(
+                TreeScope.Descendants,
+                new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new PropertyCondition(AutomationElement.NameProperty, "下一步(N)")));
+
+            if (nextButton == null)
+            {
+                throw new InvalidOperationException("未找到\"下一步(N)\"按钮。");
+            }
+
+            // 等待按钮可用
+            for (var i = 0; i < 20; i++)
+            {
+                var enabled = (bool)nextButton.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty);
+                if (enabled)
+                {
+                    break;
+                }
+                Thread.Sleep(200);
+            }
+
+            if (!(bool)nextButton.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty))
+            {
+                throw new InvalidOperationException("\"下一步(N)\"按钮未处于可用状态，无法点击。");
+            }
+
+            var nextInvokePattern = nextButton.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
+            if (nextInvokePattern == null)
+            {
+                throw new InvalidOperationException("无法访问按钮的 InvokePattern。");
+            }
+
+            nextInvokePattern.Invoke();
+            Thread.Sleep(1000);
+
+            // 第二步：等待新窗口出现（TCP/IP 配置页面）
+            AutomationElement configWindow = null;
+            for (var i = 0; i < 50; i++)
+            {
+                var condition = new AndCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, "添加打印机"),
+                    new PropertyCondition(AutomationElement.ProcessIdProperty, proc.Id));
+
+                configWindow = AutomationElement.RootElement.FindFirst(TreeScope.Children, condition);
+
+                if (configWindow != null)
+                {
+                    // 检查是否有"设备类型"下拉框（配置页面的特征）
+                    var tempDeviceTypeCombo = configWindow.FindFirst(
+                        TreeScope.Descendants,
+                        new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+                            new PropertyCondition(AutomationElement.NameProperty, "设备类型(T):")));
+
+                    if (tempDeviceTypeCombo != null)
+                    {
+                        break; // 找到了配置页面
+                    }
+                }
+                Thread.Sleep(200);
+            }
+
+            if (configWindow == null)
+            {
+                throw new InvalidOperationException("未找到 TCP/IP 配置窗口。");
+            }
+
+            // 将配置窗口置于前台
+            try
+            {
+                var hwnd = new IntPtr(configWindow.Current.NativeWindowHandle);
+                if (hwnd != IntPtr.Zero)
+                {
+                    ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+                    SetForegroundWindow(hwnd);
+                }
+            }
+            catch
+            {
+                // 忽略前置失败
+            }
+
+            Thread.Sleep(500);
+
+            // 第三步：在下拉框中选择"TCP/IP 设备"
+            var deviceTypeCombo = configWindow.FindFirst(
+                TreeScope.Descendants,
+                new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+                    new PropertyCondition(AutomationElement.NameProperty, "设备类型(T):")));
+
+            if (deviceTypeCombo == null)
+            {
+                // 尝试其他可能的名称
+                deviceTypeCombo = configWindow.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox),
+                        new PropertyCondition(AutomationElement.NameProperty, "设备类型")));
+            }
+
+            if (deviceTypeCombo != null)
+            {
+                // 展开下拉框
+                var expandCollapsePattern = deviceTypeCombo.GetCurrentPattern(ExpandCollapsePattern.Pattern) as ExpandCollapsePattern;
+                if (expandCollapsePattern != null)
+                {
+                    expandCollapsePattern.Expand();
+                    Thread.Sleep(300);
+
+                    // 查找并选择"TCP/IP 设备"选项
+                    var tcpIpOption = configWindow.FindFirst(
+                        TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.NameProperty, "TCP/IP 设备"));
+
+                    if (tcpIpOption != null)
+                    {
+                        var selectionItemPattern = tcpIpOption.GetCurrentPattern(SelectionItemPattern.Pattern) as SelectionItemPattern;
+                        selectionItemPattern?.Select();
+                        Thread.Sleep(300);
+                    }
+                }
+            }
+
+            // 第四步：填写 IP 地址
+            AutomationElement ipTextBox = null;
+            for (var i = 0; i < 20; i++)
+            {
+                ipTextBox = configWindow.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                        new PropertyCondition(AutomationElement.NameProperty, "主机名或 IP 地址(A):")));
+
+                if (ipTextBox == null)
+                {
+                    ipTextBox = configWindow.FindFirst(
+                        TreeScope.Descendants,
+                        new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                            new PropertyCondition(AutomationElement.NameProperty, "主机名或 IP 地址")));
+                }
+
+                if (ipTextBox != null)
+                {
+                    var enabled = (bool)ipTextBox.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty);
+                    if (enabled)
+                    {
+                        break;
+                    }
+                }
+                Thread.Sleep(200);
+            }
+
+            if (ipTextBox == null)
+            {
+                throw new InvalidOperationException("未找到 IP 地址输入框。");
+            }
+
+            if (!(bool)ipTextBox.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty))
+            {
+                throw new InvalidOperationException("IP 地址输入框未处于可用状态，无法填写。");
+            }
+
+            var ipValuePattern = ipTextBox.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
+            if (ipValuePattern == null)
+            {
+                throw new InvalidOperationException("无法访问 IP 地址输入框的 ValuePattern。");
+            }
+
+            ipValuePattern.SetValue(ip);
+            Thread.Sleep(300);
+
+            // 第五步：填写端口名称（可选）
+            var portTextBox = configWindow.FindFirst(
+                TreeScope.Descendants,
+                new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                    new PropertyCondition(AutomationElement.NameProperty, "端口名称(P):")));
+
+            if (portTextBox == null)
+            {
+                portTextBox = configWindow.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                        new PropertyCondition(AutomationElement.NameProperty, "端口名称")));
+            }
+
+            if (portTextBox == null)
+            {
+                portTextBox = configWindow.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                        new PropertyCondition(AutomationElement.NameProperty, "端口名(P):")));
+            }
+
+            if (portTextBox == null)
+            {
+                portTextBox = configWindow.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                        new PropertyCondition(AutomationElement.NameProperty, "端口名")));
+            }
+
+            if (portTextBox != null)
+            {
+                var portValuePattern = portTextBox.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
+                if (portValuePattern != null)
+                {
+                    var portName = $"IP_{ip}";
+                    portValuePattern.SetValue(portName);
+                    Thread.Sleep(300);
+                }
+            }
+
+            // 第六步：点击"下一步"继续
+            var configNextButton = configWindow.FindFirst(
+                TreeScope.Descendants,
+                new AndCondition(
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                    new PropertyCondition(AutomationElement.NameProperty, "下一步(N)")));
+
+            if (configNextButton == null)
+            {
+                throw new InvalidOperationException("未找到配置页面的\"下一步(N)\"按钮。");
+            }
+
+            // 等待按钮可用
+            for (var i = 0; i < 20; i++)
+            {
+                var enabled = (bool)configNextButton.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty);
+                if (enabled)
+                {
+                    break;
+                }
+                Thread.Sleep(200);
+            }
+
+            if (!(bool)configNextButton.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty))
+            {
+                throw new InvalidOperationException("配置页面的\"下一步(N)\"按钮未处于可用状态，无法点击。");
+            }
+
+            var configNextInvokePattern = configNextButton.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
+            if (configNextInvokePattern == null)
+            {
+                throw new InvalidOperationException("无法访问配置页面按钮的 InvokePattern。");
+            }
+
+            configNextInvokePattern.Invoke();
+            Thread.Sleep(1000);
+
+            // 第六步半：等待"检测 TCP/IP 端口"完成
+            // 点击"下一步"后，可能会先出现"检测 TCP/IP 端口"窗口，需要等待检测完成
+            progressCallback?.Invoke("正在检测 TCP/IP 端口，请稍候…");
+            
+            AutomationElement detectingWindow = null;
+            for (var i = 0; i < 30; i++)
+            {
+                var condition = new AndCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, "添加打印机"),
+                    new PropertyCondition(AutomationElement.ProcessIdProperty, proc.Id));
+
+                detectingWindow = AutomationElement.RootElement.FindFirst(TreeScope.Children, condition);
+
+                if (detectingWindow != null)
+                {
+                    // 检查是否有"检测 TCP/IP 端口"的文本（检测窗口的特征）
+                    var detectingText = detectingWindow.FindFirst(
+                        TreeScope.Descendants,
+                        new PropertyCondition(AutomationElement.NameProperty, "检测 TCP/IP 端口"));
+
+                    if (detectingText != null)
+                    {
+                        // 找到了检测窗口，等待检测完成
+                        // 检测完成后，"下一步"按钮会变为可用，或者窗口会切换到下一个页面
+                        for (var j = 0; j < 200; j++) // 最多等待 40 秒
+                        {
+                            Thread.Sleep(200);
+
+                            // 检查"下一步"按钮是否可用（检测完成的标志）
+                            var nextBtn = detectingWindow.FindFirst(
+                                TreeScope.Descendants,
+                                new AndCondition(
+                                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                                    new PropertyCondition(AutomationElement.NameProperty, "下一步(N)")));
+
+                            if (nextBtn != null)
+                            {
+                                var enabled = (bool)nextBtn.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty);
+                                if (enabled)
+                                {
+                                    // 检测完成，"下一步"按钮已可用
+                                    progressCallback?.Invoke("端口检测完成，继续配置…");
+                                    break;
+                                }
+                            }
+
+                            // 或者检查是否已经切换到下一个页面（有"自定义"单选按钮）
+                            var customRadio = detectingWindow.FindFirst(
+                                TreeScope.Descendants,
+                                new AndCondition(
+                                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                                    new PropertyCondition(AutomationElement.NameProperty, "自定义(C)")));
+
+                            if (customRadio != null)
+                            {
+                                // 已经切换到下一个页面，检测完成
+                                progressCallback?.Invoke("端口检测完成，继续配置…");
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                Thread.Sleep(200);
+            }
+
+            // 第七步：处理"需要额外端口信息"窗口
+            // 等待新窗口出现（端口配置页面）
+            AutomationElement portConfigWindow = null;
+            for (var i = 0; i < 50; i++)
+            {
+                var condition = new AndCondition(
+                    new PropertyCondition(AutomationElement.NameProperty, "添加打印机"),
+                    new PropertyCondition(AutomationElement.ProcessIdProperty, proc.Id));
+
+                portConfigWindow = AutomationElement.RootElement.FindFirst(TreeScope.Children, condition);
+
+                if (portConfigWindow != null)
+                {
+                    // 检查是否有"自定义"单选按钮（端口配置页面的特征）
+                    var customRadio = portConfigWindow.FindFirst(
+                        TreeScope.Descendants,
+                        new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                            new PropertyCondition(AutomationElement.NameProperty, "自定义(C)")));
+
+                    if (customRadio != null)
+                    {
+                        break; // 找到了端口配置页面
+                    }
+                }
+                Thread.Sleep(200);
+            }
+
+            if (portConfigWindow != null)
+            {
+                // 将窗口置于前台
+                try
+                {
+                    var hwnd = new IntPtr(portConfigWindow.Current.NativeWindowHandle);
+                    if (hwnd != IntPtr.Zero)
+                    {
+                        ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+                        SetForegroundWindow(hwnd);
+                    }
+                }
+                catch
+                {
+                    // 忽略前置失败
+                }
+
+                Thread.Sleep(500);
+
+                // 选择"自定义"单选按钮
+                var customRadio = portConfigWindow.FindFirst(
+                    TreeScope.Descendants,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                        new PropertyCondition(AutomationElement.NameProperty, "自定义(C)")));
+
+                if (customRadio == null)
+                {
+                    customRadio = portConfigWindow.FindFirst(
+                        TreeScope.Descendants,
+                        new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                            new PropertyCondition(AutomationElement.NameProperty, "自定义")));
+                }
+
+                if (customRadio != null)
+                {
+                    var customSelectionPattern = customRadio.GetCurrentPattern(SelectionItemPattern.Pattern) as SelectionItemPattern;
+                    customSelectionPattern?.Select();
+                    Thread.Sleep(300);
+
+                    // 查找并点击"设置"按钮
+                    var settingsButton = portConfigWindow.FindFirst(
+                        TreeScope.Descendants,
+                        new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                            new PropertyCondition(AutomationElement.NameProperty, "设置(E)...")));
+
+                    if (settingsButton == null)
+                    {
+                        settingsButton = portConfigWindow.FindFirst(
+                            TreeScope.Descendants,
+                            new AndCondition(
+                                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                                new PropertyCondition(AutomationElement.NameProperty, "设置...")));
+                    }
+
+                    if (settingsButton == null)
+                    {
+                        settingsButton = portConfigWindow.FindFirst(
+                            TreeScope.Descendants,
+                            new AndCondition(
+                                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                                new PropertyCondition(AutomationElement.NameProperty, "设置")));
+                    }
+
+                    if (settingsButton != null)
+                    {
+                        var settingsInvokePattern = settingsButton.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
+                        if (settingsInvokePattern != null)
+                        {
+                            settingsInvokePattern.Invoke();
+                            Thread.Sleep(1000);
+
+                            // 第八步：处理"配置标准的TCP/IP 端口监视器"对话框
+                            progressCallback?.Invoke("正在打开端口监视器设置…");
+
+                            AutomationElement monitorDialog = null;
+                            for (var j = 0; j < 120; j++)
+                            {
+                                monitorDialog = FindWindowByNameKeywords(proc.Id, false, "TCP/IP", "端口监视器");
+                                if (monitorDialog == null)
+                                {
+                                    // 兼容英文系统或其他语言
+                                    monitorDialog = FindWindowByNameKeywords(proc.Id, false, "Configure", "TCP/IP");
+                                }
+
+                                if (monitorDialog != null)
+                                {
+                                    // 确认窗口上已经出现端口文本框，确保对话框已经初始化完毕
+                                    var textboxCheck = monitorDialog.FindFirst(
+                                        TreeScope.Descendants,
+                                        new AndCondition(
+                                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                                            new PropertyCondition(AutomationElement.NameProperty, "端口号(N):")));
+
+                                    if (textboxCheck == null)
+                                    {
+                                        textboxCheck = monitorDialog.FindFirst(
+                                            TreeScope.Descendants,
+                                            new AndCondition(
+                                                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                                                new PropertyCondition(AutomationElement.NameProperty, "端口号")));
+                                    }
+
+                                    if (textboxCheck != null)
+                                    {
+                                        break;
+                                    }
+                                }
+
+                                Thread.Sleep(250);
+                            }
+
+                            if (monitorDialog != null)
+                            {
+                                // 将对话框置于前台
+                                try
+                                {
+                                    var hwnd = new IntPtr(monitorDialog.Current.NativeWindowHandle);
+                                    if (hwnd != IntPtr.Zero)
+                                    {
+                                        ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+                                        SetForegroundWindow(hwnd);
+                                    }
+                                }
+                                catch
+                                {
+                                    // 忽略前置失败
+                                }
+
+                                Thread.Sleep(500);
+
+                                // 选择"Raw"协议单选按钮
+                                var rawRadio = monitorDialog.FindFirst(
+                                    TreeScope.Descendants,
+                                    new AndCondition(
+                                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                                        new PropertyCondition(AutomationElement.NameProperty, "Raw(R)")));
+
+                                if (rawRadio == null)
+                                {
+                                    rawRadio = monitorDialog.FindFirst(
+                                        TreeScope.Descendants,
+                                        new AndCondition(
+                                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.RadioButton),
+                                            new PropertyCondition(AutomationElement.NameProperty, "Raw")));
+                                }
+
+                                if (rawRadio != null)
+                                {
+                                    var rawSelectionPattern = rawRadio.GetCurrentPattern(SelectionItemPattern.Pattern) as SelectionItemPattern;
+                                    rawSelectionPattern?.Select();
+                                    Thread.Sleep(300);
+                                }
+
+                                // 填写端口号
+                                var portNumberTextBox = monitorDialog.FindFirst(
+                                    TreeScope.Descendants,
+                                    new AndCondition(
+                                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                                        new PropertyCondition(AutomationElement.NameProperty, "端口号(N):")));
+
+                                if (portNumberTextBox == null)
+                                {
+                                    portNumberTextBox = monitorDialog.FindFirst(
+                                        TreeScope.Descendants,
+                                        new AndCondition(
+                                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
+                                            new PropertyCondition(AutomationElement.NameProperty, "端口号")));
+                                }
+
+                                if (portNumberTextBox != null)
+                                {
+                                    // 等待输入框可用
+                                    for (var k = 0; k < 10; k++)
+                                    {
+                                        var enabled = (bool)portNumberTextBox.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty);
+                                        if (enabled)
+                                        {
+                                            break;
+                                        }
+                                        Thread.Sleep(200);
+                                    }
+
+                                    var portValuePattern = portNumberTextBox.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
+                                    if (portValuePattern != null)
+                                    {
+                                        progressCallback?.Invoke($"正在设置端口号 {port} …");
+                                        portValuePattern.SetValue(port.ToString());
+                                        Thread.Sleep(300);
+                                    }
+                                }
+
+                                // 点击"确定"按钮
+                                var okButton = monitorDialog.FindFirst(
+                                    TreeScope.Descendants,
+                                    new AndCondition(
+                                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                                        new PropertyCondition(AutomationElement.NameProperty, "确定")));
+
+                                if (okButton != null)
+                                {
+                                    var okInvokePattern = okButton.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
+                                    okInvokePattern?.Invoke();
+                                    Thread.Sleep(500);
+                                    progressCallback?.Invoke("端口监视器设置完成，返回上一步…");
+                                }
+                            }
+                        }
+                    }
+
+                    // 第九步：回到主窗口，点击"下一步"
+                    Thread.Sleep(500);
+                    var portConfigNextButton = portConfigWindow.FindFirst(
+                        TreeScope.Descendants,
+                        new AndCondition(
+                            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                            new PropertyCondition(AutomationElement.NameProperty, "下一步(N)")));
+
+                    if (portConfigNextButton != null)
+                    {
+                        // 等待按钮可用
+                        for (var i = 0; i < 20; i++)
+                        {
+                            var enabled = (bool)portConfigNextButton.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty);
+                            if (enabled)
+                            {
+                                break;
+                            }
+                            Thread.Sleep(200);
+                        }
+
+                        var portConfigNextInvokePattern = portConfigNextButton.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
+                        if (portConfigNextInvokePattern != null)
+                        {
+                            portConfigNextInvokePattern.Invoke();
+                            Thread.Sleep(1000);
+                            progressCallback?.Invoke("端口配置完成，正在进入驱动选择…");
+                        }
+                    }
+                }
+            }
+
+            // 自动化流程到此结束，后续的驱动选择等步骤需要用户手动完成
+            // 注意：窗口会在自动化完成后自动关闭
+        }
+
+        private static AutomationElement FindWindowByNameKeywords(int processId, bool strictProcessMatch = true, params string[] keywords)
+        {
+            Condition baseCondition = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window);
+            if (strictProcessMatch && processId > 0)
+            {
+                baseCondition = new AndCondition(
+                    baseCondition,
+                    new PropertyCondition(AutomationElement.ProcessIdProperty, processId));
+            }
+
+            var windows = AutomationElement.RootElement.FindAll(TreeScope.Children, baseCondition);
+            foreach (AutomationElement window in windows)
+            {
+                if (!strictProcessMatch && processId > 0)
+                {
+                    try
+                    {
+                        var winProcessId = window.Current.ProcessId;
+                        if (winProcessId != processId)
+                        {
+                            // 当不强制匹配进程时，仍然更倾向于指定进程；
+                            // 若不是同进程，则延后处理
+                            continue;
+                        }
+                    }
+                    catch
+                    {
+                        // ignore
+                    }
+                }
+
+                string name;
+                try
+                {
+                    name = window.Current.Name ?? string.Empty;
+                }
+                catch
+                {
+                    continue;
+                }
+
+                bool matched = true;
+                foreach (var keyword in keywords)
+                {
+                    if (string.IsNullOrEmpty(keyword))
+                    {
+                        continue;
+                    }
+
+                    if (name.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        matched = false;
+                        break;
+                    }
+                }
+
+                if (matched)
+                {
+                    return window;
+                }
+            }
+
+            if (!strictProcessMatch && processId > 0)
+            {
+                // 再次遍历所有窗口（不区分进程），防止因跳过非匹配进程窗口而找不到
+                windows = AutomationElement.RootElement.FindAll(TreeScope.Children,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window));
+
+                foreach (AutomationElement window in windows)
+                {
+                    string name;
+                    try
+                    {
+                        name = window.Current.Name ?? string.Empty;
+                    }
+                    catch
+                    {
+                        continue;
+                    }
+
+                    bool matched = true;
+                    foreach (var keyword in keywords)
+                    {
+                        if (string.IsNullOrEmpty(keyword))
+                        {
+                            continue;
+                        }
+
+                        if (name.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) < 0)
+                        {
+                            matched = false;
+                            break;
+                        }
+                    }
+
+                    if (matched)
+                    {
+                        return window;
+                    }
+                }
+            }
+
+            return null;
         }
 
         private static void RunWizardAndAutoFill(string ippUri)
@@ -284,8 +1164,8 @@ namespace IppPrinterInstallHelper
                 UseShellExecute = false
             };
             var proc = Process.Start(psi);
-            if (proc == null)
-            {
+                    if (proc == null)
+                    {
                 throw new InvalidOperationException("无法启动系统添加打印机向导进程。");
             }
 
@@ -309,7 +1189,7 @@ namespace IppPrinterInstallHelper
 
             if (mainWindow == null)
             {
-                throw new InvalidOperationException("未找到“添加打印机”窗口，请确认系统语言和界面是否匹配。");
+                throw new InvalidOperationException("未找到\"添加打印机\"窗口，请确认系统语言和界面是否匹配。");
             }
 
             // 将窗口置于前台，避免被其他窗口遮挡让用户误操作
@@ -396,7 +1276,7 @@ namespace IppPrinterInstallHelper
 
             if (nextButton == null)
             {
-                throw new InvalidOperationException("未找到“下一步(N)”按钮。");
+                throw new InvalidOperationException("未找到\"下一步(N)\"按钮。");
             }
 
             for (var i = 0; i < 20; i++)
@@ -411,7 +1291,7 @@ namespace IppPrinterInstallHelper
 
             if (!(bool)nextButton.GetCurrentPropertyValue(AutomationElement.IsEnabledProperty))
             {
-                throw new InvalidOperationException("“下一步(N)”按钮未处于可用状态，无法点击。");
+                throw new InvalidOperationException("\"下一步(N)\"按钮未处于可用状态，无法点击。");
             }
 
             var ip = nextButton.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
@@ -426,6 +1306,11 @@ namespace IppPrinterInstallHelper
         private static List<DiscoveredPrinter> DiscoverPrinters()
         {
             var result = new List<DiscoveredPrinter>();
+            // 用于去重的 HashSet，基于打印机的唯一标识符
+            var seenKeys = new HashSet<string>();
+            
+            // 获取客户机的本地IP地址和网段信息
+            var localNetworks = GetLocalNetworks();
 
             using (var udp = new UdpClient())
             {
@@ -455,10 +1340,31 @@ namespace IppPrinterInstallHelper
                         byte[] data = udp.Receive(ref remoteEp);
                         string text = Encoding.UTF8.GetString(data ?? new byte[0]);
 
-                        var printers = ParseResponse(text);
+                        var printers = ParseResponse(text, localNetworks);
                         if (printers != null && printers.Count > 0)
                         {
-                            result.AddRange(printers);
+                            foreach (var printer in printers)
+                            {
+                                // 生成唯一标识符
+                                string key;
+                                if (printer.PrinterType == "TCP_RAW")
+                                {
+                                    // TCP/IP RAW 打印机：使用 IP:Port 作为唯一标识
+                                    key = $"TCP_RAW:{printer.TcpIp}:{printer.TcpPort}";
+                                }
+                                else
+                                {
+                                    // IPP 打印机：使用 URI 作为唯一标识
+                                    key = $"IPP:{printer.Uri}";
+                                }
+                                
+                                // 只添加未出现过的打印机
+                                if (!seenKeys.Contains(key))
+                                {
+                                    seenKeys.Add(key);
+                                    result.Add(printer);
+                                }
+                            }
                         }
                     }
                     catch (SocketException sex)
@@ -473,6 +1379,115 @@ namespace IppPrinterInstallHelper
             }
 
             return result;
+        }
+        
+        /// <summary>
+        /// 本地网络信息（IP地址和子网掩码）
+        /// </summary>
+        private class LocalNetworkInfo
+        {
+            public IPAddress Address { get; set; }
+            public IPAddress SubnetMask { get; set; }
+        }
+        
+        /// <summary>
+        /// 获取客户机的本地网络信息（IP地址和子网掩码）
+        /// </summary>
+        private static List<LocalNetworkInfo> GetLocalNetworks()
+        {
+            var networks = new List<LocalNetworkInfo>();
+            
+            try
+            {
+                var nics = NetworkInterface.GetAllNetworkInterfaces();
+                foreach (var nic in nics)
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up)
+                        continue;
+
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                        continue;
+
+                    var ipProps = nic.GetIPProperties();
+                    foreach (var ua in ipProps.UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork)
+                            continue;
+                        
+                        if (ua.IPv4Mask != null)
+                        {
+                            networks.Add(new LocalNetworkInfo
+                            {
+                                Address = ua.Address,
+                                SubnetMask = ua.IPv4Mask
+                            });
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略错误
+            }
+            
+            return networks;
+        }
+        
+        /// <summary>
+        /// 检查IP地址是否与客户机在同一网段
+        /// </summary>
+        private static bool IsInSameNetwork(IPAddress remoteIp, List<LocalNetworkInfo> localNetworks)
+        {
+            if (remoteIp == null || localNetworks == null || localNetworks.Count == 0)
+            {
+                return false;
+            }
+            
+            try
+            {
+                var remoteBytes = remoteIp.GetAddressBytes();
+                if (remoteBytes.Length != 4)
+                {
+                    return false;
+                }
+                
+                foreach (var networkInfo in localNetworks)
+                {
+                    var localBytes = networkInfo.Address.GetAddressBytes();
+                    var maskBytes = networkInfo.SubnetMask.GetAddressBytes();
+                    
+                    if (localBytes.Length != 4 || maskBytes.Length != 4)
+                    {
+                        continue;
+                    }
+                    
+                    // 计算网络地址：IP & 子网掩码
+                    var localNetwork = new byte[4];
+                    var remoteNetwork = new byte[4];
+                    
+                    for (int i = 0; i < 4; i++)
+                    {
+                        localNetwork[i] = (byte)(localBytes[i] & maskBytes[i]);
+                        remoteNetwork[i] = (byte)(remoteBytes[i] & maskBytes[i]);
+                    }
+                    
+                    // 比较网络地址是否相同
+                    if (localNetwork[0] == remoteNetwork[0] &&
+                        localNetwork[1] == remoteNetwork[1] &&
+                        localNetwork[2] == remoteNetwork[2] &&
+                        localNetwork[3] == remoteNetwork[3])
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略错误
+            }
+            
+            return false;
         }
 
         private static List<IPEndPoint> GetBroadcastEndpoints(int port)
@@ -526,7 +1541,7 @@ namespace IppPrinterInstallHelper
             return list;
         }
 
-        private static List<DiscoveredPrinter> ParseResponse(string resp)
+        private static List<DiscoveredPrinter> ParseResponse(string resp, List<LocalNetworkInfo> localNetworks = null)
         {
             var list = new List<DiscoveredPrinter>();
 
@@ -545,6 +1560,7 @@ namespace IppPrinterInstallHelper
             string ip = "";
             string port = "";
             string printersRaw = "";
+            string tcpPrintersRaw = "";
 
             foreach (var part in parts)
             {
@@ -568,9 +1584,26 @@ namespace IppPrinterInstallHelper
                     case "Printers":
                         printersRaw = value;
                         break;
+                    case "TcpPrinters":
+                        tcpPrintersRaw = value;
+                        break;
+                }
+            }
+            
+            // 检查服务端的IP地址是否与客户机在同一网段
+            if (!string.IsNullOrEmpty(ip) && localNetworks != null && localNetworks.Count > 0)
+            {
+                if (IPAddress.TryParse(ip, out var serverIp))
+                {
+                    if (!IsInSameNetwork(serverIp, localNetworks))
+                    {
+                        // 服务端IP不在同一网段，忽略此响应
+                        return list;
+                    }
                 }
             }
 
+            // 解析 IPP 打印机
             if (!string.IsNullOrEmpty(printersRaw))
             {
                 string[] printerItems = printersRaw.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
@@ -591,7 +1624,64 @@ namespace IppPrinterInstallHelper
                         ServerIp = ip,
                         Port = port,
                         DisplayName = pName,
-                        Uri = pUri
+                        Uri = pUri,
+                        PrinterType = "IPP"
+                    });
+                }
+            }
+
+            // 解析 TCP/IP RAW 打印机
+            if (!string.IsNullOrEmpty(tcpPrintersRaw))
+            {
+                string[] tcpPrinterItems = tcpPrintersRaw.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
+                foreach (var item in tcpPrinterItems)
+                {
+                    string[] kv = item.Split(new[] { ',' }, 2);
+                    string pName = kv.Length > 0 ? kv[0] : "";
+                    string ipPort = kv.Length > 1 ? kv[1] : "";
+
+                    if (string.IsNullOrWhiteSpace(ipPort))
+                    {
+                        continue;
+                    }
+
+                    // 解析 IP:端口 格式
+                    string[] ipPortParts = ipPort.Split(new[] { ':' }, 2);
+                    string tcpIp = ipPortParts.Length > 0 ? ipPortParts[0] : "";
+                    int tcpPort = 9100;
+                    if (ipPortParts.Length > 1 && int.TryParse(ipPortParts[1], out var parsedPort))
+                    {
+                        tcpPort = parsedPort;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(tcpIp))
+                    {
+                        continue;
+                    }
+                    
+                    // 检查 TCP/IP RAW 打印机的IP地址是否与客户机在同一网段
+                    if (localNetworks != null && localNetworks.Count > 0)
+                    {
+                        if (IPAddress.TryParse(tcpIp, out var tcpIpAddress))
+                        {
+                            if (!IsInSameNetwork(tcpIpAddress, localNetworks))
+                            {
+                                // TCP/IP RAW 打印机的IP不在同一网段，跳过
+                                continue;
+                            }
+                        }
+                    }
+
+                    list.Add(new DiscoveredPrinter
+                    {
+                        ServerName = serverName,
+                        ServerIp = ip,
+                        Port = port,
+                        DisplayName = pName,
+                        Uri = $"tcp://{tcpIp}:{tcpPort}", // 用于显示
+                        PrinterType = "TCP_RAW",
+                        TcpIp = tcpIp,
+                        TcpPort = tcpPort
                     });
                 }
             }
@@ -723,6 +1813,18 @@ namespace IppPrinterInstallHelper
             public string Port { get; set; }
             public string DisplayName { get; set; }
             public string Uri { get; set; }
+            /// <summary>
+            /// 打印机类型：IPP 或 TCP_RAW
+            /// </summary>
+            public string PrinterType { get; set; } = "IPP";
+            /// <summary>
+            /// TCP/IP RAW 打印机的 IP 地址（仅当 PrinterType 为 TCP_RAW 时有效）
+            /// </summary>
+            public string TcpIp { get; set; }
+            /// <summary>
+            /// TCP/IP RAW 打印机的端口（仅当 PrinterType 为 TCP_RAW 时有效）
+            /// </summary>
+            public int TcpPort { get; set; }
         }
 
         // 不再需要手动输入打印机名称的对话框，保持主界面简单

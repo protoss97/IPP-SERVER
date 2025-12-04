@@ -171,7 +171,7 @@ namespace IppServer.Host
             
             // 初始化私有 UDP 发现服务，并同步当前配置（始终启用）
             _privateDiscovery = new Discovery.PrivateDiscoveryServer(Log);
-            _privateDiscovery.UpdateConfig(_config.BasePrefix, _config.QueueToPrinter);
+            _privateDiscovery.UpdateConfig(_config.BasePrefix, _config.QueueToPrinter, GetTcpTasks());
             
             // 初始化Web管理界面（TCP 回调稍后通过 SetTcpServiceCallbacks 设置）
             _adminWebUI = new WebUI.AdminWebUI(
@@ -963,7 +963,16 @@ namespace IppServer.Host
                 
                 if (!currentConfig.QueueToPrinter.TryGetValue(queueName, out var printerName))
                 {
-                    Log($"[{clientIp}] 访问未知队列：{queueName}");
+                    // 记录详细信息：IPP操作类型、完整URL、当前配置的队列列表
+                    // 这通常是因为客户端之前安装了使用旧队列名的打印机，Windows后台轮询导致的
+                    var operationName = ippRequest.Operation.ToString();
+                    var fullUrl = request.Url.ToString();
+                    var availableQueues = string.Join(", ", currentConfig.QueueToPrinter.Keys);
+                    if (string.IsNullOrEmpty(availableQueues))
+                    {
+                        availableQueues = "(无)";
+                    }
+                    Log($"[{clientIp}] 访问未知队列：{queueName} | IPP操作：{operationName} (0x{(ushort)ippRequest.Operation:X4}) | URL：{fullUrl} | 当前可用队列：{availableQueues}");
                     await WritePlainResponse(response, HttpStatusCode.NotFound, $"未知的打印队列：{queueName}").ConfigureAwait(false);
                     return;
                 }
@@ -2839,7 +2848,7 @@ namespace IppServer.Host
                     // 更新私有 UDP 发现服务的共享打印机配置
                     try
                     {
-                        _privateDiscovery?.UpdateConfig(newConfig.BasePrefix, newConfig.QueueToPrinter);
+                        _privateDiscovery?.UpdateConfig(newConfig.BasePrefix, newConfig.QueueToPrinter, GetTcpTasks());
                     }
                     catch (Exception ex)
                     {

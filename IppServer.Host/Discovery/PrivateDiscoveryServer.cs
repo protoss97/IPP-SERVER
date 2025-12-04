@@ -28,6 +28,8 @@ namespace IppServer.Host.Discovery
         // 当前共享队列配置快照
         private string _basePrefix;
         private Dictionary<string, string> _queueToPrinter = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        // TCP/IP RAW 打印机任务列表
+        private List<Configuration.TcpPrinterTask> _tcpTasks = new List<Configuration.TcpPrinterTask>();
 
         public PrivateDiscoveryServer(Action<string> logCallback)
         {
@@ -37,7 +39,7 @@ namespace IppServer.Host.Discovery
         /// <summary>
         /// 更新当前配置（在主程序启动或热更新时调用）
         /// </summary>
-        public void UpdateConfig(string basePrefix, System.Collections.Generic.IReadOnlyDictionary<string, string> queueToPrinter)
+        public void UpdateConfig(string basePrefix, System.Collections.Generic.IReadOnlyDictionary<string, string> queueToPrinter, System.Collections.Generic.IReadOnlyList<Configuration.TcpPrinterTask> tcpTasks = null)
         {
             lock (_syncRoot)
             {
@@ -54,6 +56,16 @@ namespace IppServer.Host.Discovery
                 else
                 {
                     _queueToPrinter = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                }
+                
+                // 更新 TCP 任务列表
+                if (tcpTasks != null)
+                {
+                    _tcpTasks = new List<Configuration.TcpPrinterTask>(tcpTasks);
+                }
+                else
+                {
+                    _tcpTasks = new List<Configuration.TcpPrinterTask>();
                 }
             }
         }
@@ -190,10 +202,12 @@ namespace IppServer.Host.Discovery
 
             string basePrefix;
             Dictionary<string, string> queues;
+            List<Configuration.TcpPrinterTask> tcpTasks;
             lock (_syncRoot)
             {
                 basePrefix = _basePrefix;
                 queues = new Dictionary<string, string>(_queueToPrinter, StringComparer.OrdinalIgnoreCase);
+                tcpTasks = new List<Configuration.TcpPrinterTask>(_tcpTasks);
             }
 
             var localIp = GetLocalIpAddress(remoteEndPoint.Address) ?? "127.0.0.1";
@@ -201,6 +215,7 @@ namespace IppServer.Host.Discovery
             var path = ExtractPathFromPrefix(basePrefix);
 
             string printersPart = BuildPrintersPart(queues, localIp, port, path);
+            string tcpPrintersPart = BuildTcpPrintersPart(tcpTasks, localIp);
 
             var responseBuilder = new StringBuilder();
             responseBuilder.Append("IPP_SERVER|");
@@ -208,6 +223,10 @@ namespace IppServer.Host.Discovery
             responseBuilder.Append(";IP=").Append(localIp);
             responseBuilder.Append(";Port=").Append(port);
             responseBuilder.Append(";Printers=").Append(printersPart ?? string.Empty);
+            if (!string.IsNullOrEmpty(tcpPrintersPart))
+            {
+                responseBuilder.Append(";TcpPrinters=").Append(tcpPrintersPart);
+            }
 
             var response = responseBuilder.ToString();
             var respBytes = Encoding.UTF8.GetBytes(response);
@@ -273,6 +292,46 @@ namespace IppServer.Host.Discovery
                 sb.Append(displayName);
                 sb.Append(",");
                 sb.Append(uri);
+            }
+
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// 构建 TCP/IP RAW 打印机信息部分
+        /// 格式：displayName,ip:port|displayName,ip:port|...
+        /// </summary>
+        private static string BuildTcpPrintersPart(List<Configuration.TcpPrinterTask> tcpTasks, string localIp)
+        {
+            if (tcpTasks == null || tcpTasks.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            var sb = new StringBuilder();
+            var first = true;
+            foreach (var task in tcpTasks)
+            {
+                if (string.IsNullOrWhiteSpace(task.PrinterName))
+                {
+                    continue;
+                }
+
+                var printerName = task.PrinterName.Trim();
+                var tcpPort = task.Port <= 0 ? 9100 : task.Port;
+                
+                // 格式：打印机名称,IP:端口
+                if (!first)
+                {
+                    sb.Append("|");
+                }
+                first = false;
+
+                sb.Append(printerName);
+                sb.Append(",");
+                sb.Append(localIp);
+                sb.Append(":");
+                sb.Append(tcpPort);
             }
 
             return sb.ToString();
