@@ -8,6 +8,7 @@ using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
@@ -46,6 +47,9 @@ namespace IppServer.Host
         private readonly ConcurrentDictionary<int, CancellationTokenSource> _jobCancellationTokens = new ConcurrentDictionary<int, CancellationTokenSource>();
         private readonly ConcurrentDictionary<int, string> _jobIdToQueue = new ConcurrentDictionary<int, string>();
         private readonly ConcurrentDictionary<string, DateTime> _queueProcessingHold = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        // 端口 80 简易重定向监听（可选）
+        private HttpListener _port80Listener;
+        private Task _port80ListenerLoop = Task.CompletedTask;
         // mDNS服务发现管理器
         private Discovery.MdnsServiceDiscovery _mdnsDiscovery;
         // 是否启用mDNS发现服务
@@ -61,6 +65,9 @@ namespace IppServer.Host
         private readonly object _jobHistoryLock = new object();
         // Web管理界面
         private WebUI.AdminWebUI _adminWebUI;
+        // 客户端辅助工具缓存
+        private byte[] _clientToolBinary;
+        private readonly object _clientToolLock = new object();
         
         /// <summary>
         /// 获取 AdminWebUI 实例（用于外部配置回调）
@@ -449,6 +456,13 @@ namespace IppServer.Host
                 Log($"监听地址：{GetDisplayBasePrefix() ?? _config.BasePrefix}");
             }
             
+            // 如果基础端口不是 80，则尝试在 80 端口上启动一个简易重定向监听，
+            // 使客户端可以只输入 IP（http://ip/）即可跳转到实际状态页面。
+            if (port != 80)
+            {
+                TryStartPort80RedirectListener(port, path);
+            }
+            
             if (_config.QueueToPrinter.Count > 0)
             {
                 Log($"已共享的打印机队列：");
@@ -786,6 +800,44 @@ namespace IppServer.Host
             }
         }
 
+        /// <summary>
+        /// 端口 80 简易重定向监听循环：
+        /// 接收到任何请求后，将浏览器重定向到实际 Web 服务的状态页面（配置端口和路径）。
+        /// </summary>
+        private async Task ListenPort80LoopAsync()
+        {
+            var token = _cts.Token;
+
+            while (!token.IsCancellationRequested)
+            {
+                HttpListenerContext context = null;
+
+                try
+                {
+                    context = await _port80Listener.GetContextAsync().ConfigureAwait(false);
+                }
+                catch (HttpListenerException ex) when (ex.ErrorCode == 995)
+                {
+                    // 正常关闭，不记录日志
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    // 正常关闭，不记录日志
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    Log($"80 端口监听接受连接失败：{ex.Message}");
+                }
+
+                if (context != null)
+                {
+                    _ = Task.Run(() => HandlePort80RequestAsync(context, token), token);
+                }
+            }
+        }
+
         private async Task HandleRequestAsync(HttpListenerContext context, CancellationToken token)
         {
             var request = context.Request;
@@ -883,6 +935,27 @@ namespace IppServer.Host
                         else
                         {
                             await WritePlainResponse(response, HttpStatusCode.NotFound, "Logo file not found").ConfigureAwait(false);
+                            return;
+                        }
+                    }
+
+                    // 客户端辅助工具下载 - 支持 /clienttools/ipp-printer-install-helper.exe 或 /{prefix}/clienttools/ipp-printer-install-helper.exe
+                    if (normalizedPath == "clienttools/ipp-printer-install-helper.exe" ||
+                        System.Text.RegularExpressions.Regex.IsMatch(normalizedPath, @"^[^/]+/clienttools/ipp-printer-install-helper\.exe$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                    {
+                        var helperData = await Task.Run(() => LoadClientToolBinary()).ConfigureAwait(false);
+                        if (helperData != null && helperData.Length > 0)
+                        {
+                            response.StatusCode = (int)HttpStatusCode.OK;
+                            response.ContentType = "application/octet-stream";
+                            response.ContentLength64 = helperData.Length;
+                            response.Headers["Content-Disposition"] = "attachment; filename=\"IppPrinterInstallHelper.exe\"";
+                            await response.OutputStream.WriteAsync(helperData, 0, helperData.Length, token).ConfigureAwait(false);
+                            return;
+                        }
+                        else
+                        {
+                            await WritePlainResponse(response, HttpStatusCode.NotFound, "客户端辅助工具未嵌入到主程序，请重新构建或联系管理员。").ConfigureAwait(false);
                             return;
                         }
                     }
@@ -1073,6 +1146,93 @@ namespace IppServer.Host
             finally
             {
                 response.Close();
+            }
+        }
+
+        /// <summary>
+        /// 处理来自 80 端口的 HTTP 请求，将其重定向到实际 Web 服务的状态页面。
+        /// </summary>
+        private async Task HandlePort80RequestAsync(HttpListenerContext context, CancellationToken token)
+        {
+            var request = context.Request;
+            var response = context.Response;
+
+            try
+            {
+                string basePrefix;
+                lock (_configLock)
+                {
+                    basePrefix = _config.BasePrefix;
+                }
+
+                // 解析目标端口和路径
+                var targetPort = ExtractPortFromPrefix(basePrefix);
+                var targetPath = ExtractPathFromPrefix(basePrefix);
+                if (!targetPath.StartsWith("/"))
+                {
+                    targetPath = "/" + targetPath;
+                }
+                // 状态页为配置路径本身（例如 /ipp/ 或 /printers/），不附加队列名
+                var uriBuilder = new UriBuilder
+                {
+                    Scheme = Uri.UriSchemeHttp,
+                    Host = request.Url.Host,
+                    Port = targetPort,
+                    Path = targetPath.TrimEnd('/'),
+                };
+
+                var targetUrl = uriBuilder.Uri.ToString();
+
+                response.StatusCode = (int)HttpStatusCode.Redirect;
+                response.RedirectLocation = targetUrl;
+                response.Close();
+            }
+            catch (Exception ex)
+            {
+                Log($"80 端口重定向处理失败：{ex.Message}");
+                try
+                {
+                    await WritePlainResponse(response, HttpStatusCode.InternalServerError, $"80 端口重定向失败：{ex.Message}").ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 忽略写入响应失败
+                }
+            }
+        }
+
+        /// <summary>
+        /// 尝试在 80 端口上启动一个简易重定向监听。
+        /// 如果端口被占用或权限不足，则记录日志但不抛出异常。
+        /// </summary>
+        /// <param name="targetPort">实际 Web 服务端口</param>
+        /// <param name="targetPath">实际 Web 服务路径前缀</param>
+        private void TryStartPort80RedirectListener(int targetPort, string targetPath)
+        {
+            // 避免重复启动
+            if (_port80Listener != null && _port80Listener.IsListening)
+            {
+                return;
+            }
+
+            try
+            {
+                _port80Listener = new HttpListener();
+                _port80Listener.Prefixes.Add("http://*:80/");
+                _port80Listener.Start();
+                _port80ListenerLoop = Task.Run(ListenPort80LoopAsync);
+
+                Log($"已在 80 端口启动 HTTP 重定向服务，访问 http://<IP>/ 将自动跳转到 http://<IP>:{targetPort}{targetPath}");
+            }
+            catch (HttpListenerException ex)
+            {
+                Log($"80 端口监听失败（可能已被占用或权限不足），不启用 80 端口自动跳转：{ex.Message}");
+                _port80Listener = null;
+            }
+            catch (Exception ex)
+            {
+                Log($"80 端口监听失败，不启用 80 端口自动跳转：{ex.Message}");
+                _port80Listener = null;
             }
         }
 
@@ -1947,7 +2107,10 @@ namespace IppServer.Host
                 basePrefix = _config.BasePrefix;
             }
             var isListenAll = basePrefix.Contains("://+") || basePrefix.Contains("://*") || basePrefix.Contains("://0.0.0.0");
-            var localIps = GetLocalIpAddresses();
+            var localIps = GetLocalIpAddresses() ?? new List<string>();
+            // 再次去重，防止上层调用重复
+            localIps = localIps.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            var ippRunning = IsIppServiceEnabled;
             var port = ExtractPortFromPrefix(basePrefix);
             var path = ExtractPathFromPrefix(basePrefix);
             
@@ -1965,8 +2128,8 @@ namespace IppServer.Host
             sb.Append(".content{padding:30px;}");
             sb.Append(".section{margin-bottom:30px;background:#f8f9fa;border-radius:8px;padding:20px;border:1px solid #e9ecef;}");
             sb.Append(".section h2{font-size:20px;color:#495057;margin-bottom:15px;padding-bottom:10px;border-bottom:2px solid #dee2e6;}");
-            sb.Append(".address-list{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px;}");
-            sb.Append(".address-item{background:#e7f3ff;border:1px solid #b3d9ff;padding:8px 12px;border-radius:6px;font-family:'Courier New',monospace;font-size:13px;color:#0066cc;}");
+            sb.Append(".address-list{display:block;margin-top:10px;}");
+            sb.Append(".address-item{display:block;background:#e7f3ff;border:1px solid #b3d9ff;padding:8px 12px;border-radius:6px;font-family:'Courier New',monospace;font-size:13px;color:#0066cc;margin-bottom:6px;}");
             sb.Append("table{width:100%;border-collapse:collapse;background:#fff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.05);}");
             sb.Append("th{background:#667eea;color:#fff;padding:12px;text-align:left;font-weight:600;font-size:14px;}");
             sb.Append("td{padding:12px;border-bottom:1px solid #e9ecef;font-size:14px;}");
@@ -1986,6 +2149,9 @@ namespace IppServer.Host
             sb.Append(".test-msg{margin-top:10px;padding:10px;border-radius:6px;display:none;font-size:13px;}");
             sb.Append(".test-msg.success{background:#d4edda;color:#155724;border:1px solid #c3e6cb;}");
             sb.Append(".test-msg.error{background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;}");
+            sb.Append(".status-badge{display:inline-block;min-width:52px;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:500;text-align:center;margin-right:8px;}");
+            sb.Append(".status-badge.on{background:#d4edda;color:#155724;border:1px solid #c3e6cb;}");
+            sb.Append(".status-badge.off{background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;}");
             sb.Append(".empty-state{text-align:center;padding:40px;color:#6c757d;}");
             sb.Append(".empty-state p{font-size:16px;}");
             sb.Append("footer{text-align:center;padding:20px;color:#6c757d;border-top:1px solid #e9ecef;margin-top:30px;}");
@@ -2005,7 +2171,7 @@ namespace IppServer.Host
             sb.Append("<h2>监听地址</h2>");
             if (isListenAll && localIps.Count > 0)
             {
-                sb.Append("<p style=\"margin-bottom:10px;color:#6c757d;\">当前监听所有网卡，客户端可使用以下任一地址连接：</p>");
+                sb.Append("<p style=\"margin-bottom:10px;color:#6c757d;\">当前监听所有网卡，客户端根据网段可使用以下同网段地址访问状态页面：</p>");
                 sb.Append("<div class=\"address-list\">");
                 foreach (var ip in localIps)
                 {
@@ -2033,29 +2199,62 @@ namespace IppServer.Host
             }
             else
             {
-                var sampleBase = GetDisplayBasePrefix();
-                if (string.IsNullOrWhiteSpace(sampleBase))
-                {
-                    sampleBase = NormalizeBasePrefix(_config.BasePrefix ?? string.Empty);
-                }
-                if (!string.IsNullOrWhiteSpace(sampleBase) && sampleBase.EndsWith("/", StringComparison.Ordinal))
-                {
-                    sampleBase = sampleBase.TrimEnd('/');
-                }
-
                 sb.Append("<table><thead><tr><th>队列路径</th><th>目标打印机</th><th>客户端 URI 示例</th><th>操作</th></tr></thead><tbody>");
+                // 每个队列的 URI 显示策略：
+                // - 如果监听所有网卡且有多个 IP：为每个 IP 单独列一行队列 URI；
+                // - 否则（只监听一个前缀/单 IP 等）：每个队列只显示一条 URI 示例。
                 foreach (var kvp in _config.QueueToPrinter)
                 {
-                    var queue = WebUtility.HtmlEncode(kvp.Key);
-                    var printer = WebUtility.HtmlEncode(kvp.Value);
-                    var safeQueue = kvp.Key.Replace("'", "\\'").Replace("\"", "&quot;");
-                    var safePrinter = kvp.Value.Replace("'", "\\'").Replace("\"", "&quot;");
-                    var sample = string.IsNullOrWhiteSpace(sampleBase)
-                        ? BuildPrinterUri(kvp.Key)
-                        : $"{sampleBase}/{WebUtility.HtmlEncode(kvp.Key)}";
-                    var safeSample = sample.Replace("'", "\\'").Replace("\"", "&quot;");
-                    sb.AppendFormat("<tr><td><code>{0}</code></td><td>{1}</td><td><code>{2}</code></td><td><div class=\"btn-group\"><button class=\"btn\" onclick=\"testPrint('{3}','{4}')\">测试打印</button><button class=\"btn btn-copy\" onclick=\"copyUri('{5}','{3}')\">复制地址</button></div><div id=\"test-msg-{6}\" class=\"test-msg\"></div></td></tr>", 
-                        queue, printer, sample, safeQueue, safePrinter, safeSample, queue);
+                    var queueRaw = kvp.Key;
+                    var printerRaw = kvp.Value;
+                    var queue = WebUtility.HtmlEncode(queueRaw);
+                    var printer = WebUtility.HtmlEncode(printerRaw);
+                    var safeQueue = queueRaw.Replace("'", "\\'").Replace("\"", "&quot;");
+                    var safePrinter = printerRaw.Replace("'", "\\'").Replace("\"", "&quot;");
+                    var statusClass = ippRunning ? "on" : "off";
+                    var statusText = ippRunning ? "已启动" : "未启动";
+
+                    if (isListenAll && localIps.Count > 1)
+                    {
+                        // 监听所有网卡且有多个 IP：按 IP 展开多行
+                        foreach (var ip in localIps)
+                        {
+                            if (string.IsNullOrWhiteSpace(ip))
+                            {
+                                continue;
+                            }
+
+                            var uri = $"http://{ip}:{port}{path}{queueRaw}";
+                            var uriDisplay = WebUtility.HtmlEncode(uri);
+                            var safeSample = uri.Replace("'", "\\'").Replace("\"", "&quot;");
+
+                            sb.AppendFormat(
+                                "<tr><td><code>{0}</code></td><td>{1}</td><td><code>{2}</code></td><td><div class=\"btn-group\"><span class=\"status-badge {3}\">{4}</span><button class=\"btn\" onclick=\"testPrint('{5}','{6}')\">测试打印</button><button class=\"btn btn-copy\" onclick=\"copyUri('{7}','{5}')\">复制地址</button></div><div id=\"test-msg-{8}\" class=\"test-msg\"></div></td></tr>",
+                                queue, printer, uriDisplay, statusClass, statusText, safeQueue, safePrinter, safeSample, queue);
+                        }
+                    }
+                    else
+                    {
+                        // 非“监听所有网卡”场景：每个队列只显示一条示例 URI
+                        var sampleBase = GetDisplayBasePrefix();
+                        if (string.IsNullOrWhiteSpace(sampleBase))
+                        {
+                            sampleBase = NormalizeBasePrefix(_config.BasePrefix ?? string.Empty);
+                        }
+                        if (!string.IsNullOrWhiteSpace(sampleBase) && sampleBase.EndsWith("/", StringComparison.Ordinal))
+                        {
+                            sampleBase = sampleBase.TrimEnd('/');
+                        }
+
+                        var sample = string.IsNullOrWhiteSpace(sampleBase)
+                            ? BuildPrinterUri(queueRaw)
+                            : $"{sampleBase}/{WebUtility.HtmlEncode(queueRaw)}";
+                        var safeSample = sample.Replace("'", "\\'").Replace("\"", "&quot;");
+
+                        sb.AppendFormat(
+                            "<tr><td><code>{0}</code></td><td>{1}</td><td><code>{2}</code></td><td><div class=\"btn-group\"><span class=\"status-badge {3}\">{4}</span><button class=\"btn\" onclick=\"testPrint('{5}','{6}')\">测试打印</button><button class=\"btn btn-copy\" onclick=\"copyUri('{7}','{5}')\">复制地址</button></div><div id=\"test-msg-{8}\" class=\"test-msg\"></div></td></tr>",
+                            queue, printer, sample, statusClass, statusText, safeQueue, safePrinter, safeSample, queue);
+                    }
                 }
                 sb.Append("</tbody></table>");
             }
@@ -2084,7 +2283,7 @@ namespace IppServer.Host
             sb.Append("<div class=\"section\">");
             sb.Append("<h2>客户端连接提示</h2>");
             sb.Append("<ol>");
-            sb.Append("<li>在 Windows \"添加打印机\"向导中选择 <strong>IPP 设备</strong>。</li>");
+            sb.Append("<li>在 Windows <strong>\"添加打印机\"</strong>向导中选择 <strong>\"我所需要的打印机未列出\"</strong>。</li>");
             var exampleBase = GetDisplayBasePrefix();
             if (string.IsNullOrWhiteSpace(exampleBase))
             {
@@ -2099,10 +2298,15 @@ namespace IppServer.Host
             {
                 exampleBase = exampleBase.TrimEnd('/');
             }
-            var exampleUri = $"{exampleBase}/&lt;队列名称&gt;";
-            sb.AppendFormat("<li>输入 URI：<code>{0}</code>。</li>", WebUtility.HtmlEncode(exampleUri));
+            var exampleUri = $"{exampleBase}/队列名称;";
+            sb.AppendFormat("<li>然后选择<strong>\"按名称选择共享打印机\"</strong>，在编辑框中输入 URI：<code>{0}</code>，点击下一步完成IPP打印机安装输入。</li>", WebUtility.HtmlEncode(exampleUri));
             sb.Append("<li>客户端需安装对应打印机驱动，与服务端保持一致。</li>");
             sb.Append("</ol>");
+            // 下载客户端辅助工具链接
+            sb.Append("<div style=\"margin-top:15px;padding:12px 16px;background:#e3f2fd;border-left:4px solid #2196f3;border-radius:6px;font-size:14px;color:#555;\">");
+            sb.Append("<strong>可选：</strong>也可以在客户端上安装并运行 <strong>客户端辅助工具</strong>，自动发现并添加打印机。");
+            sb.Append("<a href=\"clienttools/ipp-printer-install-helper.exe\" style=\"margin-left:10px;padding:6px 12px;background:#007bff;color:#fff;border-radius:4px;text-decoration:none;font-weight:500;\">下载客户端辅助工具</a>");
+            sb.Append("</div>");
             sb.Append("</div>");
 
             sb.Append("<footer><small>IPP Server &copy; ")
@@ -2111,6 +2315,59 @@ namespace IppServer.Host
             sb.Append("</div></div>");
             sb.Append("</body></html>");
             return sb.ToString();
+        }
+
+        private byte[] LoadClientToolBinary()
+        {
+            if (_clientToolBinary != null && _clientToolBinary.Length > 0)
+            {
+                return _clientToolBinary;
+            }
+
+            lock (_clientToolLock)
+            {
+                if (_clientToolBinary != null && _clientToolBinary.Length > 0)
+                {
+                    return _clientToolBinary;
+                }
+
+                try
+                {
+                    var assembly = Assembly.GetExecutingAssembly();
+                    // 资源命名可能包含命名空间路径，尝试根据后缀匹配
+                    var resourceName = assembly.GetManifestResourceNames()
+                        .FirstOrDefault(n => n.EndsWith("ClientTools.IppPrinterInstallHelper.exe", StringComparison.OrdinalIgnoreCase));
+
+                    if (resourceName == null)
+                    {
+                        Log("未找到嵌入的客户端辅助工具资源（ClientTools.IppPrinterInstallHelper.exe）。");
+                        return null;
+                    }
+
+                    using (var stream = assembly.GetManifestResourceStream(resourceName))
+                    {
+                        if (stream == null)
+                        {
+                            Log($"无法读取客户端辅助工具资源：{resourceName}");
+                            return null;
+                        }
+
+                        using (var ms = new MemoryStream())
+                        {
+                            stream.CopyTo(ms);
+                            _clientToolBinary = ms.ToArray();
+                        }
+                    }
+
+                    Log("客户端辅助工具资源已加载，可通过 WebUI 下载。");
+                    return _clientToolBinary;
+                }
+                catch (Exception ex)
+                {
+                    Log($"加载客户端辅助工具资源失败：{ex.Message}");
+                    return null;
+                }
+            }
         }
 
         private static async Task WriteIppResponseAsync(HttpListenerResponse response, int requestId, ushort version, ushort statusCode)
@@ -2788,6 +3045,44 @@ namespace IppServer.Host
                 // 忽略停止时的错误
             }
 
+            // 停止 80 端口监听循环
+            try
+            {
+                if (_port80ListenerLoop != null && !_port80ListenerLoop.IsCompleted)
+                {
+                    _port80ListenerLoop.Wait(TimeSpan.FromSeconds(2));
+                }
+            }
+            catch
+            {
+                // 忽略停止时的错误
+            }
+
+            // 停止并释放 80 端口监听
+            if (_port80Listener != null)
+            {
+                try
+                {
+                    if (_port80Listener.IsListening)
+                    {
+                        _port80Listener.Stop();
+                    }
+                }
+                catch
+                {
+                    // 忽略停止时的错误
+                }
+                try
+                {
+                    _port80Listener.Close();
+                }
+                catch
+                {
+                    // 忽略关闭时的错误
+                }
+                _port80Listener = null;
+            }
+
             // 停止私有 UDP 发现服务
             try
             {
@@ -2917,15 +3212,42 @@ namespace IppServer.Host
                 {
                     _listener.Stop();
                 }
+
+                // 停止 80 端口监听（如果已启用）
+                if (_port80Listener != null && _port80Listener.IsListening)
+                {
+                    try
+                    {
+                        _port80Listener.Stop();
+                    }
+                    catch
+                    {
+                        // 忽略停止错误
+                    }
+                }
                 
                 // 等待监听循环结束（最多等待 3 秒）
                 try
                 {
                     var timeoutTask = Task.Delay(TimeSpan.FromSeconds(3));
-                    var completedTask = await Task.WhenAny(_listenerLoop, timeoutTask).ConfigureAwait(false);
-                    if (completedTask == timeoutTask)
+                    var tasks = new List<Task>();
+                    if (_listenerLoop != null)
                     {
-                        Log("警告：监听循环未在预期时间内结束，继续执行重启");
+                        tasks.Add(_listenerLoop);
+                    }
+                    if (_port80ListenerLoop != null)
+                    {
+                        tasks.Add(_port80ListenerLoop);
+                    }
+
+                    if (tasks.Count > 0)
+                    {
+                        var combined = Task.WhenAll(tasks);
+                        var completedTask = await Task.WhenAny(combined, timeoutTask).ConfigureAwait(false);
+                        if (completedTask == timeoutTask)
+                        {
+                            Log("警告：监听循环未在预期时间内结束，继续执行重启");
+                        }
                     }
                 }
                 catch (Exception)
@@ -2956,10 +3278,16 @@ namespace IppServer.Host
                 // 重新启动监听循环
                 _listenerLoop = Task.Run(() => ListenLoopAsync());
                 
-                // 获取本机IP地址
-                var localIps = GetLocalIpAddresses();
+                // 重新尝试在 80 端口上启动重定向监听
                 var port = ExtractPortFromPrefix(_config.BasePrefix);
                 var path = ExtractPathFromPrefix(_config.BasePrefix);
+                if (port != 80)
+                {
+                    TryStartPort80RedirectListener(port, path);
+                }
+                
+                // 获取本机IP地址
+                var localIps = GetLocalIpAddresses();
                 
                 Log("=".PadRight(60, '='));
                 Log("服务已重启，新配置已生效");
