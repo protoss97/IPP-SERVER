@@ -462,12 +462,22 @@ namespace IppServer.Host.Ipp
 
                 if (shouldInclude("document-format-supported"))
                 {
+                    // 只声明服务端真正能处理的格式。
+                    // 本服务把收到的数据按 RAW 原样转发给 Windows 打印队列，
+                    // 所以能处理的只有"客户端已经渲染好的打印机原生语言"。
+                    // PDF / PWG Raster / URF 需要**服务端渲染**，当前并不具备；
+                    // 若在此声明，客户端会发来打不出来的作业，而状态还会报 completed，
+                    // 是最难排查的一类故障。等实现服务端渲染后再加入。
                     WriteStringAttribute(stream, 0x49, "document-format-supported", "application/octet-stream");
-                    WriteStringAttribute(stream, 0x49, null, "application/pdf");
-                    WriteStringAttribute(stream, 0x49, null, "application/postscript");
-                    WriteStringAttribute(stream, 0x49, null, "image/pwg-raster");
-                    WriteStringAttribute(stream, 0x49, null, "image/urf"); // Windows URF format
-                    WriteStringAttribute(stream, 0x49, null, "application/vnd.hp-pcl");
+
+                    // 主机型(GDI)打印机只认自家驱动产生的私有光栅流，
+                    // 声明 PCL/PS 属于虚假能力，故仅对非主机型打印机声明。
+                    var printerKind = IppServer.Host.Diagnostics.PrinterKindDetector.DetectCached(printerName);
+                    if (!printerKind.IsHostBased)
+                    {
+                        WriteStringAttribute(stream, 0x49, null, "application/vnd.hp-pcl");
+                        WriteStringAttribute(stream, 0x49, null, "application/postscript");
+                    }
                 }
 
                 if (shouldInclude("media-supported"))
@@ -528,7 +538,7 @@ namespace IppServer.Host.Ipp
                 {
                     // Windows 通常期望 application/pdf 或 image/urf
                     // 使用 application/pdf 作为首选格式，因为 Windows 支持它
-                    WriteStringAttribute(stream, 0x49, "document-format-preferred", "application/pdf");
+                    WriteStringAttribute(stream, 0x49, "document-format-preferred", "application/octet-stream");
                 }
 
                 if (shouldInclude("media-type-supported"))

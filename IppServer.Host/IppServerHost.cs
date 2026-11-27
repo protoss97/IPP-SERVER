@@ -477,6 +477,18 @@ namespace IppServer.Host
                             Log($"    http://{ip}:{port}{path}{kvp.Key}");
                         }
                     }
+
+                    // 预热打印机类型判定缓存：WMI 查询在 HTTP 监听线程上会失败（实测），
+                    // 必须在启动线程先算一次，否则 document-format-supported 会错误声明 PCL/PS。
+                    try
+                    {
+                        var kind = Diagnostics.PrinterKindDetector.DetectCached(kvp.Value);
+                        Log($"    打印机类型：{(kind.IsHostBased ? "主机型(GDI)" : "标准打印语言")} —— {kind.Reason}");
+                    }
+                    catch (Exception ex)
+                    {
+                        Log($"    打印机类型判定失败：{ex.Message}");
+                    }
                 }
             }
             else

@@ -506,7 +506,7 @@ namespace IppServer.Host.Discovery
             
             // pdl=... - 支持的页面描述语言（重要）
             // 确保包含Windows支持的格式
-            txtParts.Add("pdl=image/urf,application/octet-stream,image/pwg-raster");
+            txtParts.Add("pdl=application/octet-stream");   // 只声明真正能处理的格式（PDF/PWG/URF 需服务端渲染，尚未实现）
             
             // product=({printerName}) - 产品型号
             txtParts.Add($"product=({printerName})");
