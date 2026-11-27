@@ -23,7 +23,7 @@ namespace IppServer.Host
     {
         private const int MaxJobSizeBytes = 200 * 1024 * 1024; // 200 MB
         private static readonly TimeSpan PrintJobTimeout = TimeSpan.FromMinutes(3);
-        private const int CompletedJobVisibleSeconds = 300;   // 保留 5 分钟：客户端轮询间隔较大，删太快会导致它看不到终止状态而卡住
+        private const int CompletedJobVisibleSeconds = 120;   // 保留 2 分钟：客户端约 30 秒轮询一次，够它看到终止状态
         private const int CompletedJobRetentionSeconds = 3600; // 1 hour
         private const long MaxReplayJobSizeBytes = 50L * 1024 * 1024; // 50 MB
         private const int MaxJobsPerQueue = 200;
@@ -1853,9 +1853,19 @@ namespace IppServer.Host
 
             if (jobId <= 0)
             {
-                Log($"[{clientIp}] Cancel-Job 请求缺少 job-id 或格式不正确，queue='{queueName}'");
-                await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0405).ConfigureAwait(false); // client-error-not-found
-                return;
+                // Windows 的 Internet Port 端口监视器取消作业时常用 job-uri 而不是 job-id；
+                // 只认 job-id 会导致"客户端点取消无效、服务端报格式不正确"。
+                var jobUri = ExtractAttributeValue(ippRequest, "job-uri");
+                if (!string.IsNullOrEmpty(jobUri))
+                {
+                    var slashChar = (char)47;  // "/"
+                    var trimmedUri = jobUri.Trim().TrimEnd(slashChar);
+                    var lastSlash = trimmedUri.LastIndexOf(slashChar);
+                    if (lastSlash >= 0 && lastSlash < trimmedUri.Length - 1)
+                    {
+                        int.TryParse(trimmedUri.Substring(lastSlash + 1), out jobId);
+                    }
+                }
             }
 
             var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
@@ -2708,7 +2718,21 @@ namespace IppServer.Host
                 try
                 {
                     var printStartTime = DateTime.Now;
-                    WindowsPrinterDispatcher.SendToPrinter(printerName, documentData, docName, timeoutCts.Token);
+                    try
+                    {
+                        WindowsPrinterDispatcher.SendToPrinter(printerName, documentData, docName, timeoutCts.Token);
+                    }
+                    finally
+                    {
+                        // 队列锁只保护"写入 spooler"这一段。
+                        // 若等作业保留窗口结束才释放，队列会被锁住整个窗口，
+                        // 后续作业全部阻塞（实测第二个作业卡在暂停状态无法打印）。
+                        if (releaseLock)
+                        {
+                            releaseLock = false;
+                            try { queueLock?.Release(); } catch { }
+                        }
+                    }
                     var duration = (DateTime.Now - printStartTime).TotalSeconds;
 
                     try
