@@ -1284,6 +1284,12 @@ namespace IppServer.Host
             Log($"  文档名：{jobName ?? "(未指定)"}");
             Log($"  文件大小：{fileSizeStr} ({fileSize:N0} 字节)");
             Log($"  文档格式：{docFormat}");
+            var payloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
+            Log($"  载荷识别：{payloadInfo.ToLogLine()}");
+            if (payloadInfo.NeedsRendering)
+            {
+                Log($"  警告：客户端发送的是 {payloadInfo.Kind} 原文（未渲染），本服务不具备渲染能力，打印机可能无法输出。");
+            }
             Log($"  目标：队列 '{queueName}' -> 打印机 '{printerName}'");
 
             var queueLock = GetQueueLock(queueName);
@@ -2737,7 +2743,8 @@ namespace IppServer.Host
                         PersistJobHistory();
                     }
 
-                    Log($"[{clientIp}] 打印任务完成：job-id={job.JobId}, 打印机={printerName}, 耗时={duration:F2} 秒");
+                    Log($"[{clientIp}] 作业结束：job-id={job.JobId}, 打印机={printerName}, 实际写入耗时={duration:F2} 秒"
+                        + $"（状态在 {ProcessingStateHoldMilliseconds / 1000} 秒后置为完成，作业保留 {CompletedJobVisibleSeconds} 秒后移除）");
                 }
                 catch (OperationCanceledException)
                 {
