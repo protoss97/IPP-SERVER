@@ -1662,6 +1662,21 @@ namespace IppServer.Host
 
                     try
                     {
+                    // 整数属性（0x21）：值为 4 字节大端整数。
+                    // 不能当字符串解码——否则 job-id=42 会变成 "   *" 这种乱码，
+                    // 导致 Cancel-Job / Get-Job-Attributes 全部找不到作业（实测踩坑）。
+                    if (attr.Tag == 0x21 && attr.RawValue != null && attr.RawValue.Length == 4)
+                    {
+                        var intValue = (attr.RawValue[0] << 24) | (attr.RawValue[1] << 16) | (attr.RawValue[2] << 8) | attr.RawValue[3];
+                        return intValue.ToString();
+                    }
+
+                    // 布尔属性（0x22）：值为 1 字节
+                    if (attr.Tag == 0x22 && attr.RawValue != null && attr.RawValue.Length == 1)
+                    {
+                        return (attr.RawValue[0] != 0).ToString();
+                    }
+
                         return encoding.GetString(attr.RawValue);
                     }
                     catch
