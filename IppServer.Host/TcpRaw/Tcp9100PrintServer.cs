@@ -14,9 +14,24 @@ namespace IppServer.Host.TcpRaw
 {
     internal sealed class Tcp9100PrintServer : IDisposable
     {
-        private const int BufferSize = 8192;
+        private const int BufferSize = 65536;
         private const int ClientTimeoutMilliseconds = 5 * 60 * 1000;
-        private const int MaxConcurrentClients = 10;
+        private const int MaxConcurrentClients = 64;
+
+        /// <summary>收到数据后多久没有新数据就判定作业结束（毫秒）</summary>
+        private const int IdleCompleteMilliseconds = 3000;
+
+        /// <summary>熔断：同一客户端在窗口内提交超过该数量即拒绝打印（防重试风暴刷纸）</summary>
+        private const int FloodWindowSeconds = 60;
+        private const int FloodMaxJobs = 40;
+
+        /// <summary>每台打印机一把串行锁：主机型驱动的并发作业会被静默丢弃</summary>
+        private static readonly Dictionary<string, SemaphoreSlim> PrinterPrintLocks =
+            new Dictionary<string, SemaphoreSlim>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly object FloodLock = new object();
+        private static readonly Dictionary<string, List<DateTime>> FloodTimes =
+            new Dictionary<string, List<DateTime>>(StringComparer.OrdinalIgnoreCase);
         private const int PrinterDriverXps = 0x00000008;
         private const int ErrorInsufficientBuffer = 122;
 
@@ -190,9 +205,26 @@ namespace IppServer.Host.TcpRaw
             var printMode = task.PrintMode;
 
             var cts = new CancellationTokenSource();
+            // 主机型(GDI)打印机不支持 RAW 9100：客户端端口监视器在作业收尾时会异常关闭连接，
+            // 导致客户端永远判定失败并反复重试。这是客户端侧行为，服务端无法修正。
+            var kind = Diagnostics.PrinterKindDetector.Detect(printerName);
+            if (kind.IsHostBased)
+            {
+                _log($"[TCP {port}] 打印机 [{printerName}] 是主机型(GDI)打印机，RAW 9100 方式不支持，已跳过监听。原因：{kind.Reason}。请改用 IPP。");
+                return;
+            }
+
             var listener = new TcpListener(IPAddress.Any, port);
 
+            try
+            {
+                listener.Server.ReceiveBufferSize = 256 * 1024;
+                listener.Server.SendBufferSize = 256 * 1024;
+            }
+            catch { }
+
             listener.Start();
+
             _listeners.Add(listener);
             _listenerTokens[port] = cts;
             _portToPrinter[port] = printerName;
@@ -206,148 +238,262 @@ namespace IppServer.Host.TcpRaw
 
         private async Task ServerLoopAsync(TcpListener listener, int port, CancellationToken cancellationToken)
         {
-            try
+            while (!cancellationToken.IsCancellationRequested)
             {
-                while (!cancellationToken.IsCancellationRequested)
+                TcpClient client;
+                try
                 {
-                    if (!listener.Pending())
-                    {
-                        await Task.Delay(100, cancellationToken).ConfigureAwait(false);
-                        continue;
-                    }
+                    client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    // 单次接受失败绝不能打死监听循环。
+                    // 原实现把 try 放在 while 外面：任何一次异常都会让该端口永久停止服务，
+                    // 表现为"程序运行一段时间后客户端发什么都不响应，必须重启"。
+                    _log($"[TCP {port}] 接受连接失败（已忽略，继续监听）：{ex.Message}");
+                    try { await Task.Delay(50, cancellationToken).ConfigureAwait(false); } catch { break; }
+                    continue;
+                }
 
-                    var client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
-                    client.ReceiveTimeout = ClientTimeoutMilliseconds;
-                    client.SendTimeout = ClientTimeoutMilliseconds;
-
+                var captured = client;
+                _ = Task.Run(async () =>
+                {
                     var printerName = _portToPrinter.TryGetValue(port, out var pn) ? pn : string.Empty;
                     var printMode = _portToPrintMode.TryGetValue(port, out var pm) ? pm : "自动";
-                    var clientIp = ((IPEndPoint)client.Client.RemoteEndPoint)?.Address?.ToString() ?? "未知";
+                    string clientIp = "未知";
+                    try { clientIp = ((IPEndPoint)captured.Client.RemoteEndPoint)?.Address?.ToString() ?? "未知"; } catch { }
 
-                    // IP/MAC地址限制验证
+                    var slotTaken = false;
                     try
                     {
-                        var settings = Configuration.AppSettingsStore.Load();
-                        var restriction = settings?.IpMacRestriction;
-                        if (restriction != null && restriction.Enabled)
-                        {
-                            var clientMac = Configuration.IpMacValidator.GetMacAddressFromIp(clientIp);
-                            if (!Configuration.IpMacValidator.IsAllowed(restriction, clientIp, clientMac, out var denyReason))
-                            {
-                                _log($"[TCP {port}] 客户端 {clientIp} 访问被拒绝：{denyReason}");
-                                client.Close();
-                                continue;
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        _log($"[TCP {port}] 验证IP/MAC限制时发生错误：{ex.Message}，允许连接继续");
-                    }
+                        captured.ReceiveTimeout = ClientTimeoutMilliseconds;
+                        captured.SendTimeout = ClientTimeoutMilliseconds;
 
-                    _log($"接收到 TCP 客户端，源: {clientIp}，端口 {port} -> 打印机 [{printerName}] 模式 {printMode}");
-
-                    await _clientSemaphore.WaitAsync(cancellationToken).ConfigureAwait(false);
-
-                    _ = Task.Run(async () =>
-                    {
+                        // IP/MAC地址限制验证
                         try
                         {
-                            await HandleClientAsync(client, printerName, printMode, port, clientIp, cancellationToken).ConfigureAwait(false);
+                            var settings = Configuration.AppSettingsStore.Load();
+                            var restriction = settings?.IpMacRestriction;
+                            if (restriction != null && restriction.Enabled)
+                            {
+                                var clientMac = Configuration.IpMacValidator.GetMacAddressFromIp(clientIp);
+                                if (!Configuration.IpMacValidator.IsAllowed(restriction, clientIp, clientMac, out var denyReason))
+                                {
+                                    _log($"[TCP {port}] 客户端 {clientIp} 访问被拒绝：{denyReason}");
+                                    return;
+                                }
+                            }
                         }
                         catch (Exception ex)
                         {
-                            _log($"处理 TCP 客户端失败：{ex.Message}");
+                            _log($"[TCP {port}] 验证IP/MAC限制时发生错误：{ex.Message}，允许连接继续");
                         }
-                        finally
+
+                        _log($"接收到 TCP 客户端，源: {clientIp}，端口 {port} -> 打印机 [{printerName}] 模式 {printMode}");
+
+                        // 用短超时抢槽位：槽位满时直接关闭本次连接，绝不阻塞监听循环
+                        // （原实现无限等待信号量，客户端一旦挂住就会把服务拖死）
+                        if (!await _clientSemaphore.WaitAsync(200).ConfigureAwait(false))
                         {
-                            _clientSemaphore.Release();
+                            _log($"[TCP {port}] 并发连接已达上限 {MaxConcurrentClients}，本次连接被拒绝");
+                            return;
                         }
-                    }, cancellationToken);
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // 忽略
-            }
-            catch (Exception ex)
-            {
-                _log($"端口 {port} 监听失败：{ex.Message}");
+
+                        slotTaken = true;
+                        await HandleClientAsync(captured, printerName, printMode, port, clientIp, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (Exception ex)
+                    {
+                        _log($"处理 TCP 客户端失败：{ex.Message}");
+                    }
+                    finally
+                    {
+                        if (slotTaken)
+                        {
+                            try { _clientSemaphore.Release(); } catch { }
+                        }
+
+                        try { captured.Close(); } catch { }
+                    }
+                }, cancellationToken);
             }
         }
 
         private async Task HandleClientAsync(TcpClient client, string printerName, string printMode, int port, string clientIp, CancellationToken cancellationToken)
         {
             int jobId = 0;
-            using (client)
-            using (var networkStream = client.GetStream())
-            using (var ms = new MemoryStream())
+            byte[] payload = null;
+
+            try
             {
-                var buffer = new byte[BufferSize];
-                while (true)
+                using (var networkStream = client.GetStream())
+                using (var ms = new MemoryStream())
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    int bytesRead;
-                    try
+                    var buffer = new byte[BufferSize];
+
+                    while (true)
                     {
-                        bytesRead = await networkStream.ReadAsync(buffer, 0, buffer.Length, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (IOException ioEx)
-                    {
-                        _log($"读取客户端数据失败: {ioEx.Message}");
-                        if (jobId > 0)
+                        cancellationToken.ThrowIfCancellationRequested();
+
+                        int bytesRead;
+                        Task<int> readTask;
+                        try
                         {
-                            _updateJobStateCallback?.Invoke(jobId, 8, "读取数据失败：" + ioEx.Message); // cancelled
+                            readTask = networkStream.ReadAsync(buffer, 0, buffer.Length, cancellationToken);
                         }
-                        return;
+                        catch (Exception ex)
+                        {
+                            _log($"[TCP {port}] 读取失败（已收 {ms.Length} 字节）：{ex.Message}");
+                            break;
+                        }
+
+                        // 已收到数据后，长时间没有新数据就认为作业结束。
+                        // 不能只依赖 ReceiveTimeout：它不作用于异步读取，客户端挂住会永久占用并发槽位。
+                        if (ms.Length > 0)
+                        {
+                            var delayTask = Task.Delay(IdleCompleteMilliseconds, cancellationToken);
+                            var first = await Task.WhenAny(readTask, delayTask).ConfigureAwait(false);
+                            if (first != readTask)
+                            {
+                                _log($"[TCP {port}] 空闲 {IdleCompleteMilliseconds}ms 无新数据，判定作业结束（已收 {ms.Length} 字节）");
+                                break;
+                            }
+                        }
+
+                        try
+                        {
+                            bytesRead = await readTask.ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            // 客户端 RST 时，已收到的字节通常就是完整作业，绝不能丢弃
+                            _log($"[TCP {port}] 连接被关闭/重置（已收 {ms.Length} 字节）：{ex.Message}");
+                            break;
+                        }
+
+                        if (bytesRead <= 0)
+                        {
+                            break;
+                        }
+
+                        ms.Write(buffer, 0, bytesRead);
                     }
 
-                    if (bytesRead <= 0)
-                    {
-                        break;
-                    }
+                    payload = ms.ToArray();
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _log($"[TCP {port}] 接收数据异常：{ex.Message}");
+            }
 
-                    ms.Write(buffer, 0, bytesRead);
+            // 关键：先关闭连接，再打印。
+            // 客户端端口监视器在连接关闭时就判定作业结束；若等打印完成（1~2 秒）后再关，客户端会超时并重发。
+            try { client.Close(); } catch { }
+
+            if (payload == null || payload.Length == 0)
+            {
+                _log("收到空的打印任务，已忽略。");
+                return;
+            }
+
+            _log($"[TCP {port}] 接收完成：{payload.Length} 字节（源 {clientIp}）");
+
+            if (IsFlooding(clientIp))
+            {
+                _log($"[TCP {port}] 熔断：{clientIp} 在 {FloodWindowSeconds}s 内提交超过 {FloodMaxJobs} 个作业，已拒绝打印。");
+                return;
+            }
+
+            if (!IsPrinterAvailable(printerName))
+            {
+                _log($"打印机 [{printerName}] 不可用，任务被忽略。");
+                return;
+            }
+
+            if (_recordJobCallback != null)
+            {
+                jobId = _recordJobCallback(port, printerName, clientIp, printMode, payload.Length);
+            }
+
+            var gate = GetPrinterPrintLock(printerName);
+            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                await Task.Run(() => PrintBytesToPrinter(payload, printerName, printMode, jobId), cancellationToken).ConfigureAwait(false);
+                if (jobId > 0)
+                {
+                    _updateJobStateCallback?.Invoke(jobId, 9, null); // completed
+                }
+            }
+            catch (Exception ex)
+            {
+                _log($"打印失败：{ex.Message}");
+                if (jobId > 0)
+                {
+                    _updateJobStateCallback?.Invoke(jobId, 8, ex.Message);
+                }
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+
+        private static SemaphoreSlim GetPrinterPrintLock(string printerName)
+        {
+            lock (PrinterPrintLocks)
+            {
+                SemaphoreSlim gate;
+                if (!PrinterPrintLocks.TryGetValue(printerName, out gate))
+                {
+                    gate = new SemaphoreSlim(1, 1);
+                    PrinterPrintLocks[printerName] = gate;
                 }
 
-                if (ms.Length == 0)
+                return gate;
+            }
+        }
+
+        private static bool IsFlooding(string clientIp)
+        {
+            var now = DateTime.UtcNow;
+            lock (FloodLock)
+            {
+                List<DateTime> times;
+                if (!FloodTimes.TryGetValue(clientIp, out times))
                 {
-                    _log("收到空的打印任务，已忽略。");
-                    return;
+                    times = new List<DateTime>();
+                    FloodTimes[clientIp] = times;
                 }
 
-                if (!IsPrinterAvailable(printerName))
+                times.RemoveAll(t => (now - t).TotalSeconds > FloodWindowSeconds);
+                if (times.Count >= FloodMaxJobs)
                 {
-                    _log($"打印机 [{printerName}] 不可用，任务被忽略。");
-                    return;
+                    return true;
                 }
 
-                // 记录作业
-                var dataSize = ms.Length;
-                if (_recordJobCallback != null)
-                {
-                    jobId = _recordJobCallback(port, printerName, clientIp, printMode, dataSize);
-                }
-
-                try
-                {
-                    await Task.Run(() => PrintBytesToPrinter(ms.ToArray(), printerName, printMode, jobId), cancellationToken).ConfigureAwait(false);
-                    // 更新作业状态为完成
-                    if (jobId > 0)
-                    {
-                        _updateJobStateCallback?.Invoke(jobId, 9, null); // completed
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _log($"打印失败：{ex.Message}");
-                    // 更新作业状态为错误
-                    if (jobId > 0)
-                    {
-                        _updateJobStateCallback?.Invoke(jobId, 8, ex.Message); // error (使用 cancelled 状态码，但通过 errorMessage 区分)
-                    }
-                    throw;
-                }
+                times.Add(now);
+                return false;
             }
         }
 
@@ -379,8 +525,30 @@ namespace IppServer.Host.TcpRaw
                 return;
             }
 
-            var dataType = GetPrinterDataType(printerName, printMode);
+            // 决定数据类型：v3 驱动只能 RAW，v4 驱动才支持 XPS_PASS
+            string unsupportedReason;
+            var dataType = GetPrinterDataType(printerName, printMode, data, out unsupportedReason);
+            if (dataType == null)
+            {
+                _log($"无法打印：{unsupportedReason}");
+                if (jobId > 0)
+                {
+                    _updateJobStateCallback?.Invoke(jobId, 8, unsupportedReason);
+                }
+
+                return;
+            }
+
             var docName = jobId > 0 ? $"TCP9100 Job #{jobId}" : $"TCP9100 Job {DateTime.Now:yyyyMMddHHmmss}";
+            // 识别载荷格式（仅用于日志诊断，不改变转发行为）
+            var payloadInfo = Printing.PayloadInspector.Inspect(data);
+            _log($"载荷格式：{payloadInfo.ToLogLine()}，{data.Length} 字节");
+
+            if (payloadInfo.NeedsRendering)
+            {
+                _log($"提示：客户端发来的是 {payloadInfo.Kind} 原文（客户端未渲染）。若打印机不支持该格式直打，将无法输出；需要服务端渲染请改用 IPP，或在客户端安装对应驱动。");
+            }
+
             _log($"发送打印任务到 [{printerName}]，长度 {data.Length} 字节。模式: {printMode} -> 数据类型: {dataType}");
 
             // 更新作业状态为打印中
@@ -391,19 +559,54 @@ namespace IppServer.Host.TcpRaw
 
             if (!SendRawDataToPrinter(data, printerName, docName, dataType))
             {
-                var errorMsg = $"打印机 [{printerName}] 无法完成任务。";
-                _log(errorMsg);
-                if (jobId > 0)
+                // 自动模式：换一种数据类型再试一次，用户不需要手动切换模式。
+                var retried = false;
+                // 只有 v4 驱动才值得换 XPS_PASS 重试；v3 驱动上换类型必然失败，不做无用功
+                if (string.Equals(printMode, "自动", StringComparison.OrdinalIgnoreCase)
+                    && Printing.PrintDriverInfo.IsV4Driver(printerName))
                 {
-                    _updateJobStateCallback?.Invoke(jobId, 8, errorMsg);
+                    var alternative = string.Equals(dataType, "RAW", StringComparison.OrdinalIgnoreCase) ? "XPS_PASS" : "RAW";
+                    _log($"以 {dataType} 发送失败，自动改用 {alternative} 重试");
+                    retried = SendRawDataToPrinter(data, printerName, docName, alternative);
+                }
+
+                if (!retried)
+                {
+                    var errorMsg = $"打印机 [{printerName}] 无法完成任务。";
+                    _log(errorMsg);
+                    if (jobId > 0)
+                    {
+                        _updateJobStateCallback?.Invoke(jobId, 8, errorMsg);
+                    }
                 }
             }
         }
 
-        private string GetPrinterDataType(string printerName, string printMode)
+        /// <summary>
+        /// 决定向 spooler 提交时使用的数据类型。
+        ///
+        /// 自动模式不再"猜驱动属性"（原实现读 DRIVER_INFO_8 偏移 8，那是 pName 指针的低 32 位，
+        /// 得到的是内存地址，模式等于随机），而是按载荷特征判断：
+        ///   - XPS 是 ZIP 容器（Open Packaging Conventions），以 "PK" 开头
+        ///   - 其余（PCL / PostScript / PJL / ESC-P 等）走 RAW
+        /// 若发送失败，PrintBytesToPrinter 会自动换另一种类型重试。
+        /// </summary>
+        private string GetPrinterDataType(string printerName, string printMode, byte[] data, out string unsupportedReason)
         {
+            unsupportedReason = null;
+
+            var isXpsPayload = data != null && data.Length >= 4
+                               && data[0] == 0x50 && data[1] == 0x4B;   // ZIP 容器 = XPS
+            var isV4Driver = Printing.PrintDriverInfo.IsV4Driver(printerName);
+
             if (string.Equals(printMode, "XPS", StringComparison.OrdinalIgnoreCase))
             {
+                if (!isV4Driver)
+                {
+                    unsupportedReason = $"打印机 [{printerName}] 的驱动不是 v4 驱动，不支持 XPS_PASS。请把打印模式改为\"自动\"或\"RAW\"。";
+                    return null;
+                }
+
                 return "XPS_PASS";
             }
 
@@ -412,54 +615,21 @@ namespace IppServer.Host.TcpRaw
                 return "RAW";
             }
 
-            IntPtr hPrinter = IntPtr.Zero;
-            try
+            // 自动模式
+            if (isXpsPayload)
             {
-                if (!OpenPrinter(printerName, out hPrinter, IntPtr.Zero))
+                if (isV4Driver)
                 {
-                    return "RAW";
+                    return "XPS_PASS";
                 }
 
-                        int bufferSize = 0;
-                if (!GetPrinterDriver(hPrinter, null, 8, IntPtr.Zero, 0, ref bufferSize))
-                {
-                    var error = Marshal.GetLastWin32Error();
-                    if (error != ErrorInsufficientBuffer || bufferSize <= 0)
-                    {
-                        return "RAW";
-                    }
-                }
+                // 客户端发的是 XPS，但服务端驱动是 v3：无法渲染，也不能当 RAW 硬塞给打印机
+                unsupportedReason = $"客户端发送的是 XPS 数据，但打印机 [{printerName}] 的驱动不是 v4 驱动，无法渲染。请改用支持 XPS 的驱动，或让客户端使用 RAW（PCL/PS）方式。";
+                return null;
+            }
 
-                IntPtr driverInfo = Marshal.AllocHGlobal(bufferSize);
-                try
-                {
-                    if (!GetPrinterDriver(hPrinter, null, 8, driverInfo, bufferSize, ref bufferSize))
-                    {
-                        return "RAW";
-                    }
-
-                    uint attributes = (uint)Marshal.ReadInt32(driverInfo, 8);
-                    var isXps = (attributes & PrinterDriverXps) != 0;
-                    return isXps ? "XPS_PASS" : "RAW";
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(driverInfo);
-                }
-            }
-            catch
-            {
-                return "RAW";
-            }
-            finally
-            {
-                if (hPrinter != IntPtr.Zero)
-                {
-                    ClosePrinter(hPrinter);
-                }
-            }
+            return "RAW";
         }
-
         private bool SendRawDataToPrinter(byte[] data, string printerName, string docName, string dataType)
         {
             if (data == null || data.Length == 0)

@@ -8,6 +8,8 @@ using System.Net;
 using System.Net.Sockets;
 using System.Net.NetworkInformation;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Management;
 using System.Runtime.InteropServices;
@@ -22,7 +24,13 @@ namespace IppServer.Host.Ui
     internal sealed class MainForm : Form
     {
         private readonly BindingList<string> _installedPrinters = new BindingList<string>();
+
+        /// <summary>TCP 任务表格的打印机选项（首位是空项，表示"尚未选择"，避免组合框抛"值无效"）</summary>
+        private readonly BindingList<string> _tcpPrinterChoices = new BindingList<string>();
         private BindingList<PrinterMapping> _printerMappings;
+
+        /// <summary>IPP 映射表的打印机选项（含已映射但可能已卸载的打印机，避免组合框抛"值无效"）</summary>
+        private readonly BindingList<string> _mappingPrinterChoices = new BindingList<string>();
 
         private readonly TabControl _tabControl = new TabControl();
         private readonly TabPage _configTab = new TabPage("IPP打印服务");
@@ -71,6 +79,9 @@ namespace IppServer.Host.Ui
         private ContextMenuStrip _trayMenu;
         private ToolStripMenuItem _trayStartMenuItem;
         private ToolStripMenuItem _trayStopMenuItem;
+        /// <summary>开机自启动计划任务的名称</summary>
+        private const string AutoRunTaskName = "IppServerAutoStart";
+
         private readonly bool _launchedFromAutorun;
         private bool _trayBalloonShown;
         private Icon _appIcon;
@@ -1057,7 +1068,7 @@ namespace IppServer.Host.Ui
             {
                 HeaderText = "打印机名称",
                 DataPropertyName = nameof(TcpPrinterTask.PrinterName),
-                DataSource = _installedPrinters,
+                DataSource = _tcpPrinterChoices,
                 AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill,
                 DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton,
                 FlatStyle = FlatStyle.Standard
@@ -1299,6 +1310,12 @@ namespace IppServer.Host.Ui
                 }
             };
             _tcpTaskGrid.CellValueChanged += (_, e) => HandleTcpTaskCellValueChanged(e);
+            // 兜底：任何组合框/单元格取值异常都不弹默认错误对话框，只记录一条日志
+            _tcpTaskGrid.DataError += (_, ev) =>
+            {
+                ev.ThrowException = false;
+                AppendLog("[界面] 表格单元格值无效（已忽略）：" + (ev.Exception?.Message ?? "未知"));
+            };
             _tcpTaskGrid.CellBeginEdit += (_, e) => HandleTcpTaskCellBeginEdit(e);
             _mappingGrid.CurrentCellDirtyStateChanged += (_, _) =>
             {
@@ -1308,6 +1325,11 @@ namespace IppServer.Host.Ui
                 }
             };
             _mappingGrid.CellValueChanged += (_, _) => PersistSettingsSilently();
+            _mappingGrid.DataError += (_, ev) =>
+            {
+                ev.ThrowException = false;
+                AppendLog("[界面] 映射表单元格值无效（已忽略）：" + (ev.Exception?.Message ?? "未知"));
+            };
         }
 
         private void InitializeOptionStates()
@@ -1433,13 +1455,43 @@ namespace IppServer.Host.Ui
             if (_printerComboColumn != null)
             {
                 _printerComboColumn.DataSource = null;
-                _printerComboColumn.DataSource = _installedPrinters;
+
+                // 已映射但已卸载的打印机也要保留在选项里，否则组合框取值非法会抛异常
+                _mappingPrinterChoices.Clear();
+                foreach (var printer in _installedPrinters)
+                {
+                    _mappingPrinterChoices.Add(printer);
+                }
+
+                if (_printerMappings != null)
+                {
+                    foreach (var mapping in _printerMappings)
+                    {
+                        var name = mapping == null ? null : mapping.PrinterName;
+                        if (!string.IsNullOrWhiteSpace(name) && !_mappingPrinterChoices.Contains(name))
+                        {
+                            _mappingPrinterChoices.Add(name);
+                        }
+                    }
+                }
+
+                _printerComboColumn.DataSource = _mappingPrinterChoices;
             }
 
             if (_tcpPrinterComboColumn != null)
             {
                 _tcpPrinterComboColumn.DataSource = null;
-                _tcpPrinterComboColumn.DataSource = _installedPrinters;
+
+                // TCP 任务允许"尚未选择打印机"的空行，所以选项表要包含空项，
+                // 否则 DataGridViewComboBoxCell 会因值不在列表里抛异常（弹"值无效"对话框）。
+                _tcpPrinterChoices.Clear();
+                _tcpPrinterChoices.Add(string.Empty);
+                foreach (var printer in _installedPrinters)
+                {
+                    _tcpPrinterChoices.Add(printer);
+                }
+
+                _tcpPrinterComboColumn.DataSource = _tcpPrinterChoices;
             }
         }
 
@@ -1678,6 +1730,13 @@ namespace IppServer.Host.Ui
                     error = $"端口 {task.Port} 超出范围（1-65535）。";
                     return false;
                 }
+
+                // 主机型(GDI)打印机不支持 RAW 9100（旧配置也要拦住）
+                if (_hostPrinterDetector.ShouldWarn(task.PrinterName, out var hostWarning))
+                {
+                    error = hostWarning + "\r\n\r\n请改用 IPP 方式（631 端口），或从 TCP 任务中删除该打印机。";
+                    return false;
+                }
             }
 
             if (_tcpTasks.GroupBy(t => t.Port).Any(g => g.Count() > 1))
@@ -1733,39 +1792,50 @@ namespace IppServer.Host.Ui
                 return;
             }
 
-            // 检查是否是打印机名称列
+            // 打印机名称列
             if (_tcpPrinterComboColumn != null && e.ColumnIndex == _tcpPrinterComboColumn.Index)
             {
-            var newPrinter = task.PrinterName;
-            if (string.IsNullOrWhiteSpace(newPrinter))
-            {
+                var newPrinter = task.PrinterName;
+                if (string.IsNullOrWhiteSpace(newPrinter))
+                {
+                    return;
+                }
+
+                if (!ConfirmHostBasedPrinter(newPrinter))
+                {
+                    if (string.IsNullOrEmpty(_lastTcpPrinterSelection))
+                    {
+                        // 新建的行、之前没有有效选择：整行删掉，避免留下无法渲染的空行
+                        _tcpTasks.Remove(task);
+                    }
+                    else
+                    {
+                        task.PrinterName = _lastTcpPrinterSelection;
+                    }
+
+                    _tcpTaskGrid.Refresh();
+                }
+                else
+                {
+                    _lastTcpPrinterSelection = newPrinter;
+                    PersistSettingsSilently();
+                    UpdateTcpFirewallRules();
+                }
+
                 return;
             }
 
-            if (!ConfirmHostBasedPrinter(newPrinter))
+            // 端口列
+            if (e.ColumnIndex == 2)
             {
-                task.PrinterName = _lastTcpPrinterSelection;
-                _tcpTaskGrid.Refresh();
-            }
-            else
-            {
-                _lastTcpPrinterSelection = newPrinter;
-                    PersistSettingsSilently();
-                    // 更新TCP防火墙规则（端口可能未变，但打印机变化可能影响有效任务）
-                    UpdateTcpFirewallRules();
-                }
-            }
-            // 检查是否是端口列（列索引为2，端口列）
-            else if (e.ColumnIndex == 2)
-            {
-                // 端口变化，更新防火墙规则
                 PersistSettingsSilently();
                 UpdateTcpFirewallRules();
+                return;
             }
-            // 检查是否是打印模式列（列索引为3）
-            else if (e.ColumnIndex == 3)
+
+            // 打印模式列
+            if (e.ColumnIndex == 3)
             {
-                // 打印模式变化，不需要更新防火墙
                 PersistSettingsSilently();
             }
         }
@@ -1779,25 +1849,21 @@ namespace IppServer.Host.Ui
 
             if (_hostPrinterDetector.ShouldWarn(printerName, out var warningMessage))
             {
-                var result = MessageBox.Show(
-                    warningMessage + "\r\n\r\n此类打印机通常在每次打印前需要固件初始化，使用 TCP 9100 服务可能导致客户端任务无法结束或重复提交。\r\n\r\n是否仍然继续？",
-                    "检测到可能的 GDI 打印机",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning);
+                MessageBox.Show(
+                    warningMessage + "\r\n\r\n" +
+                    "RAW 9100 方式不支持主机型(GDI)打印机：客户端端口监视器在作业收尾时会异常关闭连接，" +
+                    "导致客户端任务无法结束、反复重试甚至重复出纸。\r\n\r\n" +
+                    "请改用 IPP 方式（631 端口）共享该打印机。",
+                    "不能使用 TCP 9100 方式",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
 
-                if (result != DialogResult.Yes)
-                {
-                    AppendLog($"用户取消使用可能的 GDI 打印机: {printerName}");
-                    return false;
-                }
-
-                _hostPrinterDetector.MarkAcknowledged(printerName);
-                AppendLog($"用户确认继续使用可能的 GDI 打印机: {printerName}");
+                AppendLog($"已阻止将主机型(GDI)打印机 [{printerName}] 加入 TCP 9100 共享");
+                return false;
             }
 
             return true;
         }
-
         private void SaveSettings(bool showMessage = true)
         {
             // 管理防火墙规则：如果端口改变，删除旧规则，添加新规则
@@ -2301,39 +2367,34 @@ namespace IppServer.Host.Ui
 
         private bool _isLoggingToHost = false; // 防止循环调用的标志
 
+        /// <summary>统一日志入口（可能来自任意线程）：先落文件一次，再切到 UI 线程显示。</summary>
         private void AppendLog(string message)
         {
+            // 文件日志只在这里写一次（UI 线程的回灌不再写，避免三倍记录）
+            Diagnostics.LogFile.Write(message);
+
             if (InvokeRequired)
             {
-                BeginInvoke(new Action<string>(AppendLog), message);
+                try { BeginInvoke(new Action<string>(AppendLogToUi), message); } catch { }
                 return;
             }
 
+            AppendLogToUi(message);
+        }
+
+        /// <summary>只在 UI 线程执行：追加到日志框，并同步给 WebUI（只存不回调）。</summary>
+        private void AppendLogToUi(string message)
+        {
             var line = $"[{DateTime.Now:HH:mm:ss}] {message}";
             _logTextBox.AppendText(line + Environment.NewLine);
             _logTextBox.SelectionStart = _logTextBox.TextLength;
             _logTextBox.ScrollToCaret();
-            
-            // 同时将日志发送到 IppServerHost，以便 WebUI 可以显示
-            // 使用标志防止循环调用（因为 _host.Log 会调用 _logCallback，而 _logCallback 就是 AppendLog）
-            if (_host != null && !_isLoggingToHost)
+
+            if (_host != null)
             {
-                try
-                {
-                    _isLoggingToHost = true;
-                    _host.Log(message);
-                }
-                catch
-                {
-                    // 忽略错误，避免影响GUI日志显示
-                }
-                finally
-                {
-                    _isLoggingToHost = false;
-                }
+                try { _host.AddLogOnly(message); } catch { }
             }
         }
-
         private static List<string> BuildAccessibleUrls(string basePrefix)
         {
             var urls = new List<string>();
@@ -2514,6 +2575,31 @@ namespace IppServer.Host.Ui
 
             _tcpTasks = list ?? new BindingList<TcpPrinterTask>();
             _tcpTasks.ListChanged += TcpTasks_ListChanged;
+
+            // 规范化打印模式：只允许 自动/RAW/XPS。
+            // 旧配置里可能有空值或自定义值，直接绑到模式组合框会抛"值无效"异常。
+            foreach (var task in _tcpTasks)
+            {
+                if (task == null)
+                {
+                    continue;
+                }
+
+                var mode = (task.PrintMode ?? string.Empty).Trim();
+                if (string.Equals(mode, "RAW", StringComparison.OrdinalIgnoreCase))
+                {
+                    task.PrintMode = "RAW";
+                }
+                else if (string.Equals(mode, "XPS", StringComparison.OrdinalIgnoreCase))
+                {
+                    task.PrintMode = "XPS";
+                }
+                else
+                {
+                    // 空值 / "auto" / 任何未知值一律回落到自动
+                    task.PrintMode = "\u81ea\u52a8";
+                }
+            }
         }
 
         private void ExecuteWithAutoSaveSuspended(Action action)
@@ -2745,6 +2831,24 @@ namespace IppServer.Host.Ui
                 }
 
                 var driverName = GetDriverName(printerName);
+
+                // 强信号 1：打印处理器不是 winprint —— 厂商私有处理器（如 HP1020PrintProc）几乎等于主机型
+                var printProcessor = GetPrinterField(printerName, "PrintProcessor");
+                if (!string.IsNullOrEmpty(printProcessor)
+                    && !string.Equals(printProcessor.Trim(), "winprint", StringComparison.OrdinalIgnoreCase))
+                {
+                    warningMessage = $"打印机 \"{printerName}\" 是主机型(GDI)打印机。\r\n判定依据：打印处理器为 {printProcessor}（非 winprint，厂商私有）。";
+                    return true;
+                }
+
+                // 强信号 2：支持的数据类型里没有 RAW
+                var datatype = GetPrinterField(printerName, "Datatype");
+                if (!string.IsNullOrEmpty(datatype)
+                    && datatype.IndexOf("RAW", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    warningMessage = $"打印机 \"{printerName}\" 是主机型(GDI)打印机。\r\n判定依据：支持的数据类型不含 RAW（{datatype}）。";
+                    return true;
+                }
                 var evidence = FindKeywordEvidence(printerName, driverName);
                 if (string.IsNullOrEmpty(evidence))
                 {
@@ -2771,6 +2875,31 @@ namespace IppServer.Host.Ui
                 {
                     _acknowledgedPrinters.Add(printerName);
                 }
+            }
+
+            /// <summary>读取 Win32_Printer 的指定字段（PrintProcessor / Datatype / PortName 等）</summary>
+            private string GetPrinterField(string printerName, string field)
+            {
+                try
+                {
+                    using var searcher = new ManagementObjectSearcher(
+                        "SELECT Name, " + field + " FROM Win32_Printer");
+                    using var collection = searcher.Get();
+                    foreach (ManagementObject printer in collection)
+                    {
+                        var name = printer["Name"]?.ToString();
+                        if (string.Equals(name, printerName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return printer[field]?.ToString() ?? string.Empty;
+                        }
+                    }
+                }
+                catch
+                {
+                    // 读取失败按未知处理
+                }
+
+                return string.Empty;
             }
 
             private string GetDriverName(string printerName)
@@ -3161,30 +3290,78 @@ namespace IppServer.Host.Ui
             Close();
         }
 
+        /// <summary>
+        /// 更新开机自启动。
+        ///
+        /// 为什么用计划任务而不是注册表 Run 键：
+        ///   本程序清单要求 requireAdministrator，而 Run 键是"普通权限启动"，
+        ///   登录时会弹 UAC；无人值守的服务器上没人点确认，程序就根本不会启动。
+        ///   计划任务用「登录时触发 + 最高权限」，登录后直接以管理员权限运行、不弹 UAC，
+        ///   且运行在当前用户会话中，托盘图标和界面都正常显示。
+        /// </summary>
         private void UpdateAutoRunRegistration(bool enabled)
         {
             try
             {
-                using var key = Registry.CurrentUser.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", writable: true)
-                                ?? Registry.CurrentUser.CreateSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run");
-                if (key == null)
+                // 先清理旧版本写入的 Run 键，避免与新机制重复启动
+                try
                 {
-                    return;
+                    using var runKey = Registry.CurrentUser.OpenSubKey(
+                        @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", writable: true);
+                    if (runKey != null)
+                    {
+                        runKey.DeleteValue(AutoRunRegistryValue, false);
+                    }
+                }
+                catch
+                {
+                    // 旧键清理失败不影响新机制
                 }
 
                 if (enabled)
                 {
-                    var exePath = $"\"{Application.ExecutablePath}\" --autorun";
-                    key.SetValue(AutoRunRegistryValue, exePath);
+                    var command = $"/create /tn \"{AutoRunTaskName}\" /tr \"\\\"{Application.ExecutablePath}\\\" --autorun\" /sc onlogon /rl highest /f";
+                    AppendLog(RunSchtasks(command)
+                        ? "已设置开机自启动（计划任务，最高权限，登录后自动运行，不弹 UAC）"
+                        : "设置开机自启动失败：请确认程序以管理员身份运行");
                 }
                 else
                 {
-                    key.DeleteValue(AutoRunRegistryValue, false);
+                    AppendLog(RunSchtasks($"/delete /tn \"{AutoRunTaskName}\" /f")
+                        ? "已取消开机自启动"
+                        : "取消开机自启动失败（任务可能本就不存在）");
                 }
             }
             catch (Exception ex)
             {
                 AppendLog($"更新自启动设置失败：{ex.Message}");
+            }
+        }
+
+        private static bool RunSchtasks(string arguments)
+        {
+            try
+            {
+                var startInfo = new System.Diagnostics.ProcessStartInfo("schtasks.exe", arguments)
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+
+                using var process = System.Diagnostics.Process.Start(startInfo);
+                if (process == null)
+                {
+                    return false;
+                }
+
+                process.WaitForExit(15000);
+                return process.HasExited && process.ExitCode == 0;
+            }
+            catch
+            {
+                return false;
             }
         }
 
@@ -3217,24 +3394,74 @@ namespace IppServer.Host.Ui
         /// <summary>
         /// 更新TCP打印机防火墙规则（使用单条规则管理所有TCP端口）
         /// </summary>
+        private volatile int[] _pendingFirewallPorts;
+        private int _firewallWorkerRunning;
+
+        /// <summary>
+        /// 更新 TCP 防火墙规则。
+        ///
+        /// 注意：netsh 每次调用都要几百毫秒，**绝不能放在 UI 线程同步执行**。
+        /// 原实现是同步调用，而它在表格改端口/改打印机/增删行等 9 处被触发，
+        /// 所以用户会感觉界面明显卡顿。
+        /// 现在改为：先在调用线程快照端口，再交给后台合并执行（300ms 合并窗口）。
+        /// </summary>
         private void UpdateTcpFirewallRules()
+        {
+            int[] ports;
+            try
+            {
+                ports = _tcpTasks == null
+                    ? new int[0]
+                    : _tcpTasks.Where(t => t != null && !string.IsNullOrWhiteSpace(t.PrinterName) && t.Port > 0)
+                               .Select(t => t.Port).Distinct().ToArray();
+            }
+            catch
+            {
+                return;
+            }
+
+            _pendingFirewallPorts = ports;
+
+            if (Interlocked.Exchange(ref _firewallWorkerRunning, 1) == 1)
+            {
+                return;   // 已有后台任务在跑，它结束前会再取最新值
+            }
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    while (true)
+                    {
+                        var latest = _pendingFirewallPorts;
+                        _pendingFirewallPorts = null;
+
+                        if (latest == null)
+                        {
+                            break;
+                        }
+
+                        ApplyTcpFirewallRules(latest);
+                        await Task.Delay(300).ConfigureAwait(false);
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _firewallWorkerRunning, 0);
+                }
+            });
+        }
+
+        private void ApplyTcpFirewallRules(int[] ports)
         {
             try
             {
-                if (_tcpTasks == null || _tcpTasks.Count == 0)
+                if (ports == null || ports.Length == 0)
                 {
-                    // 如果没有TCP任务，删除TCP防火墙规则
                     FirewallManager.RemoveTcpFirewallRule(AppendLog);
                     return;
                 }
 
-                // 获取所有TCP任务的端口列表（只包含已配置打印机的任务）
-                IEnumerable<int> ports = _tcpTasks
-                    .Where(t => !string.IsNullOrWhiteSpace(t.PrinterName) && t.Port > 0)
-                    .Select(t => t.Port)
-                    .Distinct();
-
-                // 更新防火墙规则（单条规则包含所有端口）
                 FirewallManager.UpdateTcpFirewallRule(ports, AppendLog);
             }
             catch (Exception ex)
@@ -3242,11 +3469,6 @@ namespace IppServer.Host.Ui
                 AppendLog($"更新TCP防火墙规则时发生错误：{ex.Message}");
             }
         }
-
-        /// <summary>
-        /// 确保指定端口的防火墙规则已添加，如果端口改变则删除旧规则
-        /// </summary>
-        /// <param name="currentPort">当前端口号</param>
         /// <param name="oldPort">旧端口号（如果为null或与当前端口相同则忽略）</param>
         private void EnsureFirewallRuleForPort(int currentPort, int? oldPort = null)
         {

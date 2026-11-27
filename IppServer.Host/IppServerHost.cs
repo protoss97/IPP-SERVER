@@ -3362,6 +3362,32 @@ namespace IppServer.Host
             }
         }
 
+        /// <summary>
+        /// 仅存入日志列表（供 WebUI 显示），不回调 _logCallback。
+        /// 用于 MainForm 把 UI 日志同步到 WebUI：若走 Log() 会被回调回 AppendLog，造成日志重复。
+        /// </summary>
+        public void AddLogOnly(string message)
+        {
+            if (string.IsNullOrEmpty(message))
+            {
+                return;
+            }
+
+            lock (_logsLock)
+            {
+                _logs.Add(new LogEntry
+                {
+                    Timestamp = DateTime.Now,
+                    Message = message
+                });
+
+                if (_logs.Count > MaxLogEntries)
+                {
+                    _logs.RemoveRange(0, _logs.Count - MaxLogEntries);
+                }
+            }
+        }
+
         public void Log(string message)
         {
             // 先存储日志用于WEB界面显示
