@@ -27,7 +27,7 @@ namespace IppServer.Host
         private const int CompletedJobRetentionSeconds = 3600; // 1 hour
         private const long MaxReplayJobSizeBytes = 50L * 1024 * 1024; // 50 MB
         private const int MaxJobsPerQueue = 200;
-        private const int ProcessingStateHoldMilliseconds = 10000;
+        private const int ProcessingStateHoldMilliseconds = 0;   // 不再人为保持 processing：写完队列即置 completed，客户端下一次轮询就能清掉作业
         
         private readonly HttpListener _listener = new HttpListener();
         private ServerConfig _config; // 改为可变，支持热更新
@@ -1866,6 +1866,14 @@ namespace IppServer.Host
                         int.TryParse(trimmedUri.Substring(lastSlash + 1), out jobId);
                     }
                 }
+            }
+
+            if (jobId <= 0)
+            {
+                // 诊断：把客户端实际发来的关键属性记下来（Windows inetpp 的取消请求格式与标准不同）
+                Log($"[{clientIp}] Cancel-Job 无法确定作业：job-id=\'{ExtractAttributeValue(ippRequest, "job-id")}\' job-uri=\'{ExtractAttributeValue(ippRequest, "job-uri")}\' printer-uri=\'{ExtractAttributeValue(ippRequest, "printer-uri")}\'");
+                await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0405).ConfigureAwait(false); // client-error-not-found
+                return;
             }
 
             var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
