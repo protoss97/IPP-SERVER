@@ -38,7 +38,8 @@ namespace IppServer.Host.Ipp
             {
                 // job-attributes-tag (0x05) - 可选，这里不包含
                 // 只返回 operation-attributes 中的 job-id
-                WriteIntAttribute(stream, 0x21, "job-id", jobId);
+                // 注意：job-id 必须写在 job-attributes 组(0x02)之内，
+                // 写在组标签之前会落进 operation 组，严格客户端（Windows inetpp）可能解析出错。
             });
         }
 
@@ -46,8 +47,6 @@ namespace IppServer.Host.Ipp
         {
             return CreateBaseResponse(requestId, version, 0x0000, "utf-8", "en-us", stream =>
             {
-                // Print-Job 响应应该在 operation-attributes 中包含 job-id
-                WriteIntAttribute(stream, 0x21, "job-id", jobId);
                 
                 // job-attributes-tag (0x02) - 作业属性
                 // 注意：根据 CUPS 的实现，job-id 也在 job-attributes 中（虽然 IPP 规范说应该在 operation-attributes 中）
@@ -847,10 +846,6 @@ namespace IppServer.Host.Ipp
                 WriteStringAttribute(stream, 0x48, "attributes-natural-language", language ?? "en-us");
                 
                 // status-message (optional but Windows may expect it)
-                if (statusCode == 0x0000)
-                {
-                    WriteStringAttribute(stream, 0x42, "status-message", "successful-ok");
-                }
 
                 writeBody?.Invoke(stream);
 
