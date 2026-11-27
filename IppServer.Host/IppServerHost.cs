@@ -23,7 +23,7 @@ namespace IppServer.Host
     {
         private const int MaxJobSizeBytes = 200 * 1024 * 1024; // 200 MB
         private static readonly TimeSpan PrintJobTimeout = TimeSpan.FromMinutes(3);
-        private const int CompletedJobVisibleSeconds = 30;
+        private const int CompletedJobVisibleSeconds = 300;   // 保留 5 分钟：客户端轮询间隔较大，删太快会导致它看不到终止状态而卡住
         private const int CompletedJobRetentionSeconds = 3600; // 1 hour
         private const long MaxReplayJobSizeBytes = 50L * 1024 * 1024; // 50 MB
         private const int MaxJobsPerQueue = 200;
@@ -1351,7 +1351,11 @@ namespace IppServer.Host
                 
                 // Print-Job 响应返回 processing (5) 状态，符合 IPP 规范
                 // 客户端会通过 Get-Jobs 或 Get-Job-Attributes 查询状态，看到从 processing -> completed 的转换
-                var payload = IppResponseWriter.CreatePrintJobResponse(ippRequest.RequestId, ippRequest.Version, jobId, 5, printerUri, jobName, "job-printing");
+                // 返回 completed(9) 而不是 processing(5)：
+                // 客户端端口监视器是 Windows 的 Internet Port(inetpp)，它把 Print-Job 响应
+                // 当作作业的最终结果；返回 processing 会让它一直等待"后续完成通知"，
+                // 表现为作业卡在"已打印"且不从队列消失（实测反复出现）。
+                var payload = IppResponseWriter.CreatePrintJobResponse(ippRequest.RequestId, ippRequest.Version, jobId, 9, printerUri, jobName, "job-completed-successfully");
                 response.StatusCode = (int)HttpStatusCode.OK;
                 response.ContentType = "application/ipp";
                 response.ContentLength64 = payload.Length;
