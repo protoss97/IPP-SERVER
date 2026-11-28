@@ -499,9 +499,7 @@ namespace IppServer.Host.Ipp
                 if (shouldInclude("printer-resolution-supported") || requestedAttributes == null)
                 {
                     // 默认分辨率：300x300 dpi
-                    WriteIntAttribute(stream, 0x33, "printer-resolution-supported", 300); // x
-                    WriteIntAttribute(stream, 0x33, null, 300); // y
-                    WriteIntAttribute(stream, 0x23, null, 3); // dpi (enum)
+                    WriteResolutionAttribute(stream, "printer-resolution-supported", 300, 300);
                 }
 
                 if (shouldInclude("print-color-mode-supported") || requestedAttributes == null)
@@ -564,8 +562,7 @@ namespace IppServer.Host.Ipp
 
                 if (shouldInclude("copies-supported"))
                 {
-                    WriteIntAttribute(stream, 0x21, "copies-supported", 1);
-                    WriteIntAttribute(stream, 0x21, null, 999);
+                    WriteRangeAttribute(stream, "copies-supported", 1, 999);
                 }
 
                 // 介质来源
@@ -668,9 +665,7 @@ namespace IppServer.Host.Ipp
                 // 分辨率默认值
                 if (shouldInclude("printer-resolution-default"))
                 {
-                    WriteIntAttribute(stream, 0x33, "printer-resolution-default", 300); // x
-                    WriteIntAttribute(stream, 0x33, null, 300); // y
-                    WriteIntAttribute(stream, 0x23, null, 3); // dpi (enum)
+                    WriteResolutionAttribute(stream, "printer-resolution-default", 300, 300);
                 }
 
                 // PDF 相关
@@ -685,36 +680,9 @@ namespace IppServer.Host.Ipp
                     WriteBooleanAttribute(stream, null, true);
                 }
 
-                // PWG Raster 相关（简化实现）
-                if (shouldInclude("pwg-raster-document-sheet-back"))
-                {
-                    WriteStringAttribute(stream, 0x44, "pwg-raster-document-sheet-back", "normal");
-                }
-
-                if (shouldInclude("pclm-raster-back-side"))
-                {
-                    WriteStringAttribute(stream, 0x44, "pclm-raster-back-side", "normal");
-                }
-
-                if (shouldInclude("pwg-raster-document-resolution-supported"))
-                {
-                    WriteIntAttribute(stream, 0x33, "pwg-raster-document-resolution-supported", 300);
-                    WriteIntAttribute(stream, 0x33, null, 300);
-                    WriteIntAttribute(stream, 0x23, null, 3);
-                }
-
-                if (shouldInclude("pwg-raster-document-type-supported"))
-                {
-                    WriteStringAttribute(stream, 0x44, "pwg-raster-document-type-supported", "black_1");
-                    WriteStringAttribute(stream, 0x44, null, "sgray_8");
-                    WriteStringAttribute(stream, 0x44, null, "srgb_8");
-                }
-
                 if (shouldInclude("pclm-source-resolution-supported"))
                 {
-                    WriteIntAttribute(stream, 0x33, "pclm-source-resolution-supported", 300);
-                    WriteIntAttribute(stream, 0x33, null, 300);
-                    WriteIntAttribute(stream, 0x23, null, 3);
+                    WriteResolutionAttribute(stream, "pclm-source-resolution-supported", 300, 300);
                 }
 
                 // 打印缩放
@@ -885,6 +853,53 @@ namespace IppServer.Host.Ipp
             stream.WriteByte((byte)(valueBytes.Length >> 8));
             stream.WriteByte((byte)(valueBytes.Length & 0xFF));
             stream.Write(valueBytes, 0, valueBytes.Length);
+        }
+
+        /// <summary>resolution 属性（tag 0x32）：值 9 字节 = xres(4) + yres(4) + 单位(1)</summary>
+        private static void WriteResolutionAttribute(Stream stream, string name, int xdpi, int ydpi, byte units = 3)
+        {
+            var nameBytes = string.IsNullOrEmpty(name) ? null : Encoding.ASCII.GetBytes(name);
+            stream.WriteByte(0x32);
+            var nameLength = nameBytes?.Length ?? 0;
+            stream.WriteByte((byte)(nameLength >> 8));
+            stream.WriteByte((byte)(nameLength & 0xFF));
+            if (nameLength > 0)
+            {
+                stream.Write(nameBytes, 0, nameLength);
+            }
+
+            stream.WriteByte(0x00);
+            stream.WriteByte(0x09);
+            WriteInt32Raw(stream, xdpi);
+            WriteInt32Raw(stream, ydpi);
+            stream.WriteByte(units);
+        }
+
+        /// <summary>rangeOfInteger 属性（tag 0x33）：值 8 字节 = 下界(4) + 上界(4)</summary>
+        private static void WriteRangeAttribute(Stream stream, string name, int lower, int upper)
+        {
+            var nameBytes = string.IsNullOrEmpty(name) ? null : Encoding.ASCII.GetBytes(name);
+            stream.WriteByte(0x33);
+            var nameLength = nameBytes?.Length ?? 0;
+            stream.WriteByte((byte)(nameLength >> 8));
+            stream.WriteByte((byte)(nameLength & 0xFF));
+            if (nameLength > 0)
+            {
+                stream.Write(nameBytes, 0, nameLength);
+            }
+
+            stream.WriteByte(0x00);
+            stream.WriteByte(0x08);
+            WriteInt32Raw(stream, lower);
+            WriteInt32Raw(stream, upper);
+        }
+
+        private static void WriteInt32Raw(Stream stream, int value)
+        {
+            stream.WriteByte((byte)((value >> 24) & 0xFF));
+            stream.WriteByte((byte)((value >> 16) & 0xFF));
+            stream.WriteByte((byte)((value >> 8) & 0xFF));
+            stream.WriteByte((byte)(value & 0xFF));
         }
 
         private static void WriteIntAttribute(Stream stream, byte tag, string name, int value)

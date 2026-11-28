@@ -1848,6 +1848,20 @@ namespace IppServer.Host
                 var startTime = DateTime.Now;
                 
                 Log($"[{clientIp}] 收到文档数据：队列 '{queueName}' -> 打印机 '{printerName}'，大小：{fileSizeStr}");
+
+                var sendPayloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
+                Log($"[{clientIp}]   载荷识别：{sendPayloadInfo.ToLogLine()}");
+                if (sendPayloadInfo.Kind == "PWG Raster")
+                {
+                    try
+                    {
+                        var dumpPath = System.IO.Path.Combine(
+                            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "IppServer", "logs", "pwg-sample.bin");
+                        System.IO.File.WriteAllBytes(dumpPath, ippRequest.DocumentData);
+                        Log($"[{clientIp}]   PWG 数据已保存：{dumpPath}（{ippRequest.DocumentData.Length} 字节）");
+                    }
+                    catch { }
+                }
                 
                 var docName = $"IPP Job {queueName} {DateTime.Now:yyyyMMddHHmmss}";
                 
@@ -1867,6 +1881,11 @@ namespace IppServer.Host
                     {
                         var pages = Printing.PdfRenderer.PrintPdf(ippRequest.DocumentData, printerName, docName, 300);
                         Log($"[{clientIp}] PDF 服务端渲染完成（Send-Document）：{pages} 页 → 已提交打印机");
+                    }
+                    else if (IsPwgRasterPayload(ippRequest.DocumentData))
+                    {
+                        var pages = Printing.PwgRasterRenderer.PrintPwg(ippRequest.DocumentData, printerName, docName);
+                        Log($"[{clientIp}] PWG Raster 解码打印完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
                     else
                     {
@@ -2809,8 +2828,14 @@ namespace IppServer.Host
                         if (IsPdfPayload(documentData))
                         {
                             var pages = Printing.PdfRenderer.PrintPdf(documentData, printerName, docName, 300);
-                            spoolerJobId = 0;   // 走渲染路径，没有独立的 spooler 作业号可轮询
+                            spoolerJobId = 0;
                             Log($"[{clientIp}] PDF 服务端渲染完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
+                        }
+                        else if (IsPwgRasterPayload(documentData))
+                        {
+                            var pages = Printing.PwgRasterRenderer.PrintPwg(documentData, printerName, docName);
+                            spoolerJobId = 0;
+                            Log($"[{clientIp}] PWG Raster 解码打印完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
                         }
                         else
                         {
@@ -2983,6 +3008,37 @@ namespace IppServer.Host
             return parts.Count == 0 ? "打印机状态异常" : string.Join("；", parts);
         }
 
+
+        /// <summary>把数据前 N 字节转成可读文本（控制字符转义），用于诊断</summary>
+        private static string DescribeBytes(byte[] data, int count)
+        {
+            if (data == null || data.Length == 0)
+            {
+                return "(空)";
+            }
+
+            var sb = new System.Text.StringBuilder();
+            var limit = Math.Min(count, data.Length);
+            for (var i = 0; i < limit; i++)
+            {
+                var b = data[i];
+                if (b == 0x0A) sb.Append("\\n");
+                else if (b == 0x0D) sb.Append("\\r");
+                else if (b == 0x0C) sb.Append("\\f");
+                else if (b >= 0x20 && b < 0x7F) sb.Append((char)b);
+                else sb.Append("." + b.ToString("X2"));
+            }
+
+            return sb.ToString();
+        }
+
+        /// <summary>载荷是否为 PWG Raster（同步字 RaS2 / 2SaR）——CUPS 无驱动驱动默认发这个</summary>
+        private static bool IsPwgRasterPayload(byte[] data)
+        {
+            return data != null && data.Length >= 4
+                   && ((data[0] == 0x52 && data[1] == 0x61 && data[2] == 0x53 && data[3] == 0x32)
+                       || (data[0] == 0x32 && data[1] == 0x53 && data[2] == 0x61 && data[3] == 0x52));
+        }
 
         /// <summary>载荷是否为 PDF 原文（魔术字节 %PDF）——是则走服务端渲染</summary>
         private static bool IsPdfPayload(byte[] data)
