@@ -1283,7 +1283,7 @@ namespace IppServer.Host
             Log($"  客户端IP：{clientIp}/客户端用户{userName}");
             Log($"  文档名：{jobName ?? "(未指定)"}");
             Log($"  文件大小：{fileSizeStr} ({fileSize:N0} 字节)");
-            Log($"  文档格式：{docFormat}");
+            Log($"  源文档：{docFormat}（客户端声明或按文件名推断；实际传输格式见下方载荷识别）");
             var payloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
             Log($"  载荷识别：{payloadInfo.ToLogLine()}");
             if (payloadInfo.NeedsRendering)
@@ -2776,6 +2776,12 @@ namespace IppServer.Host
                             stateUpdated = true;
                         }
                     }
+                    if (job.JobState == 9)
+                    {
+                        // 在真正完成的那一刻记录，而不是等保留期结束（之前日志晚了 120 秒，极易误判）
+                        Log($"[{clientIp}] 打印完成：job-id={job.JobId}, 写入耗时={duration:F2} 秒");
+                    }
+
                     if (stateUpdated)
                     {
                         PersistJobHistory();
@@ -2793,8 +2799,8 @@ namespace IppServer.Host
                         PersistJobHistory();
                     }
 
-                    Log($"[{clientIp}] 作业结束：job-id={job.JobId}, 打印机={printerName}, 实际写入耗时={duration:F2} 秒"
-                        + $"（状态在 {ProcessingStateHoldMilliseconds / 1000} 秒后置为完成，作业保留 {CompletedJobVisibleSeconds} 秒后移除）");
+                    Log($"[{clientIp}] 作业已从列表移除：job-id={job.JobId}, 打印机={printerName}"
+                        + $"（保留 {CompletedJobVisibleSeconds} 秒供客户端查询后清理）");
                 }
                 catch (OperationCanceledException)
                 {
