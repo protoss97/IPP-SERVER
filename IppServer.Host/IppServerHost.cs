@@ -2740,29 +2740,53 @@ namespace IppServer.Host
                 try
                 {
                     var printStartTime = DateTime.Now;
+                    int spoolerJobId = 0;
                     try
                     {
-                        WindowsPrinterDispatcher.SendToPrinter(printerName, documentData, docName, timeoutCts.Token);
+                        spoolerJobId = WindowsPrinterDispatcher.SendToPrinter(printerName, documentData, docName, timeoutCts.Token);
                     }
                     finally
                     {
                         // 队列锁只保护"写入 spooler"这一段。
-                        // 若等作业保留窗口结束才释放，队列会被锁住整个窗口，
-                        // 后续作业全部阻塞（实测第二个作业卡在暂停状态无法打印）。
+                        // 若等作业保留窗口结束才释放，队列会被锁住整个窗口，后续作业全部阻塞。
                         if (releaseLock)
                         {
                             releaseLock = false;
                             try { queueLock?.Release(); } catch { }
                         }
                     }
-                    var duration = (DateTime.Now - printStartTime).TotalSeconds;
+                    var writeDuration = (DateTime.Now - printStartTime).TotalSeconds;
 
-                    try
+                    // 轮询 spooler 中该作业的真实状态。
+                    // 写进队列 ≠ 打印完成：缺纸、卡纸、脱机都必须反映到 job-state，
+                    // 否则客户端会在打印机根本没出纸的情况下看到"已完成"。
+                    var finished = false;
+                    string problem = null;
+                    var pollDeadline = DateTime.UtcNow.AddSeconds(90);
+                    while (DateTime.UtcNow < pollDeadline && !timeoutCts.IsCancellationRequested)
                     {
-                        await Task.Delay(ProcessingStateHoldMilliseconds, timeoutCts.Token).ConfigureAwait(false);
-                    }
-                    catch (TaskCanceledException)
-                    {
+                        var spoolerState = WindowsPrinterDispatcher.QueryJobState(printerName, spoolerJobId);
+
+                        if (spoolerState == null)
+                        {
+                            // 作业已从队列消失：通常是打印完并被清理
+                            finished = true;
+                            break;
+                        }
+
+                        if (spoolerState.IsFinished)
+                        {
+                            finished = true;
+                            break;
+                        }
+
+                        if (spoolerState.HasProblem)
+                        {
+                            problem = DescribeSpoolerProblem(spoolerState);
+                            break;
+                        }
+
+                        await Task.Delay(500).ConfigureAwait(false);
                     }
 
                     var stateUpdated = false;
@@ -2770,16 +2794,33 @@ namespace IppServer.Host
                     {
                         if (job.JobState == 5)
                         {
-                            job.JobState = 9;
+                            if (problem != null)
+                            {
+                                job.JobState = 6;   // processing-stopped：需要人工干预
+                                job.ErrorMessage = problem;
+                            }
+                            else
+                            {
+                                job.JobState = 9;   // completed
+                            }
+
                             job.CompletedTime = DateTime.Now;
                             job.ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds);
                             stateUpdated = true;
                         }
                     }
-                    if (job.JobState == 9)
+
+                    if (problem != null)
                     {
-                        // 在真正完成的那一刻记录，而不是等保留期结束（之前日志晚了 120 秒，极易误判）
-                        Log($"[{clientIp}] 打印完成：job-id={job.JobId}, 写入耗时={duration:F2} 秒");
+                        Log($"[{clientIp}] 打印异常：job-id={job.JobId}, {problem}");
+                    }
+                    else if (finished)
+                    {
+                        Log($"[{clientIp}] 打印完成：job-id={job.JobId}, 写入耗时={writeDuration:F2} 秒");
+                    }
+                    else
+                    {
+                        Log($"[{clientIp}] 打印状态未知（轮询 90 秒超时）：job-id={job.JobId}, 队列作业号={spoolerJobId}");
                     }
 
                     if (stateUpdated)
@@ -2839,6 +2880,21 @@ namespace IppServer.Host
                 }
             });
         }
+
+        /// <summary>把 spooler 的状态位翻译成可读原因</summary>
+        private static string DescribeSpoolerProblem(WindowsPrinterDispatcher.SpoolerJobState state)
+        {
+            var parts = new List<string>();
+            if ((state.Status & WindowsPrinterDispatcher.JobStatusPaperOut) != 0) parts.Add("缺纸");
+            if ((state.Status & WindowsPrinterDispatcher.JobStatusOffline) != 0) parts.Add("打印机脱机");
+            if ((state.Status & WindowsPrinterDispatcher.JobStatusError) != 0) parts.Add("打印机错误");
+            if ((state.Status & WindowsPrinterDispatcher.JobStatusBlockedDevQ) != 0) parts.Add("打印队列被阻塞");
+            if ((state.Status & WindowsPrinterDispatcher.JobStatusUserIntervention) != 0) parts.Add("需要人工干预");
+            if (!string.IsNullOrWhiteSpace(state.StatusText)) parts.Add(state.StatusText.Trim());
+
+            return parts.Count == 0 ? "未知打印错误" : string.Join("；", parts);
+        }
+
 
         private string BuildPrinterUri(string queueName)
         {
