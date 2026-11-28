@@ -1711,9 +1711,37 @@ namespace IppServer.Host
 
         private async Task HandleCreateJobAsync(HttpListenerResponse response, IppRequest ippRequest, string printerName, string queueName)
         {
-            // Create-Job 返回 job-id，Windows 可能使用此方式提交打印任务
-            // 简化实现：直接返回成功，job-id = 1
-            var payload = IppResponseWriter.CreateCreateJobResponse(ippRequest.RequestId, ippRequest.Version, 1);
+            var jobName = ExtractAttributeValue(ippRequest, "job-name") ?? "(未指定)";
+            var userName = ExtractAttributeValue(ippRequest, "requesting-user-name") ?? "未知用户";
+            var jobId = System.Threading.Interlocked.Increment(ref _nextJobId);
+            var printerUriForJob = BuildPrinterUri(queueName);
+
+            var job = new CompletedJob
+            {
+                JobId = jobId,
+                JobState = 3,   // pending：等待 Send-Document
+                JobUri = printerUriForJob.TrimEnd('/') + "/" + jobId,
+                JobName = jobName,
+                UserName = userName,
+                QueueName = queueName,
+                PrinterName = printerName,
+                CreatedTime = DateTime.Now,
+                CompletedTime = DateTime.MaxValue,
+                ErrorMessage = string.Empty
+            };
+
+            var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+            lock (jobList)
+            {
+                jobList.Add(job);
+                CleanupCompletedJobs(jobList, DateTime.Now);
+            }
+
+            _jobIdToQueue[jobId] = queueName;
+            PersistJobHistory();
+            Log($"Create-Job：已创建 job-id={jobId}（队列 '{queueName}'，作业名 '{jobName}'），等待文档");
+
+            var payload = IppResponseWriter.CreateCreateJobResponse(ippRequest.RequestId, ippRequest.Version, jobId, printerUriForJob);
             response.StatusCode = (int)HttpStatusCode.OK;
             response.ContentType = "application/ipp";
             response.ContentLength64 = payload.Length;
@@ -1847,6 +1875,29 @@ namespace IppServer.Host
                     var duration = (DateTime.Now - startTime).TotalSeconds;
                     
                     Log($"[{clientIp}] 文档发送成功：打印机 '{printerName}'，耗时：{duration:F2} 秒");
+
+                    // Send-Document 完成 = 作业完成：更新状态，客户端轮询即可看到结束
+                    var sendJobIdStr = ExtractAttributeValue(ippRequest, "job-id");
+                    int sendJobId = -1;
+                    if (!string.IsNullOrEmpty(sendJobIdStr))
+                    {
+                        int.TryParse(sendJobIdStr, out sendJobId);
+                    }
+
+                    if (sendJobId > 0)
+                    {
+                        var sentJobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                        lock (sentJobList)
+                        {
+                            var sentJob = sentJobList.FirstOrDefault(j => j.JobId == sendJobId);
+                            if (sentJob != null)
+                            {
+                                sentJob.JobState = 9;
+                                sentJob.CompletedTime = DateTime.Now;
+                            }
+                        }
+                        PersistJobHistory();
+                    }
                 }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested)
                 {

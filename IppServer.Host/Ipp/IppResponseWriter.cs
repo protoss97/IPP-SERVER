@@ -32,14 +32,22 @@ namespace IppServer.Host.Ipp
             });
         }
 
-        public static byte[] CreateCreateJobResponse(int requestId, ushort version, int jobId)
+        public static byte[] CreateCreateJobResponse(int requestId, ushort version, int jobId, string printerUri = null)
         {
             return CreateBaseResponse(requestId, version, 0x0000, "utf-8", "en-us", stream =>
             {
-                // job-attributes-tag (0x05) - 可选，这里不包含
-                // 只返回 operation-attributes 中的 job-id
-                // 注意：job-id 必须写在 job-attributes 组(0x02)之内，
-                // 写在组标签之前会落进 operation 组，严格客户端（Windows inetpp）可能解析出错。
+                // job-attributes-tag (0x02)：Create-Job 必须返回 job-uri 和 job-id，
+                // 否则 CUPS 拿不到作业号，无法继续 Send-Document（原实现什么都没写）。
+                stream.WriteByte(0x02);
+
+                if (!string.IsNullOrEmpty(printerUri))
+                {
+                    WriteStringAttribute(stream, 0x45, "job-uri", printerUri.TrimEnd('/') + "/" + jobId);
+                }
+
+                WriteIntAttribute(stream, 0x21, "job-id", jobId);
+                WriteIntAttribute(stream, 0x23, "job-state", 3);   // pending
+                WriteStringAttribute(stream, 0x44, "job-state-reasons", "job-incoming");
             });
         }
 
