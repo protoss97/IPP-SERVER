@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -8,340 +9,699 @@ using System.Threading;
 namespace IppServer.Host.Discovery
 {
     /// <summary>
-    /// 原生mDNS协议发布器
-    /// 使用UDP多播发送mDNS服务公告
+    /// 内置 mDNS（组播 DNS）响应器 —— 不依赖 Bonjour / dns-sd.exe。
+    ///
+    /// 为什么需要它：
+    ///   服务器是动态 IP 时，客户端如果能用 "计算机名.local" 连接 IPP，
+    ///   就再也不用因为 IP 变化而重新添加打印机。
+    ///   而 "计算机名.local" 的解析必须有人回答 —— 本项目自己回答。
+    ///
+    /// 与旧实现的区别（旧实现为什么不可用）：
+    ///   1. 旧实现只发送公告、**没有接收循环**，客户端查询时无人应答；
+    ///   2. 旧实现用 BitConverter 写 16/32 位整数（小端），而 DNS 报文要求**大端**，
+    ///      发出去的记录是字节序颠倒的；
+    ///   3. 旧实现没有 A 记录，所以 hostname.local 根本解析不到 IP。
+    ///
+    /// 本实现提供：
+    ///   - _ipp._tcp.local 的 PTR 记录
+    ///   - 实例名的 SRV（端口 631）与 TXT（rp/ty/pdl/adminurl/UUID）
+    ///   - 本机所有 IPv4 地址的 A 记录（hostname.local）
+    ///   - 启动/定期公告、退出时发送 goodbye（TTL=0）
+    ///   - **响应客户端查询**（这是让 .local 解析可用的关键）
     /// </summary>
     internal sealed class NativeMdnsPublisher : IDisposable
     {
         private const int MdnsPort = 5353;
+        private const int PtrTtl = 4500;
+        private const int HostTtl = 120;
+
         private static readonly IPAddress MdnsMulticastAddress = IPAddress.Parse("224.0.0.251");
         private static readonly IPEndPoint MdnsEndpoint = new IPEndPoint(MdnsMulticastAddress, MdnsPort);
-        
-        private UdpClient _udpClient;
-        private Timer _announceTimer;
-        private bool _isDisposed;
-        private readonly string _serviceName;
-        private readonly string _fullServiceName;
+
+        private const ushort TypeA = 1;
+        private const ushort TypePtr = 12;
+        private const ushort TypeTxt = 16;
+        private const ushort TypeSrv = 33;
+        private const ushort TypeAny = 255;
+        private const ushort ClassIn = 1;
+
+        private readonly string _instanceName;      // 例如 "HP1018"
+        private readonly string _serviceType;       // _ipp._tcp.local
+        private readonly string _hostName;          // win-pc.local
+        private readonly string _queueName;
+        private readonly string _printerName;
         private readonly int _port;
         private readonly string _txtRecord;
+        private readonly Action<string> _log;
 
-        public NativeMdnsPublisher(string serviceName, string printerName, string queueName, int port, string txtRecord = null)
+        private UdpClient _udp;
+        private Thread _receiveThread;
+        private Timer _announceTimer;
+        private volatile bool _running;
+        private bool _disposed;
+
+        public NativeMdnsPublisher(
+            string serviceName,
+            string printerName,
+            string queueName,
+            int port,
+            string txtRecord = null,
+            Action<string> log = null)
         {
-            _serviceName = serviceName;
-            _fullServiceName = $"{serviceName}._ipp._tcp.local";
-            _port = port;
-            
-            // 如果提供了完整的TXT记录，使用它；否则使用简化的格式
-            _txtRecord = !string.IsNullOrEmpty(txtRecord) 
-                ? txtRecord 
-                : $"rp=printers/{queueName} ty={printerName}";
+            _instanceName = SanitizeLabel(string.IsNullOrWhiteSpace(serviceName) ? "IPP-Printer" : serviceName);
+            _serviceType = "_ipp._tcp.local";
+            _hostName = SanitizeLabel(GetLocalHostName()) + ".local";
+            _queueName = queueName ?? string.Empty;
+            _printerName = printerName ?? string.Empty;
+            _port = port <= 0 ? 631 : port;
+            _txtRecord = txtRecord;
+            _log = log;
         }
 
-        /// <summary>
-        /// 启动mDNS服务公告
-        /// </summary>
+        /// <summary>完整服务实例名，如 "HP1018._ipp._tcp.local"</summary>
+        public string FullServiceName => _instanceName + "." + _serviceType;
+
+        /// <summary>本机 mDNS 主机名，如 "win-pc.local"</summary>
+        public string HostName => _hostName;
+
         public bool Start()
         {
-            try
+            if (_running)
             {
-                // 创建UDP客户端
-                _udpClient = new UdpClient();
-                _udpClient.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-                
-                // 绑定到任意本地地址和5353端口
-                _udpClient.Client.Bind(new IPEndPoint(IPAddress.Any, MdnsPort));
-                
-                // 加入多播组
-                _udpClient.JoinMulticastGroup(MdnsMulticastAddress);
-                
-                // 设置多播TTL
-                _udpClient.Ttl = 255;
-                
-                // 设置多播接口（任意接口）
-                _udpClient.MulticastLoopback = true;
-                
-                // 立即发送一次公告
-                AnnounceService();
-                
-                // 设置定时器，每60秒发送一次公告（mDNS标准）
-                _announceTimer = new Timer(OnAnnounceTimer, null, TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(60));
-                
                 return true;
             }
-            catch
+
+            try
             {
-                // 如果绑定失败（可能是端口被占用或权限不足），返回false
+                _udp = new UdpClient();
+                _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+                _udp.ExclusiveAddressUse = false;
+                _udp.Client.Bind(new IPEndPoint(IPAddress.Any, MdnsPort));
+                _udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
+                    new MulticastOption(MdnsMulticastAddress));
+                _udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 255);
+                _udp.MulticastLoopback = true;
+
+                _running = true;
+
+                // 接收循环：回答客户端的查询（旧实现缺的就是这一段）
+                _receiveThread = new Thread(ReceiveLoop)
+                {
+                    IsBackground = true,
+                    Name = "mdns-" + _instanceName
+                };
+                _receiveThread.Start();
+
+                // RFC 6762：启动时公告 2~3 次，间隔 1 秒
+                Announce();
+                // 之后每 60 秒重复公告（RFC 6762 建议）
+                _announceTimer = new Timer(_ => Announce(), null, 1000, 60000);
+
+                _log?.Invoke($"mDNS 已广播：{FullServiceName}（{_hostName}:{_port}，队列 '{_queueName}'）");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke($"mDNS 启动失败：{ex.Message}（端口 {MdnsPort} 可能被占用）");
                 Dispose();
                 return false;
             }
         }
 
-        /// <summary>
-        /// 停止服务公告
-        /// </summary>
         public void Stop()
         {
-            try
-            {
-                // 发送"goodbye"消息（TTL=0）
-                SendGoodbyeMessage();
-            }
-            catch
-            {
-                // 忽略错误
-            }
-            
+            SendGoodbye();
             Dispose();
         }
 
-        /// <summary>
-        /// 发送服务公告
-        /// </summary>
-        private void AnnounceService()
+        // ---------------- 接收与应答 ----------------
+
+        private void ReceiveLoop()
         {
-            try
+            var any = new IPEndPoint(IPAddress.Any, 0);
+            while (_running)
             {
-                // 构建DNS响应消息
-                var dnsMessage = BuildDnsAnnouncementMessage();
-                if (dnsMessage != null && dnsMessage.Length > 0)
+                try
                 {
-                    _udpClient?.Send(dnsMessage, dnsMessage.Length, MdnsEndpoint);
+                    var data = _udp.Receive(ref any);
+                    if (data == null || data.Length < 12)
+                    {
+                        continue;
+                    }
+
+                    HandleQuery(data, any);
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    if (!_running)
+                    {
+                        break;
+                    }
+                }
+                catch
+                {
+                    // 单条报文解析失败不影响后续
                 }
             }
-            catch
-            {
-                // 忽略发送错误
-            }
         }
 
-        /// <summary>
-        /// 构建DNS公告消息
-        /// </summary>
-        private byte[] BuildDnsAnnouncementMessage()
+        private void HandleQuery(byte[] data, IPEndPoint sender)
         {
-            try
+            // 头部：ID(2) FLAGS(2) QD AN NS AR
+            var flags = ReadU16(data, 2);
+            if ((flags & 0x8000) != 0)
             {
-                // DNS消息格式简化实现
-                // 实际完整的DNS/mDNS实现需要处理：
-                // - DNS报文头（12字节）
-                // - 问题部分
-                // - 答案部分（包含PTR、SRV、TXT记录）
-                // - 授权部分
-                // - 附加部分
-                
-                // 这里实现一个简化的mDNS公告消息
-                var message = new List<byte>();
-                
-                // DNS报文头（12字节）
-                var transactionId = (ushort)(new Random().Next(0, 65535));
-                message.AddRange(BitConverter.GetBytes((ushort)(transactionId | 0x8400))); // ID + Flags (标准查询响应)
-                message.AddRange(BitConverter.GetBytes((ushort)0)); // Questions count
-                message.AddRange(BitConverter.GetBytes((ushort)1)); // Answer RRs count
-                message.AddRange(BitConverter.GetBytes((ushort)0)); // Authority RRs count
-                message.AddRange(BitConverter.GetBytes((ushort)2)); // Additional RRs count (SRV + TXT)
-                
-                // 答案部分：PTR记录指向服务实例
-                // 名称：_ipp._tcp.local
-                var serviceType = "_ipp._tcp.local";
-                message.AddRange(EncodeDnsName(serviceType));
-                
-                // PTR记录
-                message.AddRange(BitConverter.GetBytes((ushort)12)); // TYPE: PTR (12)
-                message.AddRange(BitConverter.GetBytes((ushort)1)); // CLASS: IN (1)
-                message.AddRange(BitConverter.GetBytes((uint)4500)); // TTL: 75分钟
-                message.AddRange(BitConverter.GetBytes((ushort)_fullServiceName.Length + 2)); // RDLENGTH
-                message.AddRange(EncodeDnsName(_fullServiceName)); // RDATA: 服务实例名称
-                
-                // 附加记录1：SRV记录
-                var srvRecord = BuildSrvRecord();
-                message.AddRange(srvRecord);
-                
-                // 附加记录2：TXT记录
-                var txtRecord = BuildTxtRecord();
-                message.AddRange(txtRecord);
-                
-                return message.ToArray();
+                return;   // 这是响应，不是查询
             }
-            catch
-            {
-                return null;
-            }
-        }
 
-        /// <summary>
-        /// 构建SRV记录
-        /// </summary>
-        private byte[] BuildSrvRecord()
-        {
-            var record = new List<byte>();
-            
-            // 名称（指向服务实例，使用压缩指针）
-            record.Add((byte)0xC0); // 压缩指针标记
-            record.Add((byte)0x0C); // 指向PTR记录中的名称位置（偏移12）
-            
-            // TYPE: SRV (33)
-            record.AddRange(BitConverter.GetBytes((ushort)33));
-            
-            // CLASS: IN (1) + 缓存刷新标志
-            record.AddRange(BitConverter.GetBytes((ushort)0x8001));
-            
-            // TTL: 120秒（2分钟）
-            record.AddRange(BitConverter.GetBytes((uint)120));
-            
-            // RDATA
-            record.AddRange(BitConverter.GetBytes((ushort)0)); // Priority
-            record.AddRange(BitConverter.GetBytes((ushort)0)); // Weight
-            record.AddRange(BitConverter.GetBytes((ushort)_port)); // Port
-            
-            // Target: 主机名（本机主机名）
-            var hostname = Dns.GetHostName();
-            record.AddRange(BitConverter.GetBytes((ushort)(hostname.Length + 6))); // RDLENGTH
-            record.AddRange(EncodeDnsName(hostname + ".local"));
-            
-            return record.ToArray();
-        }
-
-        /// <summary>
-        /// 构建TXT记录
-        /// </summary>
-        private byte[] BuildTxtRecord()
-        {
-            var record = new List<byte>();
-            
-            // 名称（指向服务实例，使用压缩指针）
-            record.Add((byte)0xC0);
-            record.Add((byte)0x0C);
-            
-            // TYPE: TXT (16)
-            record.AddRange(BitConverter.GetBytes((ushort)16));
-            
-            // CLASS: IN (1) + 缓存刷新标志
-            record.AddRange(BitConverter.GetBytes((ushort)0x8001));
-            
-            // TTL: 4500秒
-            record.AddRange(BitConverter.GetBytes((uint)4500));
-            
-            // RDATA: TXT记录包含多个字符串，每个字符串前面有长度字节
-            // 格式：每个 "key=value" 对作为一个单独的字符串
-            var txtParts = _txtRecord.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-            var txtData = new List<byte>();
-            
-            foreach (var part in txtParts)
-            {
-                if (string.IsNullOrEmpty(part))
-                    continue;
-                    
-                var partBytes = Encoding.UTF8.GetBytes(part);
-                if (partBytes.Length > 255)
-                {
-                    // 如果单个键值对超过255字节，截断（不应该发生）
-                    partBytes = new byte[255];
-                }
-                txtData.Add((byte)partBytes.Length);
-                txtData.AddRange(partBytes);
-            }
-            
-            // 如果没有任何TXT数据，至少添加一个空字符串
-            if (txtData.Count == 0)
-            {
-                txtData.Add(0); // 空字符串
-            }
-            
-            // 添加RDLENGTH（总长度）
-            record.AddRange(BitConverter.GetBytes((ushort)txtData.Count));
-            record.AddRange(txtData);
-            
-            return record.ToArray();
-        }
-
-        /// <summary>
-        /// 编码DNS名称（将"example.com"编码为"7example3com0"）
-        /// </summary>
-        private byte[] EncodeDnsName(string name)
-        {
-            var parts = name.Split('.');
-            var encoded = new List<byte>();
-            
-            foreach (var part in parts)
-            {
-                if (string.IsNullOrEmpty(part))
-                    continue;
-                    
-                encoded.Add((byte)part.Length);
-                encoded.AddRange(Encoding.UTF8.GetBytes(part));
-            }
-            
-            encoded.Add(0); // 结束标记
-            
-            return encoded.ToArray();
-        }
-
-        /// <summary>
-        /// 发送"goodbye"消息（TTL=0，表示服务停止）
-        /// </summary>
-        private void SendGoodbyeMessage()
-        {
-            try
-            {
-                var message = BuildDnsAnnouncementMessage();
-                if (message != null && message.Length > 0)
-                {
-                    // 将TTL设置为0（在答案记录的TTL字段中）
-                    // 这里简化处理，发送一个空消息即可
-                    // 完整的实现应该修改TTL字段为0
-                    _udpClient?.Send(new byte[0], 0, MdnsEndpoint);
-                }
-            }
-            catch
-            {
-                // 忽略错误
-            }
-        }
-
-        /// <summary>
-        /// 定时器回调
-        /// </summary>
-        private void OnAnnounceTimer(object state)
-        {
-            if (!_isDisposed)
-            {
-                AnnounceService();
-            }
-        }
-
-        public void Dispose()
-        {
-            if (_isDisposed)
+            var qdCount = ReadU16(data, 4);
+            if (qdCount == 0)
             {
                 return;
             }
 
-            _isDisposed = true;
-            
-            _announceTimer?.Dispose();
+            var offset = 12;
+            var answers = new List<byte[]>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (var q = 0; q < qdCount; q++)
+            {
+                string name;
+                if (!TryReadName(data, ref offset, out name))
+                {
+                    return;
+                }
+
+                if (offset + 4 > data.Length)
+                {
+                    return;
+                }
+
+                var qType = ReadU16(data, offset);
+                var qClass = ReadU16(data, offset + 2);
+                offset += 4;
+
+                var unicast = (qClass & 0x8000) != 0;
+
+                foreach (var record in BuildAnswersFor(name, qType, sender))
+                {
+                    var key = record.Item1;
+                    if (seen.Add(key))
+                    {
+                        answers.Add(record.Item2);
+                    }
+                }
+
+                if (unicast)
+                {
+                    // 查询方要求单播应答
+                    SendAnswers(answers, sender);
+                    return;
+                }
+            }
+
+            if (answers.Count > 0)
+            {
+                SendAnswers(answers, MdnsEndpoint);
+            }
+        }
+
+        /// <summary>根据查询名字与类型，返回可回答的资源记录（去重键 + 报文片段）</summary>
+        private IEnumerable<Tuple<string, byte[]>> BuildAnswersFor(string name, ushort qType, IPEndPoint sender)
+        {
+            var results = new List<Tuple<string, byte[]>>();
+            var normalized = name.TrimEnd('.');
+
+            var isServiceType = string.Equals(normalized, _serviceType, StringComparison.OrdinalIgnoreCase);
+            var isInstance = string.Equals(normalized, FullServiceName, StringComparison.OrdinalIgnoreCase);
+            var isHost = string.Equals(normalized, _hostName, StringComparison.OrdinalIgnoreCase);
+            var wantsAny = qType == TypeAny;
+
+            if (isServiceType && (wantsAny || qType == TypePtr))
+            {
+                results.Add(Tuple.Create("ptr:" + FullServiceName, BuildPtrRecord()));
+            }
+
+            if (isInstance && (wantsAny || qType == TypeSrv))
+            {
+                results.Add(Tuple.Create("srv:" + FullServiceName, BuildSrvRecord()));
+            }
+
+            if (isInstance && (wantsAny || qType == TypeTxt))
+            {
+                results.Add(Tuple.Create("txt:" + FullServiceName, BuildTxtRecord()));
+            }
+
+            if (isHost && (wantsAny || qType == TypeA))
+            {
+                var i = 0;
+                foreach (var ip in GetAnswerAddresses(sender))
+                {
+                    results.Add(Tuple.Create("a:" + ip, BuildARecord(ip, HostTtl)));
+                    i++;
+                    if (i > 8)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return results;
+        }
+
+        // ---------------- 公告 ----------------
+
+        private void Announce()
+        {
+            if (!_running)
+            {
+                return;
+            }
+
+            try
+            {
+                var records = new List<byte[]>
+                {
+                    BuildPtrRecord(),
+                    BuildSrvRecord(),
+                    BuildTxtRecord()
+                };
+
+                foreach (var ip in GetLocalIPv4Addresses())
+                {
+                    records.Add(BuildARecord(ip, HostTtl));
+                }
+
+                SendAnswers(records, MdnsEndpoint);
+            }
+            catch
+            {
+                // 公告失败不影响服务
+            }
+        }
+
+        private void SendGoodbye()
+        {
+            if (!_running)
+            {
+                return;
+            }
+
+            try
+            {
+                // 同一条记录但 TTL=0，表示"服务下线"
+                var records = new List<byte[]>
+                {
+                    BuildPtrRecord(0),
+                    BuildSrvRecord(0),
+                    BuildTxtRecord(0)
+                };
+
+                SendAnswers(records, MdnsEndpoint);
+            }
+            catch
+            {
+                // 忽略
+            }
+        }
+
+        private void SendAnswers(List<byte[]> answers, IPEndPoint target)
+        {
+            if (_udp == null || answers.Count == 0)
+            {
+                return;
+            }
+
+            var message = new List<byte>();
+            WriteU16(message, 0);          // ID = 0（mDNS 应答）
+            WriteU16(message, 0x8400);     // QR=1, AA=1
+            WriteU16(message, 0);          // QDCOUNT
+            WriteU16(message, answers.Count); // ANCOUNT
+            WriteU16(message, 0);          // NSCOUNT
+            WriteU16(message, 0);          // ARCOUNT
+
+            foreach (var record in answers)
+            {
+                message.AddRange(record);
+            }
+
+            _udp.Send(message.ToArray(), message.Count, target);
+        }
+
+        // ---------------- 资源记录构造 ----------------
+
+        private byte[] BuildPtrRecord(uint ttl = PtrTtl)
+        {
+            var record = new List<byte>();
+            WriteName(record, _serviceType);
+            WriteU16(record, TypePtr);
+            WriteU16(record, 0x8001);      // IN + cache-flush
+            WriteU32(record, ttl);
+
+            var rdata = new List<byte>();
+            WriteName(rdata, FullServiceName);
+            WriteU16(record, rdata.Count);
+            record.AddRange(rdata);
+            return record.ToArray();
+        }
+
+        private byte[] BuildSrvRecord(uint ttl = PtrTtl)
+        {
+            var record = new List<byte>();
+            WriteName(record, FullServiceName);
+            WriteU16(record, TypeSrv);
+            WriteU16(record, 0x8001);
+            WriteU32(record, ttl);
+
+            var rdata = new List<byte>();
+            WriteU16(rdata, 0);            // priority
+            WriteU16(rdata, 0);            // weight
+            WriteU16(rdata, _port);        // port
+            WriteName(rdata, _hostName);   // target
+            WriteU16(record, rdata.Count);
+            record.AddRange(rdata);
+            return record.ToArray();
+        }
+
+        private byte[] BuildTxtRecord(uint ttl = PtrTtl)
+        {
+            var record = new List<byte>();
+            WriteName(record, FullServiceName);
+            WriteU16(record, TypeTxt);
+            WriteU16(record, 0x8001);
+            WriteU32(record, ttl);
+
+            var rdata = new List<byte>();
+            foreach (var entry in BuildTxtEntries())
+            {
+                var bytes = Encoding.UTF8.GetBytes(entry);
+                if (bytes.Length > 255)
+                {
+                    continue;
+                }
+
+                rdata.Add((byte)bytes.Length);
+                rdata.AddRange(bytes);
+            }
+
+            if (rdata.Count == 0)
+            {
+                rdata.Add(0);
+            }
+
+            WriteU16(record, rdata.Count);
+            record.AddRange(rdata);
+            return record.ToArray();
+        }
+
+        private List<string> BuildTxtEntries()
+        {
+            if (!string.IsNullOrEmpty(_txtRecord))
+            {
+                // 调用方给了完整 TXT（空格分隔的 key=value）
+                return new List<string>(_txtRecord.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries));
+            }
+
+            var entries = new List<string>
+            {
+                "rp=printers/" + _queueName,
+                "ty=" + _printerName,
+                "pdl=application/octet-stream",
+                "adminurl=http://" + _hostName + ":" + _port + "/",
+                "UUID=" + BuildStableUuid(),
+                "note=IPP Server"
+            };
+
+            return entries;
+        }
+
+        private byte[] BuildARecord(IPAddress ip, uint ttl)
+        {
+            var record = new List<byte>();
+            WriteName(record, _hostName);
+            WriteU16(record, TypeA);
+            WriteU16(record, 0x8001);
+            WriteU32(record, ttl);
+
+            var bytes = ip.GetAddressBytes();
+            WriteU16(record, bytes.Length);
+            record.AddRange(bytes);
+            return record.ToArray();
+        }
+
+        private string BuildStableUuid()
+        {
+            // 用主机名+队列名生成稳定 UUID（同一台机器同一队列始终一致）
+            var seed = (_hostName + "/" + _queueName).ToLowerInvariant();
+            var bytes = Encoding.UTF8.GetBytes(seed);
+            var hash = System.Security.Cryptography.MD5.Create().ComputeHash(bytes);
+            return new Guid(hash).ToString();
+        }
+
+        // ---------------- 工具方法 ----------------
+
+        private static string GetLocalHostName()
+        {
+            try
+            {
+                var name = Dns.GetHostName();
+                return string.IsNullOrWhiteSpace(name) ? "ipp-server" : name;
+            }
+            catch
+            {
+                return "ipp-server";
+            }
+        }
+
+        /// <summary>DNS 标签只允许字母数字和连字符，空格等替换为连字符</summary>
+        private static string SanitizeLabel(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return "ipp-server";
+            }
+
+            var sb = new StringBuilder();
+            foreach (var ch in value)
+            {
+                if (char.IsLetterOrDigit(ch) || ch == '-')
+                {
+                    sb.Append(ch);
+                }
+                else if (ch == ' ' || ch == '_' || ch == '.')
+                {
+                    sb.Append('-');
+                }
+            }
+
+            var result = sb.ToString().Trim('-');
+            return string.IsNullOrEmpty(result) ? "ipp-server" : result;
+        }
+
+        /// <summary>
+        /// 选择用于应答的 IPv4 地址：优先只返回与查询方同一 /24 网段的地址，
+        /// 避免客户端拿到虚拟网卡（VMware/Hyper-V）的地址而连不上。
+        /// </summary>
+        private static List<IPAddress> GetAnswerAddresses(IPEndPoint sender)
+        {
+            var all = GetLocalIPv4Addresses();
+            if (sender == null || all.Count <= 1)
+            {
+                return all;
+            }
+
+            var senderBytes = sender.Address.GetAddressBytes();
+            var matched = new List<IPAddress>();
+            foreach (var address in all)
+            {
+                var bytes = address.GetAddressBytes();
+                if (bytes.Length == 4 && senderBytes.Length == 4
+                    && bytes[0] == senderBytes[0] && bytes[1] == senderBytes[1] && bytes[2] == senderBytes[2])
+                {
+                    matched.Add(address);
+                }
+            }
+
+            return matched.Count > 0 ? matched : all;
+        }
+
+        private static List<IPAddress> GetLocalIPv4Addresses()
+        {
+            var list = new List<IPAddress>();
+            try
+            {
+                foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up)
+                    {
+                        continue;
+                    }
+
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+                    {
+                        continue;
+                    }
+
+                    foreach (var addr in nic.GetIPProperties().UnicastAddresses)
+                    {
+                        if (addr.Address.AddressFamily != AddressFamily.InterNetwork)
+                        {
+                            continue;
+                        }
+
+                        if (IPAddress.IsLoopback(addr.Address))
+                        {
+                            continue;
+                        }
+
+                        if (!list.Contains(addr.Address))
+                        {
+                            list.Add(addr.Address);
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // 枚举失败时返回空列表
+            }
+
+            return list;
+        }
+
+        private static void WriteU16(List<byte> buffer, int value)
+        {
+            buffer.Add((byte)((value >> 8) & 0xFF));
+            buffer.Add((byte)(value & 0xFF));
+        }
+
+        private static void WriteU32(List<byte> buffer, uint value)
+        {
+            buffer.Add((byte)((value >> 24) & 0xFF));
+            buffer.Add((byte)((value >> 16) & 0xFF));
+            buffer.Add((byte)((value >> 8) & 0xFF));
+            buffer.Add((byte)(value & 0xFF));
+        }
+
+        private static ushort ReadU16(byte[] data, int offset)
+        {
+            if (offset + 1 >= data.Length)
+            {
+                return 0;
+            }
+
+            return (ushort)((data[offset] << 8) | data[offset + 1]);
+        }
+
+        /// <summary>写 DNS 名字（label 序列，以 0 结尾）。不做压缩，保证可读与兼容。</summary>
+        private static void WriteName(List<byte> buffer, string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                buffer.Add(0);
+                return;
+            }
+
+            foreach (var label in name.TrimEnd('.').Split('.'))
+            {
+                var bytes = Encoding.UTF8.GetBytes(label);
+                if (bytes.Length == 0 || bytes.Length > 63)
+                {
+                    continue;
+                }
+
+                buffer.Add((byte)bytes.Length);
+                buffer.AddRange(bytes);
+            }
+
+            buffer.Add(0);
+        }
+
+        private static bool TryReadName(byte[] data, ref int offset, out string name)
+        {
+            name = string.Empty;
+            var labels = new List<string>();
+            var guard = 0;
+
+            while (offset < data.Length && guard++ < 64)
+            {
+                var length = data[offset];
+
+                if (length == 0)
+                {
+                    offset++;
+                    name = string.Join(".", labels);
+                    return true;
+                }
+
+                // 压缩指针
+                if ((length & 0xC0) == 0xC0)
+                {
+                    if (offset + 1 >= data.Length)
+                    {
+                        return false;
+                    }
+
+                    var pointer = ((length & 0x3F) << 8) | data[offset + 1];
+                    offset += 2;
+
+                    var pointerOffset = pointer;
+                    string pointed;
+                    if (TryReadName(data, ref pointerOffset, out pointed) && !string.IsNullOrEmpty(pointed))
+                    {
+                        labels.Add(pointed);
+                    }
+
+                    name = string.Join(".", labels);
+                    return true;
+                }
+
+                offset++;
+                if (offset + length > data.Length)
+                {
+                    return false;
+                }
+
+                labels.Add(Encoding.UTF8.GetString(data, offset, length));
+                offset += length;
+            }
+
+            return false;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            _running = false;
+
+            try { _announceTimer?.Dispose(); } catch { }
             _announceTimer = null;
-            
+
+            try { _udp?.Close(); } catch { }
+            _udp = null;
+
             try
             {
-                _udpClient?.DropMulticastGroup(MdnsMulticastAddress);
+                if (_receiveThread != null && _receiveThread.IsAlive)
+                {
+                    _receiveThread.Join(500);
+                }
             }
             catch
             {
-                // 忽略错误
+                // 忽略
             }
-            
-            try
-            {
-                _udpClient?.Close();
-            }
-            catch
-            {
-                // 忽略错误
-            }
-            
-            _udpClient?.Dispose();
-            _udpClient = null;
+
+            _receiveThread = null;
         }
     }
 }
-

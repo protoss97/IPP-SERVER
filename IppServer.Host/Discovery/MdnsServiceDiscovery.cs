@@ -202,19 +202,19 @@ namespace IppServer.Host.Discovery
                     ProcessId = -1 // 未启动
                 };
 
-                // 方法1：优先尝试使用dns-sd命令行工具（如果Bonjour已安装且可用）
+                // 方法1：优先使用内置原生 mDNS 响应器（不依赖 Bonjour，Win10+/Linux 均可解析 .local）
+                if (TryRegisterUsingNativeMdns(registration, port, logCallback))
+                {
+                    _registeredServices.Add(registration);
+                    logCallback?.Invoke($"已注册mDNS服务（内置响应器）：{serviceInfo.ServiceName} ({serviceInfo.QueueName})");
+                    return;
+                }
+
+                // 方法2：回退到 dns-sd（仅当系统装了 Bonjour）
                 if (hasBonjour && TryRegisterUsingDnsSd(registration, port, logCallback))
                 {
                     _registeredServices.Add(registration);
                     logCallback?.Invoke($"已注册mDNS服务（dns-sd）：{serviceInfo.ServiceName} ({serviceInfo.QueueName})");
-                    return;
-                }
-
-                // 方法2：实现原生mDNS协议（UDP多播）- 作为备选方案
-                if (TryRegisterUsingNativeMdns(registration, port, logCallback))
-                {
-                    _registeredServices.Add(registration);
-                    logCallback?.Invoke($"已注册mDNS服务（原生协议）：{serviceInfo.ServiceName} ({serviceInfo.QueueName})");
                     return;
                 }
 
