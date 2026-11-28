@@ -376,6 +376,9 @@ namespace IppServer.Host.Ipp
                     WriteIntAttribute(stream, 0x23, null, 0x0004); // Validate-Job
                     WriteIntAttribute(stream, 0x23, null, 0x0005); // Create-Job
                     WriteIntAttribute(stream, 0x23, null, 0x0006); // Send-Document
+                    WriteIntAttribute(stream, 0x23, null, 0x0008); // Cancel-Job
+                    WriteIntAttribute(stream, 0x23, null, 0x0009); // Get-Job-Attributes
+                    WriteIntAttribute(stream, 0x23, null, 0x000A); // Get-Jobs
                     WriteIntAttribute(stream, 0x23, null, 0x000B); // Get-Printer-Attributes
                 }
 
