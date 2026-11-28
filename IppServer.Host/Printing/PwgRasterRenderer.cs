@@ -256,15 +256,29 @@ namespace IppServer.Host.Printing
             return (data[offset] << 24) | (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3];
         }
 
+        /// <summary>供自测使用：解码全部页面</summary>
+        internal static List<Bitmap> DecodeAll(byte[] data)
+        {
+            return DecodePages(data);
+        }
+
         private static Bitmap BuildBitmap(PageHeader header, byte[] raster)
         {
             var width = header.Width;
             var height = header.Height;
 
+            // 彩色：RGB / RGBA / CMY / CMYK（每像素 >= 3 字节）
+            if (header.BitsPerPixel >= 24)
+            {
+                return BuildColorBitmap(header, raster, Math.Max(1, header.BitsPerPixel / 8));
+            }
+
+            var subtractive = IsSubtractive(header.ColorSpace);
+
             if (header.BitsPerPixel == 1)
             {
                 var bitmap = new Bitmap(width, height, PixelFormat.Format1bppIndexed);
-                SetMonoPalette(bitmap, invert: header.ColorSpace == 3);
+                SetMonoPalette(bitmap, invert: subtractive);
 
                 var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format1bppIndexed);
                 try
@@ -296,7 +310,7 @@ namespace IppServer.Host.Printing
 
             // 8 位灰度
             var gray = new Bitmap(width, height, PixelFormat.Format8bppIndexed);
-            SetGrayPalette(gray, invert: header.ColorSpace == 3);
+            SetGrayPalette(gray, invert: subtractive);
 
             var grayData = gray.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format8bppIndexed);
             try
@@ -326,10 +340,98 @@ namespace IppServer.Host.Printing
             return gray;
         }
 
+        /// <summary>
+        /// 彩色光栅转 24 位位图。
+        /// CUPS 色彩空间：1=RGB、2=RGBA、4=CMY、6/7/8/9=CMYK 系列、19=sRGB、20=AdobeRGB。
+        /// </summary>
+        private static Bitmap BuildColorBitmap(PageHeader header, byte[] raster, int bytesPerPixel)
+        {
+            var width = header.Width;
+            var height = header.Height;
+            var bytesPerLine = header.BytesPerLine;
+            var isCmyk = header.ColorSpace == 6 || header.ColorSpace == 7
+                         || header.ColorSpace == 8 || header.ColorSpace == 9;
+            var isCmy = header.ColorSpace == 4 || header.ColorSpace == 5;
+
+            var bitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+            var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format24bppRgb);
+
+            try
+            {
+                var stride = data.Stride;
+                var row = new byte[stride];
+
+                for (var y = 0; y < height; y++)
+                {
+                    Array.Clear(row, 0, stride);
+                    var srcRow = y * bytesPerLine;
+
+                    for (var x = 0; x < width; x++)
+                    {
+                        var p = srcRow + x * bytesPerPixel;
+                        if (p + bytesPerPixel > raster.Length)
+                        {
+                            break;
+                        }
+
+                        byte r;
+                        byte g;
+                        byte b;
+
+                        if (isCmyk)
+                        {
+                            var c = raster[p];
+                            var m = raster[p + 1];
+                            var yellow = raster[p + 2];
+                            var k = raster[p + 3];
+                            r = (byte)(255 - Math.Min(255, c + k));
+                            g = (byte)(255 - Math.Min(255, m + k));
+                            b = (byte)(255 - Math.Min(255, yellow + k));
+                        }
+                        else if (isCmy)
+                        {
+                            r = (byte)(255 - raster[p]);
+                            g = (byte)(255 - raster[p + 1]);
+                            b = (byte)(255 - raster[p + 2]);
+                        }
+                        else
+                        {
+                            // RGB / RGBA / sRGB
+                            r = raster[p];
+                            g = raster[p + 1];
+                            b = raster[p + 2];
+                        }
+
+                        // GDI+ 的 24bpp 是 BGR 顺序
+                        var dst = x * 3;
+                        row[dst] = b;
+                        row[dst + 1] = g;
+                        row[dst + 2] = r;
+                    }
+
+                    System.Runtime.InteropServices.Marshal.Copy(row, 0, IntPtr.Add(data.Scan0, y * stride), stride);
+                }
+            }
+            finally
+            {
+                bitmap.UnlockBits(data);
+            }
+
+            return bitmap;
+        }
+
+        /// <summary>是否为"减色"色彩空间（0=无墨=白，255=满墨=黑），需要反转调色板</summary>
+        private static bool IsSubtractive(int colorSpace)
+        {
+            // 3=K，4/5=CMY，6..9=CMYK 系列
+            return colorSpace == 3 || colorSpace == 4 || colorSpace == 5
+                   || (colorSpace >= 6 && colorSpace <= 9);
+        }
+
         private static void SetMonoPalette(Bitmap bitmap, bool invert)
         {
             var palette = bitmap.Palette;
-            // PWG 的 K 色彩空间里 0 表示"无墨"=白，255 表示"满墨"=黑，需要反转
+            // K 色彩空间里 0 表示"无墨"=白，255 表示"满墨"=黑，需要反转
             palette.Entries[0] = invert ? Color.White : Color.Black;
             palette.Entries[1] = invert ? Color.Black : Color.White;
             bitmap.Palette = palette;
