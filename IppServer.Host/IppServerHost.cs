@@ -3164,6 +3164,14 @@ namespace IppServer.Host
                             continue;
                         }
 
+                        // 只恢复"已结束"的作业（9=completed / 7=canceled / 8=aborted）。
+                        // 非终态说明是异常中断残留，恢复后会一直出现在 Get-Jobs 里，
+                        // 客户端会以为还有作业没完成，从而提示"打印异常"（实测踩坑）。
+                        if (snapshot.JobState != 9 && snapshot.JobState != 7 && snapshot.JobState != 8)
+                        {
+                            continue;
+                        }
+
                         var queueName = string.IsNullOrWhiteSpace(snapshot.QueueName) ? "default" : snapshot.QueueName;
                         var job = new CompletedJob
                         {
@@ -3277,9 +3285,30 @@ namespace IppServer.Host
 
         private bool CleanupCompletedJobs(List<CompletedJob> jobList, DateTime now)
         {
-            if (jobList == null || jobList.Count <= MaxJobsPerQueue)
+            if (jobList == null)
             {
                 return false;
+            }
+
+            // 清理僵尸作业：早期版本在解析失败时会把作业永远留在 pending(3)，
+            // 客户端 Get-Jobs 会一直看到"还有作业"，从而提示打印异常。
+            var removed = false;
+            var staleCutoff = now.AddMinutes(-10);
+            var stale = jobList
+                .Where(j => j.JobState == 3 && j.CreatedTime < staleCutoff)
+                .ToList();
+
+            foreach (var job in stale)
+            {
+                jobList.Remove(job);
+                _jobIdToQueue.TryRemove(job.JobId, out _);
+                CleanupJobResources(job);
+                removed = true;
+            }
+
+            if (jobList.Count <= MaxJobsPerQueue)
+            {
+                return removed;
             }
 
             var removable = jobList
@@ -3294,7 +3323,6 @@ namespace IppServer.Host
                 })
                 .ToList();
 
-            var removed = false;
             foreach (var job in removable)
             {
                 if (jobList.Count <= MaxJobsPerQueue)
