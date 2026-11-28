@@ -384,6 +384,34 @@ namespace IppServer.Host.Ipp
 
                 int currentPrinterState = printerStateOverride ?? 3;
 
+                // RFC 8011 规定的必选属性：driverless 会逐个校验，缺一即判定失败
+                if (shouldInclude("charset-configured"))
+                {
+                    WriteStringAttribute(stream, 0x47, "charset-configured", "utf-8");
+                }
+
+                if (shouldInclude("natural-language-configured"))
+                {
+                    WriteStringAttribute(stream, 0x48, "natural-language-configured", "en");
+                }
+
+                if (shouldInclude("generated-natural-language-supported"))
+                {
+                    WriteStringAttribute(stream, 0x48, "generated-natural-language-supported", "en");
+                }
+                // printer-up-time 是 RFC 8011 的必选属性：CUPS 的 driverless 用它做
+                // 生存性校验，缺失时会直接判定"无法获取打印机能力"（实测踩坑）。
+                if (shouldInclude("printer-up-time"))
+                {
+                    var upSeconds = (int)Math.Max(0, (DateTime.Now - ServiceStartTime).TotalSeconds);
+                    WriteIntAttribute(stream, 0x21, "printer-up-time", upSeconds);
+                }
+
+                if (shouldInclude("printer-current-time"))
+                {
+                    WriteDateTimeAttribute(stream, "printer-current-time", DateTime.Now);
+                }
+
                 if (shouldInclude("printer-state"))
                 {
                     // 如果调用方传入了打印机状态，则使用之；否则默认为 idle(3)
@@ -424,17 +452,17 @@ namespace IppServer.Host.Ipp
 
                 if (shouldInclude("printer-info"))
                 {
-                    WriteStringAttribute(stream, 0x42, "printer-info", $"IPP Server queue {printerName}");
+                    WriteStringAttribute(stream, 0x41, "printer-info", $"IPP Server queue {printerName}");
                 }
 
                 if (shouldInclude("printer-location"))
                 {
-                    WriteStringAttribute(stream, 0x42, "printer-location", machineName ?? "IPP Server");
+                    WriteStringAttribute(stream, 0x41, "printer-location", machineName ?? "IPP Server");
                 }
 
                 if (shouldInclude("printer-make-and-model"))
                 {
-                    WriteStringAttribute(stream, 0x42, "printer-make-and-model", printerName);
+                    WriteStringAttribute(stream, 0x41, "printer-make-and-model", printerName);
                 }
 
                 if (shouldInclude("uri-authentication-supported"))
@@ -496,6 +524,39 @@ namespace IppServer.Host.Ipp
                 }
 
 
+                // 以下属性 CUPS 的 driverless 生成 PPD 时也会读取，缺失会导致
+                // "Could not poll sufficient capability info"。
+                if (shouldInclude("orientation-requested-supported"))
+                {
+                    WriteIntAttribute(stream, 0x23, "orientation-requested-supported", 3); // portrait
+                    WriteIntAttribute(stream, 0x23, null, 4);                              // landscape
+                    WriteIntAttribute(stream, 0x23, null, 5);                              // reverse-portrait
+                    WriteIntAttribute(stream, 0x23, null, 6);                              // reverse-landscape
+                }
+
+                if (shouldInclude("printer-commands"))
+                {
+                    WriteStringAttribute(stream, 0x44, "printer-commands", "none");
+                }
+
+                if (shouldInclude("compression-supported"))
+                {
+                    WriteStringAttribute(stream, 0x44, "compression-supported", "none");
+                }
+
+                if (shouldInclude("pdf-versions-supported"))
+                {
+                    WriteStringAttribute(stream, 0x44, "pdf-versions-supported", "1.4");
+                    WriteStringAttribute(stream, 0x44, null, "1.5");
+                    WriteStringAttribute(stream, 0x44, null, "1.6");
+                    WriteStringAttribute(stream, 0x44, null, "1.7");
+                }
+
+                if (shouldInclude("media-col-default"))
+                {
+                    WriteBegCollection(stream, "media-col-default");
+                    WriteMediaColEntry(stream, 21000, 29700, 423);
+                }
                 // media-col-database：driverless 生成 PPD 页面尺寸选项的必需属性
                 if (shouldInclude("media-col-database"))
                 {
@@ -546,7 +607,7 @@ namespace IppServer.Host.Ipp
                 if (shouldInclude("printer-device-id"))
                 {
                     // Windows 可能需要的设备 ID
-                    WriteStringAttribute(stream, 0x42, "printer-device-id", $"MFG:Generic;MDL:{printerName};CMD:RAW;");
+                    WriteStringAttribute(stream, 0x41, "printer-device-id", $"MFG:Generic;MDL:{printerName};CMD:RAW;");
                 }
 
                 if (shouldInclude("mopria-certified") || shouldInclude("mopria_certified"))
@@ -989,6 +1050,41 @@ namespace IppServer.Host.Ipp
             WriteBegCollection(stream, null);
             WriteMediaColEntry(stream, 21600, 27940, 423);   // Letter
         }
+        /// <summary>dateTime 属性（tag 0x31）：11 字节，RFC 2579 格式</summary>
+        private static void WriteDateTimeAttribute(Stream stream, string name, DateTime value)
+        {
+            var nameBytes = string.IsNullOrEmpty(name) ? null : Encoding.ASCII.GetBytes(name);
+            stream.WriteByte(0x31);
+            var nameLength = nameBytes?.Length ?? 0;
+            stream.WriteByte((byte)(nameLength >> 8));
+            stream.WriteByte((byte)(nameLength & 0xFF));
+            if (nameLength > 0)
+            {
+                stream.Write(nameBytes, 0, nameLength);
+            }
+
+            stream.WriteByte(0);
+            stream.WriteByte(11);
+
+            var local = value;
+            stream.WriteByte((byte)(local.Year >> 8));
+            stream.WriteByte((byte)(local.Year & 0xFF));
+            stream.WriteByte((byte)local.Month);
+            stream.WriteByte((byte)local.Day);
+            stream.WriteByte((byte)local.Hour);
+            stream.WriteByte((byte)local.Minute);
+            stream.WriteByte((byte)local.Second);
+            stream.WriteByte((byte)(local.Millisecond / 100));
+
+            var offset = TimeZoneInfo.Local.GetUtcOffset(local);
+            // RFC 2579：UTC 方向必须是 ASCII 的 '+' 或 '-'，写成 0x00/0xFF 会被判非法
+            stream.WriteByte((byte)(offset.TotalMinutes < 0 ? 0x2D : 0x2B));
+            stream.WriteByte((byte)Math.Abs(offset.Hours));
+            stream.WriteByte((byte)Math.Abs(offset.Minutes));
+        }
+
+        /// <summary>服务启动时间（用于 printer-up-time）</summary>
+        private static readonly DateTime ServiceStartTime = DateTime.Now;
         private static void WriteStringAttribute(Stream stream, byte tag, string name, string value)
         {
             // 根据 IPP 规范：
