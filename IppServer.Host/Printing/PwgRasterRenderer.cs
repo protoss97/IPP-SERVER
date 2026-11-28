@@ -54,6 +54,34 @@ namespace IppServer.Host.Printing
         /// <summary>把 PWG Raster 打印到指定打印机</summary>
         public static int PrintPwg(byte[] data, string printerName, string documentName)
         {
+            // 与 PDF 渲染一致：GDI+ 打印必须在 STA 线程，否则驱动会静默失败
+            if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA)
+            {
+                return PrintPwgCore(data, printerName, documentName);
+            }
+
+            var result = 0;
+            Exception failure = null;
+            var thread = new System.Threading.Thread(() =>
+            {
+                try { result = PrintPwgCore(data, printerName, documentName); }
+                catch (Exception ex) { failure = ex; }
+            });
+            thread.SetApartmentState(System.Threading.ApartmentState.STA);
+            thread.IsBackground = true;
+            thread.Start();
+            thread.Join();
+
+            if (failure != null)
+            {
+                throw new InvalidOperationException("PWG 打印失败：" + failure.Message, failure);
+            }
+
+            return result;
+        }
+
+        private static int PrintPwgCore(byte[] data, string printerName, string documentName)
+        {
             if (data == null || data.Length < 4)
             {
                 throw new ArgumentException("PWG Raster 数据为空或过短", nameof(data));

@@ -10,6 +10,15 @@ namespace IppServer.Host
         [STAThread]
         private static void Main(string[] args)
         {
+            // 诊断模式：直接打印一个 PDF（不经过 IPP），用于验证打印链路
+            //   IppServer.Host.exe --print-test <pdf路径> <打印机名>
+            if (args != null && args.Length >= 3
+                && string.Equals(args[0], "--print-test", StringComparison.OrdinalIgnoreCase))
+            {
+                RunPrintTest(args[1], args[2]);
+                return;
+            }
+
             // 诊断模式：把 PDF 渲染成 PNG（不打印），用于验证渲染链路
             //   IppServer.Host.exe --render-test <pdf路径> [输出目录]
             if (args != null && args.Length >= 2
@@ -23,6 +32,28 @@ namespace IppServer.Host
             Application.SetCompatibleTextRenderingDefault(false);
             var launchedFromAutorun = args?.Any(a => string.Equals(a, "--autorun", StringComparison.OrdinalIgnoreCase)) == true;
             Application.Run(new Ui.MainForm(launchedFromAutorun));
+        }
+
+        private static void RunPrintTest(string pdfPath, string printerName)
+        {
+            var resultFile = Path.Combine(Path.GetTempPath(), "print-result.txt");
+            try
+            {
+                var pdf = File.ReadAllBytes(pdfPath);
+                var pages = Printing.PdfRenderer.PrintPdf(pdf, printerName, "PrintTest " + DateTime.Now.ToString("HHmmss"), 300);
+                File.WriteAllText(resultFile, "OK pages=" + pages + Environment.NewLine);
+                Environment.ExitCode = 0;
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    File.WriteAllText(resultFile, "FAIL " + ex.GetType().Name + ": " + ex.Message + Environment.NewLine
+                        + (ex.InnerException != null ? "inner: " + ex.InnerException.Message : string.Empty) + Environment.NewLine);
+                }
+                catch { }
+                Environment.ExitCode = 1;
+            }
         }
 
         private static void RunRenderTest(string pdfPath, string outputDirectory)

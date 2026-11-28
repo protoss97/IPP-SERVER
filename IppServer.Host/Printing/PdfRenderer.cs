@@ -49,6 +49,43 @@ namespace IppServer.Host.Printing
         /// </summary>
         public static int PrintPdf(byte[] pdf, string printerName, string documentName, int dpi = 300)
         {
+            // 重要：GDI+ 的 PrintDocument.Print() 在多数打印机驱动上要求 STA 线程。
+            // 从线程池（MTA，例如 HttpListener 回调 / Task.Run）直接调用会出现
+            // "调用成功返回、但打印机毫无反应"的静默失败（实测踩坑）。
+            if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA)
+            {
+                return PrintPdfCore(pdf, printerName, documentName, dpi);
+            }
+
+            var result = 0;
+            Exception failure = null;
+            var thread = new System.Threading.Thread(() =>
+            {
+                try
+                {
+                    result = PrintPdfCore(pdf, printerName, documentName, dpi);
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            });
+
+            thread.SetApartmentState(System.Threading.ApartmentState.STA);
+            thread.IsBackground = true;
+            thread.Start();
+            thread.Join();
+
+            if (failure != null)
+            {
+                throw new InvalidOperationException("PDF 打印失败：" + failure.Message, failure);
+            }
+
+            return result;
+        }
+
+        private static int PrintPdfCore(byte[] pdf, string printerName, string documentName, int dpi)
+        {
             if (pdf == null || pdf.Length == 0)
             {
                 throw new ArgumentException("PDF 数据为空", nameof(pdf));
