@@ -495,6 +495,23 @@ namespace IppServer.Host.Ipp
                     }
                 }
 
+
+                // media-col-database：driverless 生成 PPD 页面尺寸选项的必需属性
+                if (shouldInclude("media-col-database"))
+                {
+                    WriteMediaColDatabase(stream, "media-col-database");
+                }
+
+                // media-size-supported 与 color-supported 同样是 driverless 生成 PPD 时读取的属性
+                if (shouldInclude("media-size-supported"))
+                {
+                    WriteMediaSizeSupported(stream, "media-size-supported");
+                }
+
+                if (shouldInclude("color-supported"))
+                {
+                    WriteBooleanAttribute(stream, "color-supported", false);
+                }
                 if (shouldInclude("media-supported"))
                 {
                     WriteStringAttribute(stream, 0x44, "media-supported", "iso_a4_210x297mm");
@@ -648,12 +665,13 @@ namespace IppServer.Host.Ipp
                 // 演示方向
                 if (shouldInclude("presentation-direction-number-up-default"))
                 {
-                    WriteIntAttribute(stream, 0x23, "presentation-direction-number-up-default", 0); // none
+                    // 规范类型是 1setOf keyword（取值 none/rot90/...），不是 enum
+                    WriteStringAttribute(stream, 0x44, "presentation-direction-number-up-default", "none");
                 }
 
                 if (shouldInclude("presentation-direction-number-up-supported"))
                 {
-                    WriteIntAttribute(stream, 0x23, "presentation-direction-number-up-supported", 0); // none
+                    WriteStringAttribute(stream, 0x44, "presentation-direction-number-up-supported", "none");
                 }
 
                 // 装订
@@ -684,6 +702,28 @@ namespace IppServer.Host.Ipp
                     WriteBooleanAttribute(stream, "pdf-fit-to-page-supported", false);
                     WriteBooleanAttribute(stream, null, true);
                 }
+
+                // ---- PWG Raster 能力（CUPS 的 driverless 工具生成 PPD 时必需）----
+                // 只声明 image/pwg-raster 而不提供这些属性，driverless 会报
+                // "Could not poll sufficient capability info"，图形界面添加失败。
+                if (shouldInclude("pwg-raster-document-resolution-supported"))
+                {
+                    WriteResolutionAttribute(stream, "pwg-raster-document-resolution-supported", 600, 600);
+                    WriteResolutionAttribute(stream, null, 300, 300);
+                }
+
+                if (shouldInclude("pwg-raster-document-type-supported"))
+                {
+                    WriteStringAttribute(stream, 0x44, "pwg-raster-document-type-supported", "black_1");
+                    WriteStringAttribute(stream, 0x44, null, "sgray_8");
+                    WriteStringAttribute(stream, 0x44, null, "srgb_8");
+                }
+
+                if (shouldInclude("pwg-raster-document-sheet-back"))
+                {
+                    WriteStringAttribute(stream, 0x44, "pwg-raster-document-sheet-back", "normal");
+                }
+
 
                 if (shouldInclude("pclm-source-resolution-supported"))
                 {
@@ -759,16 +799,9 @@ namespace IppServer.Host.Ipp
                     WriteIntAttribute(stream, 0x21, "pages-per-minute-color", 5);
                 }
 
-                // 作业密码（不支持）
-                if (shouldInclude("job-password-supported"))
-                {
-                    WriteIntAttribute(stream, 0x23, "job-password-supported", 0); // 0 = 不支持
-                }
-
-                if (shouldInclude("job-password-encryption-supported"))
-                {
-                    WriteStringAttribute(stream, 0x44, "job-password-encryption-supported", "none");
-                }
+                // 作业密码：本服务不支持，直接不声明这两个属性。
+                // 注意：job-password-supported 规范要求是 4~255 的整数，写成枚举 0
+                // 会被 CUPS 判为非法（client-error-bad-request），进而导致 driverless 轮询失败。
 
                 // 强制作业属性（空列表表示无强制要求）
                 if (shouldInclude("printer-mandatory-job-attributes"))
@@ -838,6 +871,124 @@ namespace IppServer.Host.Ipp
             }
         }
 
+        // ---------------- IPP collection 编码（RFC 8010）----------------
+        // media-col-database 等属性是 collection 类型：0x34 开始、0x4A 成员名、
+        // 0x37 结束。缺少它时 cups-filters 的 driverless 无法生成 PPD，
+        // 图形界面会提示"添加打印机失败"。
+
+        private static void WriteBegCollection(Stream stream, string name)
+        {
+            var nameBytes = string.IsNullOrEmpty(name) ? null : Encoding.ASCII.GetBytes(name);
+            stream.WriteByte(0x34);
+            var nameLength = nameBytes?.Length ?? 0;
+            stream.WriteByte((byte)(nameLength >> 8));
+            stream.WriteByte((byte)(nameLength & 0xFF));
+            if (nameLength > 0)
+            {
+                stream.Write(nameBytes, 0, nameLength);
+            }
+
+            stream.WriteByte(0);
+            stream.WriteByte(0);
+        }
+
+        private static void WriteMemberName(Stream stream, string memberName)
+        {
+            var valueBytes = Encoding.ASCII.GetBytes(memberName ?? string.Empty);
+            stream.WriteByte(0x4A);
+            stream.WriteByte(0);
+            stream.WriteByte(0);
+            stream.WriteByte((byte)(valueBytes.Length >> 8));
+            stream.WriteByte((byte)(valueBytes.Length & 0xFF));
+            stream.Write(valueBytes, 0, valueBytes.Length);
+        }
+
+        private static void WriteEndCollection(Stream stream)
+        {
+            stream.WriteByte(0x37);
+            stream.WriteByte(0);
+            stream.WriteByte(0);
+            stream.WriteByte(0);
+            stream.WriteByte(0);
+        }
+
+        private static void WriteCollectionInt(Stream stream, int value)
+        {
+            stream.WriteByte(0x21);
+            stream.WriteByte(0);
+            stream.WriteByte(0);
+            stream.WriteByte(0);
+            stream.WriteByte(4);
+            WriteInt32Raw(stream, value);
+        }
+
+        private static void WriteCollectionKeyword(Stream stream, string value)
+        {
+            var bytes = Encoding.ASCII.GetBytes(value ?? string.Empty);
+            stream.WriteByte(0x44);
+            stream.WriteByte(0);
+            stream.WriteByte(0);
+            stream.WriteByte((byte)(bytes.Length >> 8));
+            stream.WriteByte((byte)(bytes.Length & 0xFF));
+            stream.Write(bytes, 0, bytes.Length);
+        }
+
+        /// <summary>
+        /// 写入一个 media-col 条目（单位 1/100 毫米）。
+        /// 注意编码：第一个条目的 begCollection 由调用方负责（带属性名），
+        /// 后续条目各自用无名的 begCollection 开始 —— 这是 CUPS 实测编码，
+        /// 多包一层会被 libcups 判为 "attribute name is empty"。
+        /// </summary>
+        /// <summary>media-size-supported：1setOf collection，每项只有 x/y 尺寸</summary>
+        private static void WriteMediaSizeSupported(Stream stream, string name)
+        {
+            WriteBegCollection(stream, name);
+            WriteMemberName(stream, "x-dimension");
+            WriteCollectionInt(stream, 21000);
+            WriteMemberName(stream, "y-dimension");
+            WriteCollectionInt(stream, 29700);
+            WriteEndCollection(stream);
+
+            WriteBegCollection(stream, null);
+            WriteMemberName(stream, "x-dimension");
+            WriteCollectionInt(stream, 21600);
+            WriteMemberName(stream, "y-dimension");
+            WriteCollectionInt(stream, 27940);
+            WriteEndCollection(stream);
+        }
+        private static void WriteMediaColEntry(Stream stream, int width, int height, int margin)
+        {
+            WriteMemberName(stream, "media-size");
+            WriteBegCollection(stream, null);
+            WriteMemberName(stream, "x-dimension");
+            WriteCollectionInt(stream, width);
+            WriteMemberName(stream, "y-dimension");
+            WriteCollectionInt(stream, height);
+            WriteEndCollection(stream);
+
+            WriteMemberName(stream, "media-bottom-margin");
+            WriteCollectionInt(stream, margin);
+            WriteMemberName(stream, "media-left-margin");
+            WriteCollectionInt(stream, margin);
+            WriteMemberName(stream, "media-right-margin");
+            WriteCollectionInt(stream, margin);
+            WriteMemberName(stream, "media-top-margin");
+            WriteCollectionInt(stream, margin);
+            WriteMemberName(stream, "media-type");
+            WriteCollectionKeyword(stream, "stationery");
+            WriteEndCollection(stream);
+        }
+
+        private static void WriteMediaColDatabase(Stream stream, string name)
+        {
+            // 条目 1（begCollection 带属性名）
+            WriteBegCollection(stream, name);
+            WriteMediaColEntry(stream, 21000, 29700, 423);   // A4
+
+            // 条目 2（无名 begCollection）
+            WriteBegCollection(stream, null);
+            WriteMediaColEntry(stream, 21600, 27940, 423);   // Letter
+        }
         private static void WriteStringAttribute(Stream stream, byte tag, string name, string value)
         {
             // 根据 IPP 规范：
