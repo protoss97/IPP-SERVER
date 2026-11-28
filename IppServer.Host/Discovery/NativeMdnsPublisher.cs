@@ -426,14 +426,24 @@ namespace IppServer.Host.Discovery
                 return new List<string>(_txtRecord.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries));
             }
 
+            // 标准 Bonjour 打印机 TXT 键（RFC 6763 / Bonjour Printing Specification）。
+            // txtvers 与 qtotal 是必需项：缺少它们时，部分发现界面（例如麒麟控制中心的
+            // 打印机面板）会直接忽略该服务，表现为"发现不到打印机"。
             var entries = new List<string>
             {
+                "txtvers=1",                                     // 必需：TXT 记录版本
+                "qtotal=1",                                      // 必需：该服务对应的队列数量
                 "rp=printers/" + _queueName,
                 "ty=" + _printerName,
-                "pdl=application/pdf,application/octet-stream",   // 必须声明 PDF：CUPS 无驱动发现时据此选择发送格式
+                "product=(" + _printerName + ")",
+                "pdl=application/pdf,image/pwg-raster,application/octet-stream", // 必须声明 PDF/PWG：无驱动发现据此选择发送格式
                 "adminurl=http://" + _hostName + ":" + _port + "/",
                 "UUID=" + BuildStableUuid(),
-                "note=IPP Server"
+                "note=IPP Server",
+                "printer-state=3",                               // 3 = idle
+                "usb_MFG=IPP Server",
+                "usb_MDL=" + _printerName,
+                "PaperMax=legal-A4"
             };
 
             return entries;
