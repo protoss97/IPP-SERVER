@@ -1834,7 +1834,16 @@ namespace IppServer.Host
                     timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                     timeoutCts.CancelAfter(PrintJobTimeout);
                     
-                    WindowsPrinterDispatcher.SendToPrinter(printerName, ippRequest.DocumentData, docName, timeoutCts.Token);
+                    // 与 Print-Job 保持一致：PDF 走服务端渲染（CUPS 常用 Create-Job + Send-Document 提交）
+                    if (IsPdfPayload(ippRequest.DocumentData))
+                    {
+                        var pages = Printing.PdfRenderer.PrintPdf(ippRequest.DocumentData, printerName, docName, 300);
+                        Log($"[{clientIp}] PDF 服务端渲染完成（Send-Document）：{pages} 页 → 已提交打印机");
+                    }
+                    else
+                    {
+                        WindowsPrinterDispatcher.SendToPrinter(printerName, ippRequest.DocumentData, docName, timeoutCts.Token);
+                    }
                     var duration = (DateTime.Now - startTime).TotalSeconds;
                     
                     Log($"[{clientIp}] 文档发送成功：打印机 '{printerName}'，耗时：{duration:F2} 秒");
