@@ -37,7 +37,6 @@
     <EmbeddedResource Include="WebUI\logo.png" />
     <EmbeddedResource Include="WebUI\restriction.html" />
     <EmbeddedResource Include="WebUI\restriction.js" />
-    <EmbeddedResource Include="..\IppPrinterInstallHelper\bin\Release\net462\IppPrinterInstallHelper.exe" Link="ClientTools\IppPrinterInstallHelper.exe" />
   </ItemGroup>
 </Project>
 
