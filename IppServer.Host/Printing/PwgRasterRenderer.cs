@@ -159,29 +159,74 @@ namespace IppServer.Host.Printing
                 var header = ReadHeader(data, pos);
                 pos += PageHeaderSize;
 
+                if (header.BytesPerLine <= 0 && header.Width > 0)
+                {
+                    header.BytesPerLine = (header.Width * header.BitsPerPixel + 7) / 8;
+                }
+
                 if (header.Width <= 0 || header.Height <= 0 || header.BytesPerLine <= 0)
                 {
                     break;
                 }
 
-                var pageBytes = header.BytesPerLine * header.Height;
-                var raster = new byte[pageBytes];
+                var raster = new byte[header.BytesPerLine * header.Height];
+                var line = new byte[header.BytesPerLine];
+                var y = 0;
 
-                int consumed;
-                if (TryDecodeRle(data, pos, pageBytes, header.BytesPerLine, raster))
+                while (y < header.Height && pos < data.Length)
                 {
-                    consumed = LastRleConsumed;
-                }
-                else
-                {
-                    // 回退：按原始数据拷贝
-                    var copy = Math.Min(pageBytes, data.Length - pos);
-                    Array.Copy(data, pos, raster, 0, copy);
-                    consumed = copy;
+                    // 规范 5102.4 4.3：每行以「重复次数-1」的一个字节开始
+                    var repeat = data[pos++] + 1;
+                    Array.Clear(line, 0, line.Length);
+
+                    var outPos = 0;
+                    while (outPos < header.BytesPerLine && pos < data.Length)
+                    {
+                        var control = data[pos++];
+
+                        if (control < 128)
+                        {
+                            // 1~128 个重复的颜色值：控制字节为 count-1，随后是颜色字节
+                            if (pos >= data.Length)
+                            {
+                                break;
+                            }
+
+                            var value = data[pos++];
+                            var count = Math.Min(control + 1, header.BytesPerLine - outPos);
+                            for (var k = 0; k < count; k++)
+                            {
+                                line[outPos++] = value;
+                            }
+                        }
+                        else
+                        {
+                            // 2~128 个非重复颜色值：控制字节为 257-count，随后是 count 个颜色字节
+                            var count = Math.Min(257 - control, header.BytesPerLine - outPos);
+                            if (pos + count > data.Length)
+                            {
+                                count = data.Length - pos;
+                            }
+
+                            if (count <= 0)
+                            {
+                                break;
+                            }
+
+                            Array.Copy(data, pos, line, outPos, count);
+                            pos += count;
+                            outPos += count;
+                        }
+                    }
+
+                    for (var r = 0; r < repeat && y < header.Height; r++)
+                    {
+                        Array.Copy(line, 0, raster, y * header.BytesPerLine, header.BytesPerLine);
+                        y++;
+                    }
                 }
 
                 result.Add(BuildBitmap(header, raster));
-                pos += consumed;
             }
 
             return result;
@@ -209,84 +254,6 @@ namespace IppServer.Host.Printing
             }
 
             return (data[offset] << 24) | (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3];
-        }
-
-        [ThreadStatic]
-        private static int _lastRleConsumed;
-
-        private static int LastRleConsumed => _lastRleConsumed;
-
-        /// <summary>
-        /// CUPS 的 PackBits 变体 RLE：
-        ///   n(1..127)   → 后续 n 字节为字面量
-        ///   n(129..255) → 下一字节重复 (257-n) 次
-        ///   0           → 行尾填充，忽略
-        /// </summary>
-        private static bool TryDecodeRle(byte[] data, int start, int pageBytes, int bytesPerLine, byte[] output)
-        {
-            var src = start;
-            var dst = 0;
-            var linesDone = 0;
-            var totalLines = pageBytes / bytesPerLine;
-
-            while (linesDone < totalLines)
-            {
-                var lineOut = 0;
-
-                while (lineOut < bytesPerLine)
-                {
-                    if (src >= data.Length)
-                    {
-                        _lastRleConsumed = src - start;
-                        return false;
-                    }
-
-                    var count = data[src++];
-
-                    if (count == 0)
-                    {
-                        continue;
-                    }
-
-                    if (count < 128)
-                    {
-                        var take = Math.Min(count, bytesPerLine - lineOut);
-                        if (src + take > data.Length)
-                        {
-                            _lastRleConsumed = src - start;
-                            return false;
-                        }
-
-                        Array.Copy(data, src, output, dst, take);
-                        src += take;
-                        dst += take;
-                        lineOut += take;
-                    }
-                    else
-                    {
-                        if (src >= data.Length)
-                        {
-                            _lastRleConsumed = src - start;
-                            return false;
-                        }
-
-                        var value = data[src++];
-                        var take = Math.Min(257 - count, bytesPerLine - lineOut);
-
-                        for (var i = 0; i < take; i++)
-                        {
-                            output[dst++] = value;
-                        }
-
-                        lineOut += take;
-                    }
-                }
-
-                linesDone++;
-            }
-
-            _lastRleConsumed = src - start;
-            return true;
         }
 
         private static Bitmap BuildBitmap(PageHeader header, byte[] raster)
