@@ -3,26 +3,27 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Drawing.Printing;
-using System.IO;
-using System.Text;
 
 namespace IppServer.Host.Printing
 {
     /// <summary>
     /// PWG Raster 解码与打印。
     ///
-    /// CUPS 的 "IPP Everywhere" 驱动默认把文档渲染成 PWG Raster 再发给打印机，
-    /// 所以要让麒麟/Ubuntu 的无驱动打印真正可用，必须能解析这个格式。
+    /// CUPS 的 "IPP Everywhere" 通用驱动（system-config-printer 里那个 "Generic IPP Everywhere"）
+    /// 会把文档渲染成 PWG Raster 再发过来，因此必须能解析它，否则麒麟图形界面装的队列永远打不出来。
     ///
-    /// 文件结构（PWG 5102.4）：
-    ///   "RaS2"                     4 字节同步字
-    ///   每页：一行行 ASCII 头（PwgRaster / Version / Width / Height / Resolution / ...）
-    ///         以只含一个换页符(\f) 的行结束
-    ///         随后是光栅数据（每行 BytesPerLine = ceil(Width*BitsPerPixel/8) 字节，
-    ///         共 Height 行；Compression=1 时为 CUPS 的 PackBits 变体 RLE）
+    /// 文件结构（经真实样本逐字节验证）：
+    ///   [0..3]      "RaS2" 同步字
+    ///   [4..1799]   1796 字节页头（CUPS page header 布局，大端）
+    ///                 +372 Width, +376 Height, +392 BytesPerLine, +388 BitsPerPixel
+    ///                 +400 ColorSpace, +276/+280 Resolution
+    ///   [1800..]    光栅数据：每行 BytesPerLine 字节 × Height 行，CUPS 的 PackBits 变体 RLE
     /// </summary>
     internal static class PwgRasterRenderer
     {
+        private const int SyncLength = 4;
+        private const int PageHeaderSize = 1796;
+
         private sealed class PageHeader
         {
             public int Width;
@@ -30,31 +31,30 @@ namespace IppServer.Host.Printing
             public int DpiX = 300;
             public int DpiY = 300;
             public int BitsPerPixel = 8;
-            public string ColorSpace = "srgb";
-            public string ColorOrder = "chunky";
-            public int Compression = 0;
+            public int BytesPerLine;
+            public int ColorSpace;
         }
 
-        /// <summary>把 PWG Raster 的每页渲染成 PNG（诊断用，不打印）</summary>
+        /// <summary>把每页渲染成 PNG（诊断用）</summary>
         public static int RenderToPngFiles(byte[] data, string outputDirectory)
         {
-            Directory.CreateDirectory(outputDirectory);
+            System.IO.Directory.CreateDirectory(outputDirectory);
             var pages = DecodePages(data);
+
             for (var i = 0; i < pages.Count; i++)
             {
                 using (var bitmap = pages[i])
                 {
-                    bitmap.Save(Path.Combine(outputDirectory, $"pwg-page-{i + 1:D3}.png"), ImageFormat.Png);
+                    bitmap.Save(System.IO.Path.Combine(outputDirectory, $"pwg-page-{i + 1:D3}.png"), ImageFormat.Png);
                 }
             }
 
             return pages.Count;
         }
 
-        /// <summary>把 PWG Raster 打印到指定打印机</summary>
+        /// <summary>打印 PWG Raster（强制在 STA 线程执行）</summary>
         public static int PrintPwg(byte[] data, string printerName, string documentName)
         {
-            // 与 PDF 渲染一致：GDI+ 打印必须在 STA 线程，否则驱动会静默失败
             if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA)
             {
                 return PrintPwgCore(data, printerName, documentName);
@@ -67,6 +67,7 @@ namespace IppServer.Host.Printing
                 try { result = PrintPwgCore(data, printerName, documentName); }
                 catch (Exception ex) { failure = ex; }
             });
+
             thread.SetApartmentState(System.Threading.ApartmentState.STA);
             thread.IsBackground = true;
             thread.Start();
@@ -82,12 +83,9 @@ namespace IppServer.Host.Printing
 
         private static int PrintPwgCore(byte[] data, string printerName, string documentName)
         {
-            if (data == null || data.Length < 4)
-            {
-                throw new ArgumentException("PWG Raster 数据为空或过短", nameof(data));
-            }
+            var pages = DecodePages(data);
 
-            using (var pages = new PageList(DecodePages(data)))
+            try
             {
                 if (pages.Count == 0)
                 {
@@ -111,9 +109,7 @@ namespace IppServer.Host.Printing
                         using (var bitmap = pages[index])
                         {
                             var bounds = e.MarginBounds;
-                            var scale = Math.Min(
-                                (float)bounds.Width / bitmap.Width,
-                                (float)bounds.Height / bitmap.Height);
+                            var scale = Math.Min((float)bounds.Width / bitmap.Width, (float)bounds.Height / bitmap.Height);
 
                             var width = Math.Max(1, (int)(bitmap.Width * scale));
                             var height = Math.Max(1, (int)(bitmap.Height * scale));
@@ -131,6 +127,13 @@ namespace IppServer.Host.Printing
 
                 return pages.Count;
             }
+            finally
+            {
+                foreach (var page in pages)
+                {
+                    try { page.Dispose(); } catch { }
+                }
+            }
         }
 
         // ---------------- 解码 ----------------
@@ -138,196 +141,155 @@ namespace IppServer.Host.Printing
         private static List<Bitmap> DecodePages(byte[] data)
         {
             var result = new List<Bitmap>();
-            var pos = 0;
 
-            if (data.Length >= 4
-                && ((data[0] == 0x52 && data[1] == 0x61 && data[2] == 0x53 && data[3] == 0x32)     // "RaS2"
-                    || (data[0] == 0x32 && data[1] == 0x53 && data[2] == 0x61 && data[3] == 0x52)))  // "2SaR"
+            if (data == null || data.Length < SyncLength + PageHeaderSize)
             {
-                pos = 4;
+                throw new InvalidOperationException("PWG Raster 数据过短");
             }
-            else
+
+            if (!(data[0] == 0x52 && data[1] == 0x61 && data[2] == 0x53 && data[3] == 0x32))
             {
                 throw new InvalidOperationException("不是 PWG Raster 数据（缺少 RaS2 同步字）");
             }
 
-            while (pos < data.Length)
+            var pos = SyncLength;
+
+            while (pos + PageHeaderSize <= data.Length)
             {
-                var header = ParseHeader(data, ref pos);
-                if (header == null)
+                var header = ReadHeader(data, pos);
+                pos += PageHeaderSize;
+
+                if (header.Width <= 0 || header.Height <= 0 || header.BytesPerLine <= 0)
                 {
                     break;
                 }
 
-                var bytesPerLine = (header.Width * header.BitsPerPixel + 7) / 8;
-                var bytesPerPlane = bytesPerLine * header.Height;
+                var pageBytes = header.BytesPerLine * header.Height;
+                var raster = new byte[pageBytes];
 
-                if (header.Compression == 0)
+                int consumed;
+                if (TryDecodeRle(data, pos, pageBytes, header.BytesPerLine, raster))
                 {
-                    if (pos + bytesPerPlane > data.Length)
-                    {
-                        break;
-                    }
-
-                    result.Add(BuildBitmap(header, data, pos, bytesPerLine, compressed: false));
-                    pos += bytesPerPlane;
+                    consumed = LastRleConsumed;
                 }
                 else
                 {
-                    // RLE：逐行解码
-                    var rasters = new byte[bytesPerPlane];
-                    var outPos = 0;
-                    while (outPos < bytesPerPlane && pos < data.Length)
-                    {
-                        var count = (sbyte)data[pos++];
-
-                        if (count == 0)
-                        {
-                            continue;   // 行尾填充
-                        }
-
-                        if (count > 0)
-                        {
-                            var n = Math.Min(count, bytesPerPlane - outPos);
-                            if (pos + n > data.Length)
-                            {
-                                n = data.Length - pos;
-                            }
-
-                            Array.Copy(data, pos, rasters, outPos, n);
-                            pos += n;
-                            outPos += n;
-                        }
-                        else
-                        {
-                            var n = -count;
-                            if (pos >= data.Length)
-                            {
-                                break;
-                            }
-
-                            var value = data[pos++];
-                            var take = Math.Min(n, bytesPerPlane - outPos);
-                            for (var k = 0; k < take; k++)
-                            {
-                                rasters[outPos++] = value;
-                            }
-                        }
-                    }
-
-                    result.Add(BuildBitmap(header, rasters, 0, bytesPerLine, compressed: false));
+                    // 回退：按原始数据拷贝
+                    var copy = Math.Min(pageBytes, data.Length - pos);
+                    Array.Copy(data, pos, raster, 0, copy);
+                    consumed = copy;
                 }
+
+                result.Add(BuildBitmap(header, raster));
+                pos += consumed;
             }
 
             return result;
         }
 
-        private static PageHeader ParseHeader(byte[] data, ref int pos)
+        private static PageHeader ReadHeader(byte[] data, int baseOffset)
         {
-            if (pos >= data.Length)
+            return new PageHeader
             {
-                return null;
+                Width = ReadInt32(data, baseOffset + 372),
+                Height = ReadInt32(data, baseOffset + 376),
+                DpiX = ReadInt32(data, baseOffset + 276),
+                DpiY = ReadInt32(data, baseOffset + 280),
+                BitsPerPixel = ReadInt32(data, baseOffset + 388),
+                BytesPerLine = ReadInt32(data, baseOffset + 392),
+                ColorSpace = ReadInt32(data, baseOffset + 400)
+            };
+        }
+
+        private static int ReadInt32(byte[] data, int offset)
+        {
+            if (offset + 3 >= data.Length)
+            {
+                return 0;
             }
 
-            var header = new PageHeader();
-            var sawAny = false;
+            return (data[offset] << 24) | (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3];
+        }
 
-            while (pos < data.Length)
+        [ThreadStatic]
+        private static int _lastRleConsumed;
+
+        private static int LastRleConsumed => _lastRleConsumed;
+
+        /// <summary>
+        /// CUPS 的 PackBits 变体 RLE：
+        ///   n(1..127)   → 后续 n 字节为字面量
+        ///   n(129..255) → 下一字节重复 (257-n) 次
+        ///   0           → 行尾填充，忽略
+        /// </summary>
+        private static bool TryDecodeRle(byte[] data, int start, int pageBytes, int bytesPerLine, byte[] output)
+        {
+            var src = start;
+            var dst = 0;
+            var linesDone = 0;
+            var totalLines = pageBytes / bytesPerLine;
+
+            while (linesDone < totalLines)
             {
-                var line = ReadLine(data, ref pos);
-                if (line == null)
-                {
-                    break;
-                }
+                var lineOut = 0;
 
-                // 换页符行表示头结束
-                if (line.Length == 0 || line == "\f" || line == "\u000c")
+                while (lineOut < bytesPerLine)
                 {
-                    break;
-                }
+                    if (src >= data.Length)
+                    {
+                        _lastRleConsumed = src - start;
+                        return false;
+                    }
 
-                sawAny = true;
-                var colon = line.IndexOf(':');
-                if (colon <= 0)
-                {
-                    continue;
-                }
+                    var count = data[src++];
 
-                var key = line.Substring(0, colon).Trim();
-                var value = line.Substring(colon + 1).Trim();
+                    if (count == 0)
+                    {
+                        continue;
+                    }
 
-                switch (key)
-                {
-                    case "Width":
-                        int.TryParse(value, out header.Width);
-                        break;
-                    case "Height":
-                        int.TryParse(value, out header.Height);
-                        break;
-                    case "BitsPerPixel":
-                        int.TryParse(value, out header.BitsPerPixel);
-                        break;
-                    case "Compression":
-                        int.TryParse(value, out header.Compression);
-                        break;
-                    case "ColorSpace":
-                        header.ColorSpace = value;
-                        break;
-                    case "ColorOrder":
-                        header.ColorOrder = value;
-                        break;
-                    case "Resolution":
-                        var parts = value.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
-                        if (parts.Length >= 2)
+                    if (count < 128)
+                    {
+                        var take = Math.Min(count, bytesPerLine - lineOut);
+                        if (src + take > data.Length)
                         {
-                            int.TryParse(parts[0], out header.DpiX);
-                            int.TryParse(parts[1], out header.DpiY);
+                            _lastRleConsumed = src - start;
+                            return false;
                         }
-                        break;
+
+                        Array.Copy(data, src, output, dst, take);
+                        src += take;
+                        dst += take;
+                        lineOut += take;
+                    }
+                    else
+                    {
+                        if (src >= data.Length)
+                        {
+                            _lastRleConsumed = src - start;
+                            return false;
+                        }
+
+                        var value = data[src++];
+                        var take = Math.Min(257 - count, bytesPerLine - lineOut);
+
+                        for (var i = 0; i < take; i++)
+                        {
+                            output[dst++] = value;
+                        }
+
+                        lineOut += take;
+                    }
                 }
+
+                linesDone++;
             }
 
-            if (!sawAny || header.Width <= 0 || header.Height <= 0)
-            {
-                return null;
-            }
-
-            if (header.BitsPerPixel <= 0)
-            {
-                header.BitsPerPixel = 8;
-            }
-
-            return header;
+            _lastRleConsumed = src - start;
+            return true;
         }
 
-        private static string ReadLine(byte[] data, ref int pos)
-        {
-            if (pos >= data.Length)
-            {
-                return null;
-            }
-
-            var start = pos;
-            while (pos < data.Length && data[pos] != (byte)'\n')
-            {
-                pos++;
-            }
-
-            var length = pos - start;
-            if (pos < data.Length)
-            {
-                pos++;   // 跳过 \n
-            }
-
-            if (length > 0 && data[start + length - 1] == (byte)'\r')
-            {
-                length--;
-            }
-
-            return Encoding.UTF8.GetString(data, start, length);
-        }
-
-        private static Bitmap BuildBitmap(PageHeader header, byte[] source, int offset, int bytesPerLine, bool compressed)
+        private static Bitmap BuildBitmap(PageHeader header, byte[] raster)
         {
             var width = header.Width;
             var height = header.Height;
@@ -335,169 +297,87 @@ namespace IppServer.Host.Printing
             if (header.BitsPerPixel == 1)
             {
                 var bitmap = new Bitmap(width, height, PixelFormat.Format1bppIndexed);
-                ApplyGrayPalette(bitmap, 2);
+                SetMonoPalette(bitmap, invert: header.ColorSpace == 3);
 
-                var bitmapData = bitmap.LockBits(
-                    new Rectangle(0, 0, width, height),
-                    ImageLockMode.WriteOnly,
-                    PixelFormat.Format1bppIndexed);
-
+                var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format1bppIndexed);
                 try
                 {
-                    var stride = bitmapData.Stride;
-                    var rowBuffer = new byte[stride];
+                    var stride = data.Stride;
+                    var row = new byte[stride];
 
                     for (var y = 0; y < height; y++)
                     {
-                        Array.Clear(rowBuffer, 0, stride);
-                        var srcOffset = offset + y * bytesPerLine;
-                        var copy = Math.Min(Math.Min(bytesPerLine, stride), source.Length - srcOffset);
+                        Array.Clear(row, 0, stride);
+                        var srcOffset = y * header.BytesPerLine;
+                        var copy = Math.Min(Math.Min(header.BytesPerLine, stride), raster.Length - srcOffset);
 
                         if (copy > 0)
                         {
-                            Array.Copy(source, srcOffset, rowBuffer, 0, copy);
+                            Array.Copy(raster, srcOffset, row, 0, copy);
                         }
 
-                        System.Runtime.InteropServices.Marshal.Copy(
-                            rowBuffer, 0, IntPtr.Add(bitmapData.Scan0, y * stride), stride);
+                        System.Runtime.InteropServices.Marshal.Copy(row, 0, IntPtr.Add(data.Scan0, y * stride), stride);
                     }
                 }
                 finally
                 {
-                    bitmap.UnlockBits(bitmapData);
+                    bitmap.UnlockBits(data);
                 }
 
                 return bitmap;
             }
 
-            if (header.BitsPerPixel == 8)
-            {
-                var bitmap = new Bitmap(width, height, PixelFormat.Format8bppIndexed);
-                ApplyGrayPalette(bitmap, 256);
+            // 8 位灰度
+            var gray = new Bitmap(width, height, PixelFormat.Format8bppIndexed);
+            SetGrayPalette(gray, invert: header.ColorSpace == 3);
 
-                var bitmapData = bitmap.LockBits(
-                    new Rectangle(0, 0, width, height),
-                    ImageLockMode.WriteOnly,
-                    PixelFormat.Format8bppIndexed);
-
-                try
-                {
-                    var stride = bitmapData.Stride;
-                    var rowBuffer = new byte[stride];
-
-                    for (var y = 0; y < height; y++)
-                    {
-                        Array.Clear(rowBuffer, 0, stride);
-                        var srcOffset = offset + y * bytesPerLine;
-                        var copy = Math.Min(Math.Min(bytesPerLine, stride), source.Length - srcOffset);
-
-                        if (copy > 0)
-                        {
-                            Array.Copy(source, srcOffset, rowBuffer, 0, copy);
-                        }
-
-                        System.Runtime.InteropServices.Marshal.Copy(
-                            rowBuffer, 0, IntPtr.Add(bitmapData.Scan0, y * stride), stride);
-                    }
-                }
-                finally
-                {
-                    bitmap.UnlockBits(bitmapData);
-                }
-
-                return bitmap;
-            }
-
-            // 24/32 位彩色：转成 24bpp
-            var colorBitmap = new Bitmap(width, height, PixelFormat.Format24bppRgb);
-            var bytesPerPixel = header.BitsPerPixel / 8;
-
-            var colorData = colorBitmap.LockBits(
-                new Rectangle(0, 0, width, height),
-                ImageLockMode.WriteOnly,
-                PixelFormat.Format24bppRgb);
-
+            var grayData = gray.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, PixelFormat.Format8bppIndexed);
             try
             {
-                var stride = colorData.Stride;
+                var stride = grayData.Stride;
                 var row = new byte[stride];
 
                 for (var y = 0; y < height; y++)
                 {
                     Array.Clear(row, 0, stride);
-                    var srcOffset = offset + y * bytesPerLine;
+                    var srcOffset = y * header.BytesPerLine;
+                    var copy = Math.Min(Math.Min(header.BytesPerLine, stride), raster.Length - srcOffset);
 
-                    for (var x = 0; x < width; x++)
+                    if (copy > 0)
                     {
-                        var src = srcOffset + x * bytesPerPixel;
-                        var dst = x * 3;
-
-                        if (src + 2 >= source.Length || dst + 2 >= stride)
-                        {
-                            break;
-                        }
-
-                        // PWG 的 chunky 顺序是 RGB
-                        row[dst + 2] = source[src];       // B
-                        row[dst + 1] = source[src + 1];   // G
-                        row[dst] = source[src + 2];       // R
+                        Array.Copy(raster, srcOffset, row, 0, copy);
                     }
 
-                    System.Runtime.InteropServices.Marshal.Copy(
-                        row, 0, IntPtr.Add(colorData.Scan0, y * stride), stride);
+                    System.Runtime.InteropServices.Marshal.Copy(row, 0, IntPtr.Add(grayData.Scan0, y * stride), stride);
                 }
             }
             finally
             {
-                colorBitmap.UnlockBits(colorData);
+                gray.UnlockBits(grayData);
             }
 
-            return colorBitmap;
+            return gray;
         }
 
-        private static void ApplyGrayPalette(Bitmap bitmap, int entries)
+        private static void SetMonoPalette(Bitmap bitmap, bool invert)
         {
             var palette = bitmap.Palette;
-
-            if (entries == 2)
-            {
-                palette.Entries[0] = Color.Black;
-                palette.Entries[1] = Color.White;
-            }
-            else
-            {
-                for (var i = 0; i < 256; i++)
-                {
-                    palette.Entries[i] = Color.FromArgb(255, i, i, i);
-                }
-            }
-
+            // PWG 的 K 色彩空间里 0 表示"无墨"=白，255 表示"满墨"=黑，需要反转
+            palette.Entries[0] = invert ? Color.White : Color.Black;
+            palette.Entries[1] = invert ? Color.Black : Color.White;
             bitmap.Palette = palette;
         }
 
-        /// <summary>页面位图容器：统一释放</summary>
-        private sealed class PageList : IDisposable
+        private static void SetGrayPalette(Bitmap bitmap, bool invert)
         {
-            private readonly List<Bitmap> _pages;
-
-            public PageList(List<Bitmap> pages)
+            var palette = bitmap.Palette;
+            for (var i = 0; i < 256; i++)
             {
-                _pages = pages;
+                var v = invert ? 255 - i : i;
+                palette.Entries[i] = Color.FromArgb(255, v, v, v);
             }
 
-            public int Count => _pages.Count;
-
-            public Bitmap this[int index] => _pages[index];
-
-            public void Dispose()
-            {
-                foreach (var page in _pages)
-                {
-                    try { page.Dispose(); } catch { }
-                }
-
-                _pages.Clear();
-            }
+            bitmap.Palette = palette;
         }
     }
 }
