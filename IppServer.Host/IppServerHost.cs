@@ -1734,12 +1734,11 @@ namespace IppServer.Host
                 var now = DateTime.Now;
                 removedByCleanup = CleanupCompletedJobs(jobList, now);
                 
-                // 返回未完成的作业（pending=3, processing=5）和最近完成的作业（completed=9，短时间内）
+                // 按 RFC 8011：Get-Jobs 默认（which-jobs=not-completed）只返回**未完成**的作业。
+                // 之前把 120 秒内完成的作业也返回，导致客户端一直认为"服务端作业还在"，
+                // 本地作业要等保留期结束才消失（实测 1~2 分钟）。
                 activeJobs = jobList
-                    .Where(j => 
-                        j.JobState == 3 || j.JobState == 5 || // pending 和 processing
-                        (j.JobState == 9 && j.CompletedTime != DateTime.MaxValue &&
-                         (now - j.CompletedTime).TotalSeconds <= CompletedJobVisibleSeconds)) // 最近完成的作业
+                    .Where(j => j.JobState == 3 || j.JobState == 4 || j.JobState == 5 || j.JobState == 6)
                     .Select(j => new Ipp.JobInfo { JobId = j.JobId, JobState = j.JobState, JobUri = j.JobUri, JobName = j.JobName })
                     .ToList();
                 var jobStates = string.Join(", ", activeJobs.Select(j => $"job-id={j.JobId}, state={j.JobState}"));
