@@ -430,7 +430,7 @@ namespace IppServer.Host.Discovery
             {
                 "rp=printers/" + _queueName,
                 "ty=" + _printerName,
-                "pdl=application/octet-stream",
+                "pdl=application/pdf,application/octet-stream",   // 必须声明 PDF：CUPS 无驱动发现时据此选择发送格式
                 "adminurl=http://" + _hostName + ":" + _port + "/",
                 "UUID=" + BuildStableUuid(),
                 "note=IPP Server"
