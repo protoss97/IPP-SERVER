@@ -1288,7 +1288,9 @@ namespace IppServer.Host
             Log($"  载荷识别：{payloadInfo.ToLogLine()}");
             if (payloadInfo.NeedsRendering)
             {
-                Log($"  警告：客户端发送的是 {payloadInfo.Kind} 原文（未渲染），本服务不具备渲染能力，打印机可能无法输出。");
+                Log(payloadInfo.Kind == "PDF"
+                    ? $"  PDF 将由服务端渲染后打印（客户端无需安装驱动）"
+                    : $"  警告：客户端发送的是 {payloadInfo.Kind} 原文，当前仅 PDF 支持服务端渲染，该格式可能无法输出。");
             }
             Log($"  目标：队列 '{queueName}' -> 打印机 '{printerName}'");
 
@@ -2743,7 +2745,17 @@ namespace IppServer.Host
                     int spoolerJobId = 0;
                     try
                     {
-                        spoolerJobId = WindowsPrinterDispatcher.SendToPrinter(printerName, documentData, docName, timeoutCts.Token);
+                        // PDF：服务端渲染后用本机驱动打印（客户端无需安装驱动）
+                        if (IsPdfPayload(documentData))
+                        {
+                            var pages = Printing.PdfRenderer.PrintPdf(documentData, printerName, docName, 300);
+                            spoolerJobId = 0;   // 走渲染路径，没有独立的 spooler 作业号可轮询
+                            Log($"[{clientIp}] PDF 服务端渲染完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
+                        }
+                        else
+                        {
+                            spoolerJobId = WindowsPrinterDispatcher.SendToPrinter(printerName, documentData, docName, timeoutCts.Token);
+                        }
                     }
                     finally
                     {
@@ -2760,10 +2772,10 @@ namespace IppServer.Host
                     // 轮询 spooler 中该作业的真实状态。
                     // 写进队列 ≠ 打印完成：缺纸、卡纸、脱机都必须反映到 job-state，
                     // 否则客户端会在打印机根本没出纸的情况下看到"已完成"。
-                    var finished = false;
+                    var finished = spoolerJobId == 0;   // 渲染路径已由驱动完成提交
                     string problem = null;
                     var pollDeadline = DateTime.UtcNow.AddSeconds(90);
-                    while (DateTime.UtcNow < pollDeadline && !timeoutCts.IsCancellationRequested)
+                    while (spoolerJobId > 0 && DateTime.UtcNow < pollDeadline && !timeoutCts.IsCancellationRequested)
                     {
                         // 缺纸/卡纸/脱机体现在"打印机状态"上，而不是"作业状态"上
                         var printerStatus = WindowsPrinterDispatcher.QueryPrinterStatus(printerName);
@@ -2797,7 +2809,7 @@ namespace IppServer.Host
                         await Task.Delay(500).ConfigureAwait(false);
                     }
 
-                    if (!finished && problem == null)
+                    if (spoolerJobId > 0 && !finished && problem == null)
                     {
                         // 超时也必须给出结论：留在 processing 会让作业永远出现在 Get-Jobs 里，
                         // 客户端作业就永远不消失（实测缺纸时卡死）。
@@ -2909,6 +2921,14 @@ namespace IppServer.Host
             if ((status & WindowsPrinterDispatcher.PrinterStatusUserIntervention) != 0) parts.Add("需要人工干预");
 
             return parts.Count == 0 ? "打印机状态异常" : string.Join("；", parts);
+        }
+
+
+        /// <summary>载荷是否为 PDF 原文（魔术字节 %PDF）——是则走服务端渲染</summary>
+        private static bool IsPdfPayload(byte[] data)
+        {
+            return data != null && data.Length >= 4
+                   && data[0] == 0x25 && data[1] == 0x50 && data[2] == 0x44 && data[3] == 0x46;
         }
 
 

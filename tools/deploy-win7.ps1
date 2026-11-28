@@ -141,6 +141,22 @@ E ""
 E "[4] replace exe"
 $srcHash = Get-Md5 $SourceExe
 Copy-Item $SourceExe $TargetExe -Force
+
+# PDF 渲染所需原生库（PdfiumViewer 会从 exe 同级的 x64 目录加载）
+$sourceNativeDir = Join-Path (Split-Path $SourceExe -Parent) 'x64'
+$targetNativeDir = Join-Path (Split-Path $TargetExe -Parent) 'x64'
+# PdfiumViewer 托管库（未嵌入 exe，需与 exe 同目录）
+$sourceViewer = Join-Path (Split-Path $SourceExe -Parent) 'PdfiumViewer.dll'
+$targetViewer = Join-Path (Split-Path $TargetExe -Parent) 'PdfiumViewer.dll'
+if (Test-Path $sourceViewer) {
+    Copy-Item $sourceViewer $targetViewer -Force
+    Write-Host "  已复制 PdfiumViewer.dll -> $targetViewer"
+}
+if (Test-Path (Join-Path $sourceNativeDir 'pdfium.dll')) {
+    New-Item -ItemType Directory -Path $targetNativeDir -Force | Out-Null
+    Copy-Item (Join-Path $sourceNativeDir 'pdfium.dll') (Join-Path $targetNativeDir 'pdfium.dll') -Force
+    Write-Host "  已复制 pdfium.dll -> $targetNativeDir"
+}
 $dstHash = Get-Md5 $TargetExe
 E ("  source md5 = " + $srcHash)
 E ("  target md5 = " + $dstHash)

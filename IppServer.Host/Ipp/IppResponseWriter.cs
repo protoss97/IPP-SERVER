@@ -469,6 +469,9 @@ namespace IppServer.Host.Ipp
                     // 是最难排查的一类故障。等实现服务端渲染后再加入。
                     WriteStringAttribute(stream, 0x49, "document-format-supported", "application/octet-stream");
 
+                    // PDF 由服务端渲染后打印（客户端无需安装驱动），因此可以声明支持
+                    WriteStringAttribute(stream, 0x49, null, "application/pdf");
+
                     // 主机型(GDI)打印机只认自家驱动产生的私有光栅流，
                     // 声明 PCL/PS 属于虚假能力，故仅对非主机型打印机声明。
                     var printerKind = IppServer.Host.Diagnostics.PrinterKindDetector.DetectCached(printerName);

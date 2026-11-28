@@ -1,0 +1,202 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Printing;
+using System.IO;
+using PdfiumViewer;
+
+namespace IppServer.Host.Printing
+{
+    /// <summary>
+    /// 服务端渲染：把客户端发来的 PDF 渲染成位图，再用本机打印机驱动打印。
+    ///
+    /// 这是"无驱动客户端"能打印的前提：
+    ///   客户端（UOS/麒麟/macOS/手机）只发 PDF，不需要安装任何打印机驱动；
+    ///   服务端用 PDFium 渲染成位图，再交给 Windows 驱动（HP1018 驱动会把它转成 ZJS）。
+    /// </summary>
+    internal static class PdfRenderer
+    {
+        /// <summary>
+        /// 把 PDF 的每一页渲染成 PNG 文件（用于不打印的验证）。
+        /// 返回页数。
+        /// </summary>
+        public static int RenderToPngFiles(byte[] pdf, string outputDirectory, int dpi = 150)
+        {
+            if (pdf == null || pdf.Length == 0)
+            {
+                throw new ArgumentException("PDF 数据为空", nameof(pdf));
+            }
+
+            Directory.CreateDirectory(outputDirectory);
+
+            using (var document = OpenDocument(pdf))
+            {
+                for (var page = 0; page < document.PageCount; page++)
+                {
+                    using (var bitmap = RenderPage(document, page, dpi))
+                    {
+                        var path = Path.Combine(outputDirectory, $"page-{page + 1:D3}.png");
+                        bitmap.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                }
+
+                return document.PageCount;
+            }
+        }
+
+        /// <summary>
+        /// 把 PDF 打印到指定打印机（逐页渲染、逐页打印，避免大文档占用过多内存）。
+        /// </summary>
+        public static int PrintPdf(byte[] pdf, string printerName, string documentName, int dpi = 300)
+        {
+            if (pdf == null || pdf.Length == 0)
+            {
+                throw new ArgumentException("PDF 数据为空", nameof(pdf));
+            }
+
+            if (string.IsNullOrWhiteSpace(printerName))
+            {
+                throw new ArgumentException("打印机名为空", nameof(printerName));
+            }
+
+            using (var document = OpenDocument(pdf))
+            {
+                var pageCount = document.PageCount;
+
+                using (var printDocument = new PrintDocument())
+                {
+                    printDocument.PrinterSettings.PrinterName = printerName;
+                    printDocument.DocumentName = string.IsNullOrWhiteSpace(documentName) ? "IPP PDF Job" : documentName;
+
+                    if (!printDocument.PrinterSettings.IsValid)
+                    {
+                        throw new InvalidOperationException($"打印机 [{printerName}] 不可用");
+                    }
+
+                    var currentPage = 0;
+
+                    printDocument.PrintPage += (sender, e) =>
+                    {
+                        using (var bitmap = RenderPage(document, currentPage, dpi))
+                        {
+                            // 按页面可打印区域等比缩放绘制
+                            var bounds = e.MarginBounds;
+                            var scale = Math.Min(
+                                (float)bounds.Width / bitmap.Width,
+                                (float)bounds.Height / bitmap.Height);
+
+                            var width = Math.Max(1, (int)(bitmap.Width * scale));
+                            var height = Math.Max(1, (int)(bitmap.Height * scale));
+
+                            e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            e.Graphics.DrawImage(bitmap, bounds.X, bounds.Y, width, height);
+                        }
+
+                        currentPage++;
+                        e.HasMorePages = currentPage < pageCount;
+                    };
+
+                    printDocument.Print();
+                }
+
+                return pageCount;
+            }
+        }
+
+        private static readonly object InitLock = new object();
+        private static bool _pdfiumReady;
+
+        /// <summary>
+        /// 确保 PDFium 原生库就位。
+        /// pdfium.dll 以嵌入资源打包进 exe，首次使用时释放到 exe 同级的 x64\ 目录——
+        /// PdfiumViewer 会按默认规则在该目录查找原生库。
+        /// 若 exe 所在目录不可写（如 Program Files），则退回临时目录并加入 DLL 搜索路径。
+        /// </summary>
+        private static void EnsurePdfiumLoaded()
+        {
+            if (_pdfiumReady)
+            {
+                return;
+            }
+
+            lock (InitLock)
+            {
+                if (_pdfiumReady)
+                {
+                    return;
+                }
+
+                try
+                {
+                    var assembly = typeof(PdfRenderer).Assembly;
+                    using (var stream = assembly.GetManifestResourceStream("IppServer.Host.Native.pdfium.dll"))
+                    {
+                        if (stream == null)
+                        {
+                            return;
+                        }
+
+                        var bytes = new byte[stream.Length];
+                        stream.Read(bytes, 0, bytes.Length);
+
+                        if (!TryWriteNativeDll(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "x64"), bytes))
+                        {
+                            var fallback = Path.Combine(Path.GetTempPath(), "IppServerNative");
+                            if (TryWriteNativeDll(fallback, bytes))
+                            {
+                                SetDllDirectory(fallback);
+                            }
+                        }
+                    }
+                }
+                finally
+                {
+                    _pdfiumReady = true;
+                }
+            }
+        }
+
+        private static bool TryWriteNativeDll(string directory, byte[] bytes)
+        {
+            try
+            {
+                Directory.CreateDirectory(directory);
+                var path = Path.Combine(directory, "pdfium.dll");
+
+                // 已存在且大小一致则复用，避免每次启动重写 15MB
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length == bytes.Length)
+                {
+                    return true;
+                }
+
+                File.WriteAllBytes(path, bytes);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetDllDirectory(string lpPathName);
+
+        private static PdfDocument OpenDocument(byte[] pdf)
+        {
+            EnsurePdfiumLoaded();
+            // PdfiumViewer 需要一个流；用 MemoryStream 并保持打开（文档生命周期内有效）
+            var stream = new MemoryStream(pdf, writable: false);
+            return PdfDocument.Load(stream);
+        }
+
+        private static Bitmap RenderPage(PdfDocument document, int pageIndex, int dpi)
+        {
+            var size = document.PageSizes[pageIndex];
+            var widthPx = Math.Max(1, (int)Math.Round(size.Width / 72.0 * dpi));
+            var heightPx = Math.Max(1, (int)Math.Round(size.Height / 72.0 * dpi));
+
+            return (Bitmap)document.Render(pageIndex, widthPx, heightPx, dpi, dpi, true);
+        }
+    }
+}
