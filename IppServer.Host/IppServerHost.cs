@@ -1851,18 +1851,7 @@ namespace IppServer.Host
 
                 var sendPayloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
                 Log($"[{clientIp}]   载荷识别：{sendPayloadInfo.ToLogLine()}");
-                if (sendPayloadInfo.Kind == "PWG Raster")
-                {
-                    try
-                    {
-                        var dumpPath = System.IO.Path.Combine(
-                            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "IppServer", "logs", "pwg-sample.bin");
-                        System.IO.File.WriteAllBytes(dumpPath, ippRequest.DocumentData);
-                        Log($"[{clientIp}]   PWG 数据已保存：{dumpPath}（{ippRequest.DocumentData.Length} 字节）");
-                    }
-                    catch { }
-                }
-                
+
                 var docName = $"IPP Job {queueName} {DateTime.Now:yyyyMMddHHmmss}";
                 
                 var queueLock = GetQueueLock(queueName);
