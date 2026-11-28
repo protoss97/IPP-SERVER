@@ -2765,6 +2765,14 @@ namespace IppServer.Host
                     var pollDeadline = DateTime.UtcNow.AddSeconds(90);
                     while (DateTime.UtcNow < pollDeadline && !timeoutCts.IsCancellationRequested)
                     {
+                        // 缺纸/卡纸/脱机体现在"打印机状态"上，而不是"作业状态"上
+                        var printerStatus = WindowsPrinterDispatcher.QueryPrinterStatus(printerName);
+                        if ((printerStatus & WindowsPrinterDispatcher.PrinterProblemMask) != 0)
+                        {
+                            problem = DescribePrinterProblem(printerStatus);
+                            break;
+                        }
+
                         var spoolerState = WindowsPrinterDispatcher.QueryJobState(printerName, spoolerJobId);
 
                         if (spoolerState == null)
@@ -2787,6 +2795,13 @@ namespace IppServer.Host
                         }
 
                         await Task.Delay(500).ConfigureAwait(false);
+                    }
+
+                    if (!finished && problem == null)
+                    {
+                        // 超时也必须给出结论：留在 processing 会让作业永远出现在 Get-Jobs 里，
+                        // 客户端作业就永远不消失（实测缺纸时卡死）。
+                        problem = "打印机未在 90 秒内确认完成（可能缺纸、卡纸或脱机）";
                     }
 
                     var stateUpdated = false;
@@ -2882,6 +2897,21 @@ namespace IppServer.Host
         }
 
         /// <summary>把 spooler 的状态位翻译成可读原因</summary>
+        /// <summary>把打印机整体状态位翻译成可读原因</summary>
+        private static string DescribePrinterProblem(uint status)
+        {
+            var parts = new List<string>();
+            if ((status & WindowsPrinterDispatcher.PrinterStatusPaperOut) != 0) parts.Add("缺纸");
+            if ((status & WindowsPrinterDispatcher.PrinterStatusPaperJam) != 0) parts.Add("卡纸");
+            if ((status & WindowsPrinterDispatcher.PrinterStatusOffline) != 0) parts.Add("打印机脱机");
+            if ((status & WindowsPrinterDispatcher.PrinterStatusDoorOpen) != 0) parts.Add("打印机门未关");
+            if ((status & WindowsPrinterDispatcher.PrinterStatusError) != 0) parts.Add("打印机错误");
+            if ((status & WindowsPrinterDispatcher.PrinterStatusUserIntervention) != 0) parts.Add("需要人工干预");
+
+            return parts.Count == 0 ? "打印机状态异常" : string.Join("；", parts);
+        }
+
+
         private static string DescribeSpoolerProblem(WindowsPrinterDispatcher.SpoolerJobState state)
         {
             var parts = new List<string>();

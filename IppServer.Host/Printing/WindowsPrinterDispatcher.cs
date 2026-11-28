@@ -167,6 +167,69 @@ namespace IppServer.Host.Printing
             }
         }
 
+        // 打印机整体状态位（winspool.h 的 PRINTER_INFO_2.Status）
+        internal const uint PrinterStatusError = 0x00000002;
+        internal const uint PrinterStatusPaperJam = 0x00000008;
+        internal const uint PrinterStatusPaperOut = 0x00000010;
+        internal const uint PrinterStatusOffline = 0x00000080;
+        internal const uint PrinterStatusUserIntervention = 0x00100000;
+        internal const uint PrinterStatusDoorOpen = 0x00400000;
+
+        internal const uint PrinterProblemMask =
+            PrinterStatusError | PrinterStatusPaperJam | PrinterStatusPaperOut |
+            PrinterStatusOffline | PrinterStatusUserIntervention | PrinterStatusDoorOpen;
+
+        /// <summary>
+        /// 查询打印机整体状态（缺纸、卡纸、脱机等在打印机状态上，而不在作业状态上）。
+        /// 返回 0 表示无法获取。
+        /// </summary>
+        public static uint QueryPrinterStatus(string printerName)
+        {
+            IntPtr handle = IntPtr.Zero;
+            try
+            {
+                if (!NativeMethods.OpenPrinterRaw(printerName, out handle, IntPtr.Zero))
+                {
+                    return 0;
+                }
+
+                var needed = 0;
+                NativeMethods.GetPrinter(handle, 2, IntPtr.Zero, 0, ref needed);
+                if (needed <= 0)
+                {
+                    return 0;
+                }
+
+                var buffer = Marshal.AllocHGlobal(needed);
+                try
+                {
+                    if (!NativeMethods.GetPrinter(handle, 2, buffer, needed, ref needed))
+                    {
+                        return 0;
+                    }
+
+                    var info = (PRINTER_INFO_2)Marshal.PtrToStructure(buffer, typeof(PRINTER_INFO_2));
+                    return info.Status;
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            catch
+            {
+                return 0;
+            }
+            finally
+            {
+                if (handle != IntPtr.Zero)
+                {
+                    try { NativeMethods.ClosePrinter(handle); } catch { }
+                }
+            }
+        }
+
+
         private static SafePrinterHandle OpenPrinterHandle(string printerName)
         {
             if (!NativeMethods.OpenPrinter(printerName, out var handle, IntPtr.Zero))
@@ -204,6 +267,9 @@ namespace IppServer.Host.Printing
             internal static extern bool WritePrinter(SafePrinterHandle hPrinter, byte[] pBytes, int dwCount, out int dwWritten);
 
             [DllImport("winspool.drv", SetLastError = true, CharSet = CharSet.Unicode)]
+            internal static extern bool GetPrinter(IntPtr hPrinter, int level, IntPtr pPrinter, int cbBuf, ref int pcbNeeded);
+
+            [DllImport("winspool.drv", SetLastError = true, CharSet = CharSet.Unicode)]
             internal static extern bool GetJob(IntPtr hPrinter, int jobId, int level, IntPtr pJob, int cbBuf, ref int pcbNeeded);
         }
 
@@ -218,6 +284,32 @@ namespace IppServer.Host.Printing
 
             [MarshalAs(UnmanagedType.LPWStr)]
             public string pDatatype;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct PRINTER_INFO_2
+        {
+            public string pServerName;
+            public string pPrinterName;
+            public string pShareName;
+            public string pPortName;
+            public string pDriverName;
+            public string pComment;
+            public string pLocation;
+            public IntPtr pDevMode;
+            public string pSepFile;
+            public string pPrintProcessor;
+            public string pDatatype;
+            public string pParameters;
+            public IntPtr pSecurityDescriptor;
+            public uint Attributes;
+            public uint Priority;
+            public uint DefaultPriority;
+            public uint StartTime;
+            public uint UntilTime;
+            public uint Status;
+            public uint cJobs;
+            public uint AveragePPM;
         }
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
