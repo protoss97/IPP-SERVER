@@ -1871,6 +1871,11 @@ namespace IppServer.Host
                         var pages = Printing.PdfRenderer.PrintPdf(ippRequest.DocumentData, printerName, docName, 300);
                         Log($"[{clientIp}] PDF 服务端渲染完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
+                    else if (Printing.UrfRasterRenderer.IsUrf(ippRequest.DocumentData))
+                    {
+                        var pages = Printing.UrfRasterRenderer.PrintUrf(ippRequest.DocumentData, printerName, docName);
+                        Log($"[{clientIp}] URF（Apple Raster）解码打印完成（Send-Document）：{pages} 页 → 已提交打印机");
+                    }
                     else if (IsPwgRasterPayload(ippRequest.DocumentData))
                     {
                         var pages = Printing.PwgRasterRenderer.PrintPwg(ippRequest.DocumentData, printerName, docName);
@@ -2819,6 +2824,12 @@ namespace IppServer.Host
                             var pages = Printing.PdfRenderer.PrintPdf(documentData, printerName, docName, 300);
                             spoolerJobId = 0;
                             Log($"[{clientIp}] PDF 服务端渲染完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
+                        }
+                        else if (Printing.UrfRasterRenderer.IsUrf(documentData))
+                        {
+                            var pages = Printing.UrfRasterRenderer.PrintUrf(documentData, printerName, docName);
+                            spoolerJobId = 0;
+                            Log($"[{clientIp}] URF（Apple Raster）解码打印完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
                         }
                         else if (IsPwgRasterPayload(documentData))
                         {

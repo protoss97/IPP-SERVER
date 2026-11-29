@@ -436,7 +436,8 @@ namespace IppServer.Host.Discovery
                 "rp=printers/" + _queueName,
                 "ty=" + _printerName,
                 "product=(" + _printerName + ")",
-                "pdl=application/pdf,image/pwg-raster,application/octet-stream", // 必须声明 PDF/PWG：无驱动发现据此选择发送格式
+                "pdl=application/pdf,image/pwg-raster,image/urf,application/octet-stream", // 声明 PDF/PWG/URF：各平台无驱动发现据此选择格式
+                "URF=W8,SRGB24,CP1,IS1,MT1-3-4-5-8,OB10,PQ3-4-5,RS300,V1.4", // macOS/iOS 靠 URF 键识别 AirPrint
                 "adminurl=http://" + _hostName + ":" + _port + "/",
                 "UUID=" + BuildStableUuid(),
                 "note=IPP Server",

@@ -24,7 +24,7 @@ namespace IppServer.Host.Printing
         private const int SyncLength = 4;
         private const int PageHeaderSize = 1796;
 
-        private sealed class PageHeader
+        internal sealed class PageHeader
         {
             public int Width;
             public int Height;
@@ -83,7 +83,12 @@ namespace IppServer.Host.Printing
 
         private static int PrintPwgCore(byte[] data, string printerName, string documentName)
         {
-            var pages = DecodePages(data);
+            return PrintBitmaps(DecodePages(data), printerName, documentName);
+        }
+
+        /// <summary>把已解码的页面位图交给打印机（PDF/PWG/URF 共用）</summary>
+        internal static int PrintBitmaps(List<Bitmap> pages, string printerName, string documentName)
+        {
 
             try
             {
@@ -262,7 +267,7 @@ namespace IppServer.Host.Printing
             return DecodePages(data);
         }
 
-        private static Bitmap BuildBitmap(PageHeader header, byte[] raster)
+        internal static Bitmap BuildBitmap(PageHeader header, byte[] raster)
         {
             var width = header.Width;
             var height = header.Height;

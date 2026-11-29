@@ -512,6 +512,8 @@ namespace IppServer.Host.Ipp
                     WriteStringAttribute(stream, 0x49, null, "application/pdf");
                     // PWG Raster：CUPS 图形界面的 IPP Everywhere 驱动默认格式（服务端已实现解码）
                     WriteStringAttribute(stream, 0x49, null, "image/pwg-raster");
+                    // URF（Apple Raster）：macOS/iOS 的 AirPrint 默认格式（服务端已实现解码）
+                    WriteStringAttribute(stream, 0x49, null, "image/urf");
 
                     // 主机型(GDI)打印机只认自家驱动产生的私有光栅流，
                     // 声明 PCL/PS 属于虚假能力，故仅对非主机型打印机声明。

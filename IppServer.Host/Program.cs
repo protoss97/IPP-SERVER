@@ -137,6 +137,23 @@ namespace IppServer.Host
                     Check("CMYK 青", bmp.GetPixel(0, 0), System.Drawing.Color.Cyan);
                     Check("CMYK 黑", bmp.GetPixel(7, 0), System.Drawing.Color.Black);
                 }
+
+                // 5) URF（Apple Raster）：左白右黑，8bpp 灰度
+                var urfPixels = new byte[8 * 2];
+                for (var y = 0; y < 2; y++)
+                {
+                    for (var x = 0; x < 8; x++)
+                    {
+                        urfPixels[y * 8 + x] = (byte)(x < 4 ? 0 : 255);
+                    }
+                }
+
+                var urf = BuildUrfForTest(8, 2, 8, 0, urfPixels);
+                using (var bmp = Printing.UrfRasterRenderer.DecodeAll(urf)[0])
+                {
+                    Check("URF 灰白", bmp.GetPixel(0, 0), System.Drawing.Color.White);
+                    Check("URF 灰黑", bmp.GetPixel(7, 0), System.Drawing.Color.Black);
+                }
             }
             catch (Exception ex)
             {
@@ -155,6 +172,52 @@ namespace IppServer.Host
             Environment.ExitCode = failures == 0 ? 0 : 1;
         }
 
+        private static byte[] BuildUrfForTest(int width, int height, int bitsPerPixel, int colorSpace, byte[] pixels)
+        {
+            var bytesPerLine = (width * bitsPerPixel + 7) / 8;
+
+            using (var ms = new MemoryStream())
+            {
+                ms.Write(new byte[] { 0x55, 0x4E, 0x49, 0x52, 0x41, 0x53, 0x54, 0x00 }, 0, 8); // "UNIRAST\0"
+                ms.Write(new byte[] { 0, 0, 0, 1 }, 0, 4);                                        // 页数 = 1
+
+                var header = new byte[32];
+                header[0] = (byte)bitsPerPixel;
+                header[1] = (byte)colorSpace;
+                header[0x0C] = (byte)(width >> 24); header[0x0D] = (byte)(width >> 16); header[0x0E] = (byte)(width >> 8); header[0x0F] = (byte)width;
+                header[0x10] = (byte)(height >> 24); header[0x11] = (byte)(height >> 16); header[0x12] = (byte)(height >> 8); header[0x13] = (byte)height;
+                header[0x14] = 0; header[0x15] = 0; header[0x16] = 0x01; header[0x17] = 0x2C;   // 300 dpi
+                ms.Write(header, 0, header.Length);
+
+                for (var y = 0; y < height; y++)
+                {
+                    ms.WriteByte(0); // 行重复次数 1
+                    var offset = y * bytesPerLine;
+                    var remaining = bytesPerLine;
+
+                    while (remaining > 0)
+                    {
+                        var count = Math.Min(128, remaining);
+
+                        if (count == 1)
+                        {
+                            ms.WriteByte(0);
+                            ms.WriteByte(pixels[offset]);
+                        }
+                        else
+                        {
+                            ms.WriteByte((byte)(257 - count));
+                            ms.Write(pixels, offset, count);
+                        }
+
+                        offset += count;
+                        remaining -= count;
+                    }
+                }
+
+                return ms.ToArray();
+            }
+        }
         private static byte[] BuildPwgForTest(int width, int height, int bitsPerPixel, int colorSpace, byte[] pixels)
         {
             const int headerSize = 1796;
