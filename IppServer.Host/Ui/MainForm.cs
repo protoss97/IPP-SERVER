@@ -756,8 +756,10 @@ namespace IppServer.Host.Ui
 
             layout.Controls.Add(optionsPanel, 0, 0);
             layout.Controls.Add(buttonsPanel, 1, 0);
-            // 自动重启间隔放在按钮下方、右对齐（避免挤压左侧复选框而显示不全）
-            layout.Controls.Add(restartPanel, 1, 1);
+            // 自动重启间隔放在按钮下方、右对齐（跨两列，避免宽度不足被裁掉）
+            layout.Controls.Add(restartPanel, 0, 1);
+            layout.SetColumnSpan(restartPanel, 2);
+            restartPanel.Anchor = AnchorStyles.Right;
 
             return layout;
         }
