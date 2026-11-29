@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Windows.Forms;
 
 namespace IppServer.Host
@@ -10,6 +12,15 @@ namespace IppServer.Host
         [STAThread]
         private static void Main(string[] args)
         {
+            // 诊断模式：IPP 规范一致性自测（对运行中的服务发起标准请求并校验响应）
+            //   IppServer.Host.exe --ipp-selftest <ipp-uri> [报告文件]
+            if (args != null && args.Length >= 2
+                && string.Equals(args[0], "--ipp-selftest", StringComparison.OrdinalIgnoreCase))
+            {
+                RunIppSelfTest(args[1], args.Length >= 3 ? args[2] : null);
+                return;
+            }
+
             // 诊断模式：PWG 解码自测（构造已知像素的 PWG 数据，校验各色彩空间解码结果）
             //   IppServer.Host.exe --pwg-selftest [报告文件]
             if (args != null && args.Length >= 1
@@ -52,6 +63,239 @@ namespace IppServer.Host
             Application.Run(new Ui.MainForm(launchedFromAutorun));
         }
 
+        /// <summary>
+        /// IPP 规范一致性自测：向运行中的服务发起 Get-Printer-Attributes / Get-Jobs /
+        /// Get-Job-Attributes，并用 IppConformanceValidator 校验每个响应。
+        /// 只读，不会提交任何打印作业。
+        /// </summary>
+        private static void RunIppSelfTest(string printerUri, string reportPath)
+        {
+            var lines = new List<string>();
+            var errors = 0;
+            var warnings = 0;
+
+            lines.Add("=== IPP 规范一致性自测 ===");
+            lines.Add("目标: " + printerUri);
+            lines.Add(string.Empty);
+
+            void Check(string title, byte[] response, bool printerAttributes = true)
+            {
+                lines.Add("[" + title + "]");
+
+                if (response == null || response.Length < 8)
+                {
+                    lines.Add("  ERROR: 无响应或响应过短");
+                    errors++;
+                    lines.Add(string.Empty);
+                    return;
+                }
+
+                var status = ((response[2] << 8) | response[3]);
+                lines.Add($"  状态码: 0x{status:X4}，长度 {response.Length} 字节");
+
+                var issues = Diagnostics.IppConformanceValidator.Validate(response, printerAttributes);
+                if (issues.Count == 0)
+                {
+                    lines.Add("  OK：未发现问题");
+                }
+                else
+                {
+                    foreach (var issue in issues)
+                    {
+                        lines.Add("  " + issue);
+                        if (issue.Level == "ERROR") { errors++; } else { warnings++; }
+                    }
+                }
+
+                lines.Add(string.Empty);
+            }
+
+            try
+            {
+                Check("Get-Printer-Attributes (all)", IppClientHelper.Send(
+                    printerUri,
+                    IppClientHelper.BuildRequest(0x000B, printerUri, ("requested-attributes", "all"))));
+
+                Check("Get-Jobs (all)", IppClientHelper.Send(
+                    printerUri,
+                    IppClientHelper.BuildRequest(0x000A, printerUri, ("which-jobs", "all"))), false);
+
+                var jobId = IppClientHelper.TryFindLatestJobId(printerUri);
+                if (jobId > 0)
+                {
+                    Check($"Get-Job-Attributes (job {jobId})", IppClientHelper.Send(
+                        printerUri,
+                        IppClientHelper.BuildRequest(0x0009, printerUri, ("job-id", jobId.ToString()))), false);
+                }
+                else
+                {
+                    // 没有活动作业时，用一个可能不存在的 job-id 探测错误响应格式
+                    Check("Get-Job-Attributes (job-id=999999，应为 not-found)", IppClientHelper.Send(
+                        printerUri,
+                        IppClientHelper.BuildRequest(0x0009, printerUri, ("job-id", "999999"))), false);
+                }
+            }
+            catch (Exception ex)
+            {
+                lines.Add("EXCEPTION " + ex.GetType().Name + ": " + ex.Message);
+                errors++;
+            }
+
+            lines.Insert(3, errors == 0
+                ? (warnings == 0 ? "RESULT: PASS（全部符合规范）" : $"RESULT: PASS（{warnings} 个警告）")
+                : $"RESULT: FAIL（{errors} 个错误，{warnings} 个警告）");
+            lines.Insert(4, string.Empty);
+
+            var target = string.IsNullOrWhiteSpace(reportPath)
+                ? Path.Combine(Path.GetTempPath(), "ipp-selftest.txt")
+                : reportPath;
+
+            Directory.CreateDirectory(Path.GetDirectoryName(target) ?? ".");
+            File.WriteAllText(target, string.Join(Environment.NewLine, lines) + Environment.NewLine);
+            Environment.ExitCode = errors == 0 ? 0 : 1;
+        }
+
+        /// <summary>最小 IPP 客户端：构造请求并 POST 到打印机 URI</summary>
+        private static class IppClientHelper
+        {
+            internal static byte[] BuildRequest(int operation, string printerUri, params (string Name, string Value)[] attributes)
+            {
+                using (var ms = new MemoryStream())
+                {
+                    WriteU16(ms, 0x0200);
+                    WriteU16(ms, operation);
+                    WriteU32(ms, 1);
+                    ms.WriteByte(0x01); // operation-attributes-tag
+
+                    WriteAttribute(ms, 0x47, "attributes-charset", "utf-8");
+                    WriteAttribute(ms, 0x48, "attributes-natural-language", "en");
+                    WriteAttribute(ms, 0x45, "printer-uri", printerUri);
+
+                    if (attributes != null)
+                    {
+                        foreach (var attribute in attributes)
+                        {
+                            // job-id 必须是 integer
+                            if (string.Equals(attribute.Name, "job-id", StringComparison.OrdinalIgnoreCase)
+                                && int.TryParse(attribute.Value, out var jobId))
+                            {
+                                ms.WriteByte(0x21);
+                                WriteU16(ms, attribute.Name.Length);
+                                var nameBytes = Encoding.ASCII.GetBytes(attribute.Name);
+                                ms.Write(nameBytes, 0, nameBytes.Length);
+                                WriteU16(ms, 4);
+                                WriteU32(ms, jobId);
+                            }
+                            else
+                            {
+                                WriteAttribute(ms, 0x44, attribute.Name, attribute.Value);
+                            }
+                        }
+                    }
+
+                    ms.WriteByte(0x03);
+                    return ms.ToArray();
+                }
+            }
+
+            internal static byte[] Send(string printerUri, byte[] payload)
+            {
+                var uri = new Uri(printerUri.Replace("ipp://", "http://").Replace("ipps://", "https://"));
+                var request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(uri);
+                request.Method = "POST";
+                request.ContentType = "application/ipp";
+                request.ContentLength = payload.Length;
+                request.Timeout = 10000;
+
+                using (var stream = request.GetRequestStream())
+                {
+                    stream.Write(payload, 0, payload.Length);
+                }
+
+                using (var response = (System.Net.HttpWebResponse)request.GetResponse())
+                using (var stream = response.GetResponseStream())
+                using (var ms = new MemoryStream())
+                {
+                    stream.CopyTo(ms);
+                    return ms.ToArray();
+                }
+            }
+
+            internal static int TryFindLatestJobId(string printerUri)
+            {
+                try
+                {
+                    var response = Send(printerUri, BuildRequest(0x000A, printerUri, ("which-jobs", "all")));
+                    var latest = 0;
+                    // 粗略扫描 job-id（tag 0x21 + 名称 "job-id"）
+                    var nameBytes = Encoding.ASCII.GetBytes("job-id");
+                    for (var i = 0; i + nameBytes.Length + 7 < response.Length; i++)
+                    {
+                        if (response[i] != 0x21)
+                        {
+                            continue;
+                        }
+
+                        var match = true;
+                        for (var j = 0; j < nameBytes.Length; j++)
+                        {
+                            if (response[i + 3 + j] != nameBytes[j]) { match = false; break; }
+                        }
+
+                        if (!match)
+                        {
+                            continue;
+                        }
+
+                        var valueOffset = i + 3 + nameBytes.Length + 2;
+                        if (valueOffset + 3 >= response.Length)
+                        {
+                            continue;
+                        }
+
+                        var value = (response[valueOffset] << 24) | (response[valueOffset + 1] << 16)
+                                    | (response[valueOffset + 2] << 8) | response[valueOffset + 3];
+
+                        if (value > latest)
+                        {
+                            latest = value;
+                        }
+                    }
+
+                    return latest;
+                }
+                catch
+                {
+                    return 0;
+                }
+            }
+
+            private static void WriteAttribute(Stream stream, byte tag, string name, string value)
+            {
+                var nameBytes = Encoding.ASCII.GetBytes(name ?? string.Empty);
+                var valueBytes = Encoding.UTF8.GetBytes(value ?? string.Empty);
+
+                stream.WriteByte(tag);
+                WriteU16(stream, nameBytes.Length);
+                stream.Write(nameBytes, 0, nameBytes.Length);
+                WriteU16(stream, valueBytes.Length);
+                stream.Write(valueBytes, 0, valueBytes.Length);
+            }
+
+            private static void WriteU16(Stream stream, int value)
+            {
+                stream.WriteByte((byte)(value >> 8));
+                stream.WriteByte((byte)value);
+            }
+
+            private static void WriteU32(Stream stream, int value)
+            {
+                stream.WriteByte((byte)(value >> 24));
+                stream.WriteByte((byte)(value >> 16));
+                stream.WriteByte((byte)(value >> 8));
+                stream.WriteByte((byte)value);
+            }
+        }
         private static void RunPwgSelfTest(string reportPath)
         {
             var lines = new System.Collections.Generic.List<string>();

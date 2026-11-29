@@ -1988,7 +1988,16 @@ namespace IppServer.Host
                 job = jobList.FirstOrDefault(j => j.JobId == jobId);
             }
             
-            // 如果找到作业，返回其当前状态；否则返回 completed（兼容旧行为）
+            // 作业从未存在（id 大于已分配的最大值）→ 按 RFC 8011 返回 client-error-not-found(0x0406)
+            if (job == null && jobId > _nextJobId)
+            {
+                Log($"[{clientIp}] Get-Job-Attributes：job-id={jobId} 不存在（当前最大 job-id={_nextJobId}），返回 not-found");
+                await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0406).ConfigureAwait(false);
+                return;
+            }
+
+            // 找到作业返回其状态；作业已存在但被清理时仍返回 completed，
+            // 避免客户端轮询一个刚被剪枝的作业时报错（兼容既有行为）
             var jobState = job?.JobState ?? 9;
             var jobUri = job?.JobUri;
             var jobName = job?.JobName;
