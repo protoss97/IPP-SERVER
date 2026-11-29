@@ -2391,6 +2391,34 @@ setTimeout(loadJobs, 500);
 setInterval(loadJobs, 10000);
 
 // 加载打印机列表
+var driverExportInfo = { supported: false, reason: '正在检测系统支持情况…', loaded: false };
+
+function loadDriverExportStatus() {
+    fetch(getApiBase() + '/driver/status')
+        .then(function(r) { return r.ok ? r.json() : { supported: false, reason: 'HTTP ' + r.status }; })
+        .then(function(d) {
+            driverExportInfo = {
+                supported: !!d.supported,
+                reason: d.reason || '',
+                loaded: true
+            };
+        })
+        .catch(function() {
+            driverExportInfo = { supported: false, reason: '无法获取驱动导出状态', loaded: true };
+        });
+}
+
+function downloadDriverPackage(queueName) {
+    if (!driverExportInfo.supported) {
+        alert(driverExportInfo.reason || '当前系统不支持导出驱动包（需要 Windows 8 / 10 / 11）');
+        return;
+    }
+    if (!confirm('将把主机上已安装的驱动打包下载（可能有一定体积）。\n请确认符合打印机厂商的许可条款。\n\n继续？')) {
+        return;
+    }
+    window.location.href = getApiBase() + '/driver/' + encodeURIComponent(queueName);
+}
+
 function loadPrinters() {
     fetch(getPrintersApiBase())
         .then(response => {
@@ -2422,6 +2450,11 @@ function loadPrinters() {
                         html += '<div style=""margin-top: 10px; display: flex; gap: 5px; flex-wrap: wrap;"">';
                         html += '<button class=""btn btn-sm btn-warning"" data-action=""edit-queue"" data-printer=""' + escapeHtml(printer.name) + '"" data-queue=""' + escapeHtml(printer.queueName) + '"">编辑</button>';
                         html += '<a class=""btn btn-sm btn-primary"" style=""text-decoration:none;"" href=""' + getApiBase() + '/ppd/' + encodeURIComponent(printer.queueName) + '"" title=""下载 PPD（Linux 客户端强制走 PDF 渲染）"">下载 PPD</a>';
+                        if (driverExportInfo.supported) {
+                            html += '<button class=""btn btn-sm btn-warning"" data-action=""download-driver"" data-queue=""' + escapeHtml(printer.queueName) + '"" title=""导出主机上已安装的驱动包（实验性，仅 Win8/10/11）"">驱动包（实验性）</button>';
+                        } else {
+                            html += '<button class=""btn btn-sm"" disabled style=""opacity:0.5;cursor:not-allowed;"" title=""' + escapeHtml(driverExportInfo.reason || '当前系统不支持导出驱动包') + '"">驱动包（不可用）</button>';
+                        }
                         html += '<button class=""btn btn-sm btn-danger"" data-action=""remove-queue"" data-printer=""' + escapeHtml(printer.name) + '"">移除</button>';
                         html += '</div>';
                     } else {
@@ -3033,6 +3066,7 @@ function controlService(action) {
 loadServiceStatus();
 
 // 页面加载时加载打印机列表
+loadDriverExportStatus();
 setTimeout(loadPrinters, 500);
 setInterval(loadPrinters, 10000); // 每10秒刷新一次
 " + LoadRestrictionJs() + @"
@@ -3103,6 +3137,101 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
             }
         }
 
+        /// <summary>驱动包导出能力状态（供前端决定按钮是否可用）</summary>
+        private async Task HandleDriverStatusAsync(HttpListenerResponse response)
+        {
+            string reason;
+            var supported = Printing.DriverPackageExporter.IsSupported(out reason);
+
+            var payload = new Dictionary<string, object>
+            {
+                ["supported"] = supported,
+                ["reason"] = reason,
+                ["osVersion"] = Environment.OSVersion.Version.ToString(),
+                ["is64Bit"] = Environment.Is64BitOperatingSystem
+            };
+
+            await WriteJsonResponse(response, HttpStatusCode.OK, payload).ConfigureAwait(false);
+        }
+
+        /// <summary>导出并下载指定队列的驱动包（实验性，仅 Win8+ 可用）</summary>
+        private async Task HandleDriverExportAsync(HttpListenerResponse response, string queueName)
+        {
+            try
+            {
+                queueName = Uri.UnescapeDataString(queueName ?? string.Empty).Trim('/');
+
+                ServerConfig currentConfig;
+                lock (_configLock)
+                {
+                    currentConfig = _config;
+                }
+
+                if (string.IsNullOrEmpty(queueName) || !currentConfig.QueueToPrinter.TryGetValue(queueName, out var printerName))
+                {
+                    await WriteJsonResponse(response, HttpStatusCode.NotFound,
+                        new Dictionary<string, object> { ["error"] = "未找到队列：" + queueName }).ConfigureAwait(false);
+                    return;
+                }
+
+                string unsupportedReason;
+                if (!Printing.DriverPackageExporter.IsSupported(out unsupportedReason))
+                {
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest,
+                        new Dictionary<string, object> { ["error"] = unsupportedReason }).ConfigureAwait(false);
+                    return;
+                }
+
+                var localIps = _getLocalIpAddresses();
+                var port = _extractPortFromPrefix(currentConfig.BasePrefix);
+                var host = localIps.Count > 0 ? localIps[0].ToString() : "127.0.0.1";
+                var queueUri = $"{currentConfig.BasePrefix.Replace("+", host).TrimEnd('/')}/{queueName}";
+                if (!queueUri.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                {
+                    queueUri = $"http://{host}:{port}/printers/{queueName}";
+                }
+
+                var workRoot = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                    "IppServer", "driver-packages");
+                Directory.CreateDirectory(workRoot);
+
+                Log($"开始导出驱动包：队列 '{queueName}' → 打印机 '{printerName}'");
+                var result = await System.Threading.Tasks.Task.Run(
+                    () => Printing.DriverPackageExporter.Export(printerName, queueUri, workRoot)).ConfigureAwait(false);
+
+                if (!result.Success)
+                {
+                    Log("导出驱动包失败：" + result.Message);
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest,
+                        new Dictionary<string, object> { ["error"] = result.Message }).ConfigureAwait(false);
+                    return;
+                }
+
+                Log("驱动包已生成：" + result.ZipPath);
+
+                var bytes = File.ReadAllBytes(result.ZipPath);
+                response.StatusCode = 200;
+                response.ContentType = "application/zip";
+                response.AddHeader("Content-Disposition", $"attachment; filename=\"{result.FileName}\"");
+                response.ContentLength64 = bytes.Length;
+                await response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                response.OutputStream.Close();
+            }
+            catch (Exception ex)
+            {
+                Log("导出驱动包异常：" + ex.Message);
+                try
+                {
+                    await WriteJsonResponse(response, HttpStatusCode.InternalServerError,
+                        new Dictionary<string, object> { ["error"] = ex.Message }).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 忽略
+                }
+            }
+        }
         /// <summary>生成"PDF 直通"PPD：CUPS 侧把文档转成 PDF 后原样发给服务端</summary>
         private string BuildPdfPassthroughPpd(string printerName, string queueName)
         {
@@ -3226,6 +3355,18 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 return; // CheckAuthentication已经发送了响应
             }
             
+            if (path == "api/driver/status")
+            {
+                await HandleDriverStatusAsync(response).ConfigureAwait(false);
+                return;
+            }
+
+            if (path.StartsWith("api/driver/"))
+            {
+                await HandleDriverExportAsync(response, path.Substring("api/driver/".Length)).ConfigureAwait(false);
+                return;
+            }
+
             if (path == "api/jobs" || path.StartsWith("api/jobs/"))
             {
                 await HandleJobsApiAsync(request, response, token).ConfigureAwait(false);

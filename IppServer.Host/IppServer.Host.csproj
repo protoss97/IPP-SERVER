@@ -17,6 +17,8 @@
     <Reference Include="System.Drawing" />
     <Reference Include="System.ServiceProcess" />
     <Reference Include="System.Management" />
+    <Reference Include="System.IO.Compression" />
+    <Reference Include="System.IO.Compression.FileSystem" />
   </ItemGroup>
   <ItemGroup>
     <!-- Tools 下是独立的诊断程序（有自己的 csproj），其源码与生成的 AssemblyInfo 不能编进主程序 -->

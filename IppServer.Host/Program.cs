@@ -12,6 +12,15 @@ namespace IppServer.Host
         [STAThread]
         private static void Main(string[] args)
         {
+            // 诊断模式：导出打印机驱动包（实验性，需要 Win8+）
+            //   IppServer.Host.exe --export-driver <打印机名> <队列URI> [输出目录]
+            if (args != null && args.Length >= 3
+                && string.Equals(args[0], "--export-driver", StringComparison.OrdinalIgnoreCase))
+            {
+                RunExportDriver(args[1], args[2], args.Length >= 4 ? args[3] : null);
+                return;
+            }
+
             // 诊断模式：IPP 规范一致性自测（对运行中的服务发起标准请求并校验响应）
             //   IppServer.Host.exe --ipp-selftest <ipp-uri> [报告文件]
             if (args != null && args.Length >= 2
@@ -68,6 +77,46 @@ namespace IppServer.Host
         /// Get-Job-Attributes，并用 IppConformanceValidator 校验每个响应。
         /// 只读，不会提交任何打印作业。
         /// </summary>
+        /// <summary>导出驱动包（命令行诊断用，便于在没有 UI 的环境验证）</summary>
+        private static void RunExportDriver(string printerName, string queueUri, string outputDirectory)
+        {
+            var workRoot = string.IsNullOrWhiteSpace(outputDirectory)
+                ? Path.Combine(Path.GetTempPath(), "ipp-driver-export")
+                : outputDirectory;
+
+            Directory.CreateDirectory(workRoot);
+
+            var lines = new List<string>();
+            lines.Add("=== 驱动包导出（实验性） ===");
+            lines.Add("打印机: " + printerName);
+            lines.Add("队列 URI: " + queueUri);
+            lines.Add("系统版本: " + Environment.OSVersion.Version);
+
+            string supportedReason;
+            lines.Add("支持性: " + (Printing.DriverPackageExporter.IsSupported(out supportedReason)
+                ? "支持"
+                : "不支持（" + supportedReason + "）"));
+
+            if (string.IsNullOrEmpty(supportedReason))
+            {
+                var result = Printing.DriverPackageExporter.Export(printerName, queueUri, workRoot);
+                lines.Add("结果: " + (result.Success ? "成功" : "失败"));
+                lines.Add("信息: " + result.Message);
+                if (result.Success)
+                {
+                    lines.Add("驱动包: " + result.ZipPath);
+                }
+
+                Environment.ExitCode = result.Success ? 0 : 1;
+            }
+            else
+            {
+                Environment.ExitCode = 2;
+            }
+
+            var reportPath = Path.Combine(workRoot, "export-result.txt");
+            File.WriteAllText(reportPath, string.Join(Environment.NewLine, lines) + Environment.NewLine);
+        }
         private static void RunIppSelfTest(string printerUri, string reportPath)
         {
             var lines = new List<string>();
