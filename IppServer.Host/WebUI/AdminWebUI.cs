@@ -31,6 +31,15 @@ namespace IppServer.Host.WebUI
         private readonly Func<int, Task<(bool Success, string Message)>> _stopJobCallback;
         private readonly Func<int, Task<(bool Success, string Message)>> _replayJobCallback;
         private readonly Func<int, Task<(bool Success, string Message)>> _deleteJobCallback;
+        /// <summary>显示用版本号（如 2.0.0）</summary>
+        private static string VersionText
+        {
+            get
+            {
+                var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
+                return version == null ? "2.0.0" : $"{version.Major}.{version.Minor}.{version.Build}";
+            }
+        }
         private readonly Func<List<IppServerHost.LogEntry>> _getLogsCallback; // 获取日志回调
         private readonly Action _clearLogsCallback; // 清除日志回调
         private readonly Func<string> _exportLogsCallback; // 导出日志回调
@@ -861,7 +870,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
                 sb.AppendLine($"        <img src=\"data:image/png;base64,{logoBase64}\" alt=\"IPP Server Logo\" />");
             }
             sb.AppendLine("        <h2 style=\"margin: 20px 0 10px 0; font-size: 32px; color: #2c3e50; font-weight: 700; text-align: center;\">关于系统</h2>");
-            sb.AppendLine($"        <p style=\"margin: 0; color: #666; font-size: 14px; text-align: center;\">IPP Server © {DateTime.Now.Year}</p>");
+            sb.AppendLine($"        <p style=\"margin: 0; color: #666; font-size: 14px; text-align: center;\">IPP Server v{VersionText} © {DateTime.Now.Year}</p>");
             sb.AppendLine("    </div>");
             
             // TAB标签
@@ -884,11 +893,13 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
             sb.AppendLine("        <div class=\"about-card\">");
             sb.AppendLine("            <h3 style=\"margin: 0 0 20px 0; font-size: 22px; color: #2c3e50; font-weight: 600; padding-bottom: 15px; border-bottom: 2px solid #e0e0e0;\">✨ 主要功能</h3>");
             sb.AppendLine("            <ul style=\"margin: 0; padding-left: 25px; line-height: 2.5; color: #555; font-size: 16px;\">");
-            sb.AppendLine($"                <li style=\"margin-bottom: 12px;\">单端口多打印机路径：<code style=\"background: #f5f5f5; padding: 4px 8px; border-radius: 4px; font-family: 'Consolas', 'Courier New', monospace; color: #d63384; font-size: 14px;\">{WebUtility.HtmlEncode(exampleQueueUrl)}</code></li>");
-            sb.AppendLine("                <li style=\"margin-bottom: 12px;\">GUI 控制台可扫描本机打印机、选择并生成共享队列</li>");
-            sb.AppendLine("                <li style=\"margin-bottom: 12px;\">IPP Print-Job 请求自动投递至所选本地打印机</li>");
-            sb.AppendLine("                <li style=\"margin-bottom: 12px;\">支持 mDNS 自动发现服务，客户端可自动发现打印机</li>");
-            sb.AppendLine("                <li style=\"margin-bottom: 12px;\">提供专业的 Web 管理界面，支持远程配置和监控</li>");
+            sb.AppendLine($"                <li style=\"margin-bottom: 12px;\"><strong>打印服务</strong>：同时提供 IPP（Internet Printing Protocol）与 TCP 9100（RAW）网络打印服务，单端口支持多打印机路径：<code style=\"background: #f5f5f5; padding: 4px 8px; border-radius: 4px; font-family: 'Consolas', 'Courier New', monospace; color: #d63384; font-size: 14px;\">{WebUtility.HtmlEncode(exampleQueueUrl)}</code></li>");
+            sb.AppendLine("                <li style=\"margin-bottom: 12px;\"><strong>零驱动客户端</strong>：支持 PDF 服务端渲染、PWG Raster 与 Apple URF（AirPrint）光栅解码，Windows / Linux（麒麟、UOS）/ macOS / iOS 均可无驱动打印</li>");
+            sb.AppendLine("                <li style=\"margin-bottom: 12px;\"><strong>自动发现</strong>：内置 mDNS / DNS-SD 广播（含 AirPrint 子类型），客户端可自动发现打印机</li>");
+            sb.AppendLine("                <li style=\"margin-bottom: 12px;\"><strong>队列调度</strong>：打印机级串行排队，作业状态完整上报（pending / processing / completed / canceled / aborted），并提供队列深度与等待超时保护</li>");
+            sb.AppendLine("                <li style=\"margin-bottom: 12px;\"><strong>状态与能力</strong>：上报打印机真实状态（缺纸、卡纸、脱机、门开），并按驱动实际能力声明彩色、分辨率与纸张</li>");
+            sb.AppendLine("                <li style=\"margin-bottom: 12px;\"><strong>可运维</strong>：日志记录客户端 IP / MAC / 主机名 / 操作系统，日志小体积循环覆盖，支持空闲时自动重启</li>");
+            sb.AppendLine("                <li style=\"margin-bottom: 12px;\"><strong>管理与安全</strong>：GUI 与 Web 配置双向同步，Web 管理密码认证，IP/MAC 访问控制，日志查看与导出</li>");
             sb.AppendLine("            </ul>");
             sb.AppendLine("        </div>");
             sb.AppendLine("    </div>");

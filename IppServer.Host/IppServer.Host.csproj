@@ -19,7 +19,8 @@
     <Reference Include="System.Management" />
   </ItemGroup>
   <ItemGroup>
-    <Compile Remove="Tools\DiagnosticProgram.cs" />
+    <!-- Tools 下是独立的诊断程序（有自己的 csproj），其源码与生成的 AssemblyInfo 不能编进主程序 -->
+    <Compile Remove="Tools\**\*.cs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="PdfiumViewer" Version="2.13.0" />

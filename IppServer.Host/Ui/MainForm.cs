@@ -931,19 +931,20 @@ namespace IppServer.Host.Ui
                 Text = "核心功能",
                 Dock = DockStyle.Fill
             };
-            var featureLabel = new Label
+            // 功能较多，用只读多行文本框承载，内容超出时可滚动查看
+            var featureBox = new TextBox
             {
                 Dock = DockStyle.Fill,
-                TextAlign = ContentAlignment.TopLeft,
-                Padding = new Padding(8, 4, 8, 4),
-                AutoSize = false,
-                Text = "- 支持 IPP 与 TCP9100 网络打印服务并行运行。\r\n" +
-                       "- GUI / WebUI 双向实时同步配置。\r\n" +
-                       "- IP/MAC 访问限制与日志追踪。\r\n" +
-                       "- Web 管理平台可进行简单认证与密码管理。\r\n" +
-                       "- 便捷导出日志与网络服务控制。"
+                Multiline = true,
+                ReadOnly = true,
+                WordWrap = false,
+                ScrollBars = ScrollBars.Both,
+                BorderStyle = BorderStyle.None,
+                BackColor = SystemColors.Control,
+                Font = Font,
+                Text = BuildFeatureSummary()
             };
-            featureGroup.Controls.Add(featureLabel);
+            featureGroup.Controls.Add(featureBox);
             layout.Controls.Add(featureGroup, 0, 2);
 
             var infoGroup = new GroupBox
@@ -3609,11 +3610,56 @@ namespace IppServer.Host.Ui
             _tabControl.TabPages.Add(_restrictionTab);
         }
 
+        /// <summary>核心功能说明（关于页展示）</summary>
+        private static string BuildFeatureSummary()
+        {
+            return
+                "【打印服务】" + Environment.NewLine +
+                "  · 同时提供 IPP（Internet Printing Protocol）与 TCP 9100（RAW）网络打印服务" + Environment.NewLine +
+                "  · 支持 IPP/1.1 与 IPP/2.0，兼容 Windows、macOS、Linux（麒麟/UOS）客户端" + Environment.NewLine +
+                "  · 客户端零驱动打印：PDF 服务端渲染、PWG Raster 与 Apple URF 光栅解码" + Environment.NewLine +
+                "  · 支持多队列映射，单个服务可共享多台打印机" + Environment.NewLine +
+                "  · 自动识别主机型（GDI）打印机，避免无效的 RAW 直通" + Environment.NewLine +
+                Environment.NewLine +
+                "【作业与队列】" + Environment.NewLine +
+                "  · 打印机级串行调度，同一打印机上的作业严格按序执行" + Environment.NewLine +
+                "  · 作业状态完整上报（pending / processing / completed / canceled / aborted）" + Environment.NewLine +
+                "  · 队列深度与等待超时保护，过载时返回 server-error-busy 供客户端重试" + Environment.NewLine +
+                "  · 支持作业查看、取消与重新打印" + Environment.NewLine +
+                "  · 空闲时自动重启，避免长时间运行后服务失联" + Environment.NewLine +
+                Environment.NewLine +
+                "【状态与诊断】" + Environment.NewLine +
+                "  · 上报打印机真实状态（缺纸、卡纸、脱机、门开、需人工干预等）" + Environment.NewLine +
+                "  · 按打印机实际能力声明属性（彩色支持、分辨率、纸张）" + Environment.NewLine +
+                "  · 日志记录客户端 IP、MAC、主机名与操作系统，便于快速定位问题" + Environment.NewLine +
+                "  · 日志小体积循环覆盖（1 MB × 2 份 × 2 天，最坏约 4 MB）" + Environment.NewLine +
+                Environment.NewLine +
+                "【管理与安全】" + Environment.NewLine +
+                "  · 图形界面与 Web 管理平台配置双向同步" + Environment.NewLine +
+                "  · Web 管理支持密码认证" + Environment.NewLine +
+                "  · IP / MAC 访问控制（白名单 / 黑名单模式）" + Environment.NewLine +
+                "  · 运行日志查看、清空与导出" + Environment.NewLine +
+                "  · 支持开机自启、最小化到系统托盘" + Environment.NewLine +
+                Environment.NewLine +
+                "【兼容性】" + Environment.NewLine +
+                "  · Windows XP / 7 / 8 / 10 / 11 客户端" + Environment.NewLine +
+                "  · 银河麒麟 V10、统信 UOS 等国产 Linux 系统（IPP Everywhere）" + Environment.NewLine +
+                "  · macOS（IPP Everywhere / AirPrint）与 iOS / iPadOS（AirPrint）";
+        }
         private string GetVersionDisplayText()
         {
             try
             {
-                return Assembly.GetExecutingAssembly()?.GetName()?.Version?.ToString() ?? "未知";
+                var version = Assembly.GetExecutingAssembly()?.GetName()?.Version;
+                if (version == null)
+                {
+                    return "未知";
+                }
+
+                // 显示为 2.0.0（三段），第四段（修订号）不展示
+                return version.Revision > 0
+                    ? $"{version.Major}.{version.Minor}.{version.Build}.{version.Revision}"
+                    : $"{version.Major}.{version.Minor}.{version.Build}";
             }
             catch
             {
