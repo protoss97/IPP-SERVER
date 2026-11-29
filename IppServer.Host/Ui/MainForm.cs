@@ -63,6 +63,9 @@ namespace IppServer.Host.Ui
         private readonly CheckBox _autoStartCheckBox = new CheckBox();
         private readonly CheckBox _runOnBootCheckBox = new CheckBox();
         private readonly CheckBox _enableMdnsCheckBox = new CheckBox();
+
+        /// <summary>自动重启间隔（分钟，0 = 禁用）</summary>
+        private readonly NumericUpDown _restartMinutesInput = new NumericUpDown();
         private readonly Label _statusLabel = new Label();
         private readonly Label _sharedStatusLabel = new Label();
         private readonly RichTextBox _logTextBox = new RichTextBox();
@@ -703,6 +706,26 @@ namespace IppServer.Host.Ui
             _enableMdnsCheckBox.AutoSize = true;
             optionsPanel.Controls.Add(_enableMdnsCheckBox);
 
+            var restartPanel = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                WrapContents = false,
+                FlowDirection = FlowDirection.LeftToRight,
+                Margin = new Padding(0, 4, 0, 0)
+            };
+            restartPanel.Controls.Add(new Label
+            {
+                Text = "自动重启间隔(分钟，0=禁用)：",
+                AutoSize = true,
+                Margin = new Padding(0, 6, 2, 0)
+            });
+            _restartMinutesInput.Minimum = 0;
+            _restartMinutesInput.Maximum = 1440;
+            _restartMinutesInput.Width = 70;
+            _restartMinutesInput.Margin = new Padding(0, 3, 0, 0);
+            restartPanel.Controls.Add(_restartMinutesInput);
+            optionsPanel.Controls.Add(restartPanel);
+
             var buttonsPanel = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -1296,6 +1319,7 @@ namespace IppServer.Host.Ui
             _autoStartCheckBox.CheckedChanged += (_, _) => HandleAutoStartCheckChanged();
             _runOnBootCheckBox.CheckedChanged += (_, _) => HandleRunOnBootCheckChanged();
             _enableMdnsCheckBox.CheckedChanged += (_, _) => HandleEnableMdnsCheckChanged();
+            _restartMinutesInput.ValueChanged += (_, _) => HandleRestartMinutesChanged();
             _tcpAddButton.Click += (_, _) => AddTcpTask();
             _tcpRemoveButton.Click += (_, _) => RemoveTcpTask();
             _tcpStartButton.Click += (_, _) => StartTcpServiceFromUi();
@@ -1338,6 +1362,7 @@ namespace IppServer.Host.Ui
             _autoStartCheckBox.Checked = _settings.AutoStart;
             _runOnBootCheckBox.Checked = _settings.RunOnBoot;
             _enableMdnsCheckBox.Checked = _settings.EnableMdnsDiscovery;
+            _restartMinutesInput.Value = Math.Max(0, Math.Min(1440, _settings.ServiceRestartMinutes));
             _enableTcpServiceCheckBox.Checked = _settings.EnableTcp9100Service;
             
             // 初始化IP/MAC限制配置
@@ -3148,6 +3173,21 @@ namespace IppServer.Host.Ui
             _settings.RunOnBoot = _runOnBootCheckBox.Checked;
             PersistSettingsSilently();
             UpdateAutoRunRegistration(_settings.RunOnBoot);
+        }
+
+        private void HandleRestartMinutesChanged()
+        {
+            _settings.ServiceRestartMinutes = (int)_restartMinutesInput.Value;
+
+            try
+            {
+                Configuration.AppSettingsStore.Save(_settings);
+                AppendLog($"自动重启间隔已设为 {_settings.ServiceRestartMinutes} 分钟（0 表示禁用）");
+            }
+            catch (Exception ex)
+            {
+                AppendLog("保存自动重启间隔失败：" + ex.Message);
+            }
         }
 
         private void HandleEnableMdnsCheckChanged()

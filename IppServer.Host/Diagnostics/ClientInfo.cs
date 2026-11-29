@@ -154,16 +154,25 @@ namespace IppServer.Host.Diagnostics
                 return null;
             }
 
-            var ua = userAgent ?? string.Empty;
+            var ua = userAgent;
 
-            if (ua.IndexOf("Windows", StringComparison.OrdinalIgnoreCase) >= 0)
+            // Windows 自带的 IPP 客户端固定发送 "Internet Print Provider"（不含 Windows 字样），
+            // 必须显式识别，否则会显示成 UA 原文。
+            if (Contains(ua, "Internet Print")
+                || Contains(ua, "InternetPrint")
+                || Contains(ua, "Microsoft")
+                || Contains(ua, "WinHTTP")
+                || Contains(ua, "MSIPP"))
             {
-                // 常见："Microsoft-Windows / 10.0 ..." 或 "Windows IPP Client"
+                return "Windows";
+            }
+
+            if (Contains(ua, "Windows"))
+            {
                 var version = System.Text.RegularExpressions.Regex.Match(ua, @"Windows\s*(?:NT\s*)?([0-9]+(?:\.[0-9]+)?)");
                 if (version.Success)
                 {
-                    var major = version.Groups[1].Value.Split('.')[0];
-                    switch (major)
+                    switch (version.Groups[1].Value.Split('.')[0])
                     {
                         case "10": return "Windows 10/11";
                         case "6": return "Windows 7/8";
@@ -174,26 +183,42 @@ namespace IppServer.Host.Diagnostics
                 return "Windows";
             }
 
-            if (ua.IndexOf("Darwin", StringComparison.OrdinalIgnoreCase) >= 0
-                || ua.IndexOf("Mac OS X", StringComparison.OrdinalIgnoreCase) >= 0
-                || ua.IndexOf("Macintosh", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (Contains(ua, "Darwin")
+                || Contains(ua, "Mac OS X")
+                || Contains(ua, "Macintosh"))
             {
                 return "macOS";
             }
 
-            if (ua.IndexOf("Linux", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (Contains(ua, "Linux"))
             {
                 return "Linux";
             }
 
-            if (ua.IndexOf("CUPS", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (Contains(ua, "CUPS"))
             {
-                return "CUPS";
+                // CUPS 但没带平台信息（部分旧版本），只能标为 CUPS
+                return "CUPS（Linux/macOS）";
             }
 
-            // User-Agent 不可识别时，截断后原样保留，便于人工判断
+            if (Contains(ua, "curl"))
+            {
+                return "命令行工具（curl）";
+            }
+
+            if (Contains(ua, "ipptool"))
+            {
+                return "命令行工具（ipptool）";
+            }
+
+            // 不可识别时截断后原样保留，便于人工判断
             var trimmed = ua.Trim();
             return trimmed.Length > 40 ? trimmed.Substring(0, 40) + "…" : trimmed;
+        }
+
+        private static bool Contains(string text, string value)
+        {
+            return text.IndexOf(value, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         [DllImport("iphlpapi.dll", ExactSpelling = true)]

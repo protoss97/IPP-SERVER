@@ -1400,6 +1400,11 @@ function renderSystemSettings(data, container) {
     html += '<input type=""checkbox"" id=""setting-enable-mdns"" name=""enableMdns""' + (data.enableMdns ? ' checked' : '') + '>';
     html += '<label for=""setting-enable-mdns"">开启mDNS发现服务</label>';
     html += '</div>';
+    html += '<div class=""form-group"" style=""margin-top: 12px;"">';
+    html += '<label for=""setting-restart-minutes"">自动重启间隔（分钟，0 = 禁用）</label>';
+    html += '<input type=""number"" id=""setting-restart-minutes"" min=""0"" max=""1440"" value=""' + (data.restartMinutes === undefined || data.restartMinutes === null ? 60 : data.restartMinutes) + '"" style=""max-width: 160px;"">';
+    html += '<div style=""color: #666; font-size: 12px; margin-top: 5px;"">服务运行超过该时长后，会在空闲时自动重启以释放缓存、恢复监听（默认 60 分钟）</div>';
+    html += '</div>';
     html += '</div>';
     
     // 管理员密码修改
@@ -1474,7 +1479,8 @@ function saveSystemSettings() {
         path: document.getElementById('setting-path').value,
         autoStart: document.getElementById('setting-auto-start').checked,
         runOnBoot: document.getElementById('setting-run-on-boot').checked,
-        enableMdns: document.getElementById('setting-enable-mdns').checked
+        enableMdns: document.getElementById('setting-enable-mdns').checked,
+        restartMinutes: parseInt(document.getElementById('setting-restart-minutes').value || '60', 10)
     };
     
     // 如果输入了新密码，添加到数据中
@@ -3251,6 +3257,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                     ["runOnBoot"] = settings.RunOnBoot,
                     ["enableMdns"] = settings.EnableMdnsDiscovery,
                     ["enableTcp9100Service"] = settings.EnableTcp9100Service,
+                    ["restartMinutes"] = settings.ServiceRestartMinutes,
                     ["interfaces"] = interfaces,
                     ["hasAdminPassword"] = !string.IsNullOrEmpty(settings.AdminPasswordHash)
                 };
@@ -3284,6 +3291,9 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 var runOnBoot = data.ContainsKey("runOnBoot") && bool.TryParse(data["runOnBoot"]?.ToString(), out var robVal) ? robVal : false;
                 var enableMdns = data.ContainsKey("enableMdns") && bool.TryParse(data["enableMdns"]?.ToString(), out var emVal) ? emVal : false;
                 var enableTcp9100Service = data.ContainsKey("enableTcp9100Service") && bool.TryParse(data["enableTcp9100Service"]?.ToString(), out var etVal) ? etVal : false;
+                var restartMinutes = data.ContainsKey("restartMinutes") && int.TryParse(data["restartMinutes"]?.ToString(), out var rmVal)
+                    ? rmVal
+                    : settings.ServiceRestartMinutes;
                 
                 // 处理密码修改
                 if (data.ContainsKey("adminPassword") && !string.IsNullOrEmpty(data["adminPassword"]?.ToString()))
@@ -3338,6 +3348,13 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                     return;
                 }
                 
+                if (restartMinutes < 0 || restartMinutes > 1440)
+                {
+                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "自动重启间隔必须在 0 - 1440 分钟之间" };
+                    await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
+                    return;
+                }
+
                 // 构建BasePrefix
                 var hostSegment = interfaceValue == "+" ? "+" : interfaceValue;
                 var newBasePrefix = $"http://{hostSegment}:{port}{path}";
@@ -3349,6 +3366,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 settings.EnableMdnsDiscovery = enableMdns;
                 settings.EnableTcp9100Service = enableTcp9100Service;
                 settings.LastUsedPort = port;
+                settings.ServiceRestartMinutes = restartMinutes;
                 
                 // 保存设置
                 Configuration.AppSettingsStore.Save(settings);

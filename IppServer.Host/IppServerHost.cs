@@ -377,9 +377,22 @@ namespace IppServer.Host
         /// （日志里出现过 HttpListenerException - 指定的网络名不再可用），
         /// 定期在空闲时重启进程可以恢复。间隔由 ServiceRestartMinutes 配置，0 = 禁用。
         /// </summary>
+        /// <summary>读取当前的自动重启间隔（优先配置文件，便于运行中修改即时生效）</summary>
+        private int GetRestartMinutes()
+        {
+            try
+            {
+                return Configuration.AppSettingsStore.Load().ServiceRestartMinutes;
+            }
+            catch
+            {
+                return _config.ServiceRestartMinutes;
+            }
+        }
+
         private void StartAutoRestartTimer()
         {
-            var minutes = _config.ServiceRestartMinutes;
+            var minutes = GetRestartMinutes();
             if (minutes <= 0)
             {
                 Log("自动重启：已禁用（ServiceRestartMinutes = 0）");
@@ -399,7 +412,7 @@ namespace IppServer.Host
         {
             try
             {
-                var minutes = _config.ServiceRestartMinutes;
+                var minutes = GetRestartMinutes();
                 if (minutes <= 0)
                 {
                     return;
