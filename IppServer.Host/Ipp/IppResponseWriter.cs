@@ -423,11 +423,11 @@ namespace IppServer.Host.Ipp
                 if (shouldInclude("printer-state-reasons"))
                 {
                     // 优先使用调用方传入的真实状态原因（缺纸/卡纸/脱机等）
+                    // 默认一律 none：只有真正的故障（缺纸/卡纸/脱机…）才上报具体原因。
+                    // 客户端会把任何非 none 的原因显示为"打印机异常"，正常打印中不应触发。
                     var printerReason = !string.IsNullOrWhiteSpace(printerStateReasons)
                         ? printerStateReasons
-                        : currentPrinterState == 5 ? "job-printing" :
-                          currentPrinterState == 3 ? "none" :
-                          currentPrinterState == 6 ? "paused" : "none";
+                        : currentPrinterState == 6 ? "paused" : "none";
                     WriteStringAttribute(stream, 0x44, "printer-state-reasons", printerReason);
                 }
 

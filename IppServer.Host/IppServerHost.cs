@@ -1756,11 +1756,14 @@ namespace IppServer.Host
                 {
                     PersistJobHistory();
                 }
-                // 有活动作业时上报 processing(4)（之前误用了 5=stopped）
+                // 有活动作业时上报 processing(4)（之前误用了 5=stopped）。
+                // 注意：printer-state-reasons 必须是 "none" —— job-printing 不是标准取值，
+                // 而客户端（麒麟/UOS 打印面板）会把任何非 none 的原因显示成"打印机异常"警告。
+                // 正常的打印中状态由 printer-state=4 本身表达，不需要额外 reason。
                 if (activeJobCount > 0 || hasProcessingHold)
                 {
                     printerStateOverride = 4;
-                    printerStateReasons = "job-printing";
+                    printerStateReasons = "none";
                 }
             }
 
