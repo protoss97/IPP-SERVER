@@ -27,6 +27,12 @@ namespace IppServer.Host
         private const int CompletedJobRetentionSeconds = 3600; // 1 hour
         private const long MaxReplayJobSizeBytes = 50L * 1024 * 1024; // 50 MB
         private const int MaxJobsPerQueue = 200;
+
+        /// <summary>同一台打印机允许排队（pending/processing）的作业上限，超过直接返回 busy</summary>
+        private const int MaxPendingJobsPerPrinter = 20;
+
+        /// <summary>等待打印机空闲的最长时间，超时返回 server-error-busy 而不是无限等待</summary>
+        private static readonly TimeSpan QueueWaitTimeout = TimeSpan.FromSeconds(60);
         private const int ProcessingStateHoldMilliseconds = 0;   // 不再人为保持 processing：写完队列即置 completed，客户端下一次轮询就能清掉作业
         
         private readonly HttpListener _listener = new HttpListener();
@@ -1401,26 +1407,34 @@ namespace IppServer.Host
                     : $"[{clientIp}]   警告：客户端发送的是 {payloadInfo.Kind} 原文，当前仅 PDF 支持服务端渲染，该格式可能无法输出。");
             }
 
-            var queueLock = GetQueueLock(queueName);
+            var queueLock = GetPrinterLock(printerName);
             var lockAcquired = false;
             CancellationTokenSource timeoutCts = null;
             try
             {
                 var docName = $"IPP Job {queueName} {DateTime.Now:yyyyMMddHHmmss}";
-                
-                await queueLock.WaitAsync(token).ConfigureAwait(false);
-                lockAcquired = true;
 
-                timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeoutCts.CancelAfter(PrintJobTimeout);
-                
-                // 根据 IPP 规范和 SharpIppNext 的实现，Print-Job 响应应该返回 processing (5) 状态
-                // 客户端会通过 Get-Jobs 或 Get-Job-Attributes 查询状态更新
+                // ---- 1) 队列深度保护 ----
+                var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                int pendingCount;
+                lock (jobList)
+                {
+                    pendingCount = jobList.Count(j => j.JobState == 3 || j.JobState == 5);
+                }
+
+                if (pendingCount >= MaxPendingJobsPerPrinter)
+                {
+                    Log($"[{clientIp}] 队列已满：打印机 '{printerName}' 当前排队 {pendingCount} 个作业（上限 {MaxPendingJobsPerPrinter}），拒绝新作业");
+                    await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0507).ConfigureAwait(false);
+                    return;
+                }
+
+                // ---- 2) 先创建作业（pending），排队期间客户端也能查到 ----
                 var jobId = System.Threading.Interlocked.Increment(ref _nextJobId);
                 var job = new CompletedJob
                 {
                     JobId = jobId,
-                    JobState = 5, // processing - 符合 IPP 规范，表示作业正在处理中
+                    JobState = 3, // pending：排队中
                     JobUri = printerUri.TrimEnd('/') + $"/{jobId}",
                     JobName = jobName ?? "(未指定)",
                     UserName = userName,
@@ -1430,10 +1444,11 @@ namespace IppServer.Host
                     DocumentFormat = docFormat,
                     DocumentSizeBytes = fileSize,
                     CreatedTime = DateTime.Now,
-                    CompletedTime = DateTime.MaxValue, // 使用 MaxValue 表示尚未完成
+                    CompletedTime = DateTime.MaxValue,
                     ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds),
                     ErrorMessage = string.Empty
                 };
+
                 var payloadPath = TryPersistJobPayload(jobId, ippRequest.DocumentData);
                 if (!string.IsNullOrEmpty(payloadPath))
                 {
@@ -1441,50 +1456,72 @@ namespace IppServer.Host
                     job.CanReplay = true;
                 }
 
-                var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
                 var jobListChanged = false;
                 lock (jobList)
                 {
                     jobList.Add(job);
                     jobListChanged = true;
                     jobListChanged |= CleanupCompletedJobs(jobList, DateTime.Now);
-                    Log($"[{clientIp}] 创建打印作业：job-id={jobId}, 状态=processing, 队列 '{queueName}'");
+                    Log($"[{clientIp}] 创建打印作业：job-id={jobId}, 状态=pending（排队中）, 队列 '{queueName}'");
                 }
+
                 if (jobListChanged)
                 {
                     PersistJobHistory();
                 }
+
                 _jobIdToQueue[jobId] = queueName;
+
+                // ---- 3) 等待打印机空闲（带超时） ----
+                var waitedStart = DateTime.Now;
+                var acquired = await queueLock.WaitAsync(QueueWaitTimeout, token).ConfigureAwait(false);
+                if (!acquired)
+                {
+                    var waited = (DateTime.Now - waitedStart).TotalSeconds;
+                    Log($"[{clientIp}] 队列繁忙：job-id={jobId} 等待打印机 '{printerName}' 超过 {QueueWaitTimeout.TotalSeconds:F0} 秒（实际 {waited:F1} 秒），已拒绝");
+                    lock (jobList)
+                    {
+                        job.JobState = 8; // aborted
+                        job.CompletedTime = DateTime.Now;
+                        job.ErrorMessage = "队列繁忙，等待超时";
+                    }
+                    PersistJobHistory();
+                    await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0507).ConfigureAwait(false);
+                    return;
+                }
+
+                lockAcquired = true;
+
+                timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                timeoutCts.CancelAfter(PrintJobTimeout);
+
+                lock (jobList)
+                {
+                    job.JobState = 5; // processing
+                }
                 _jobCancellationTokens[jobId] = timeoutCts;
                 ExtendQueueProcessingHold(queueName);
-                
-                // Print-Job 响应返回 processing (5) 状态，符合 IPP 规范
-                // 客户端会通过 Get-Jobs 或 Get-Job-Attributes 查询状态，看到从 processing -> completed 的转换
-                // 返回 completed(9) 而不是 processing(5)：
-                // 客户端端口监视器是 Windows 的 Internet Port(inetpp)，它把 Print-Job 响应
-                // 当作作业的最终结果；返回 processing 会让它一直等待"后续完成通知"，
-                // 表现为作业卡在"已打印"且不从队列消失（实测反复出现）。
+
+                var waitedSeconds = (DateTime.Now - waitedStart).TotalSeconds;
+                if (waitedSeconds > 1)
+                {
+                    Log($"[{clientIp}] job-id={jobId} 排队等待 {waitedSeconds:F1} 秒后开始打印");
+                }
+
+                // Print-Job 响应返回 completed(9)：Windows 的 inetpp 端口监视器把 Print-Job 响应
+                // 当作作业最终结果，返回 processing 会让它一直等"后续完成通知"。
                 var payload = IppResponseWriter.CreatePrintJobResponse(ippRequest.RequestId, ippRequest.Version, jobId, 9, printerUri, jobName, "job-completed-successfully");
                 response.StatusCode = (int)HttpStatusCode.OK;
                 response.ContentType = "application/ipp";
                 response.ContentLength64 = payload.Length;
                 await response.OutputStream.WriteAsync(payload, 0, payload.Length).ConfigureAwait(false);
                 response.OutputStream.Close();
-                
-                // 诊断日志：记录完整响应内容的十六进制转储
-                var hexDump = new StringBuilder();
-                for (int i = 0; i < payload.Length; i++)
-                {
-                    if (i > 0 && i % 16 == 0) hexDump.AppendLine();
-                    hexDump.Append($"{payload[i]:X2} ");
-                }
+
                 Log($"[{clientIp}] 发送 Print-Job 响应：状态码=0x0000, job-id={jobId}, job-state=processing, 大小={payload.Length} 字节");
-                // Log($"[{clientIp}] 响应内容（十六进制）：");
-                // Log(hexDump.ToString());
-                
+
                 // 异步执行打印（不阻塞响应）
                 StartPrintWorker(job, ippRequest.DocumentData, printerName, docName, queueName, clientIp, queueLock, true, timeoutCts, jobList);
-                
+
                 // 注意：timeoutCts 和 queueLock 的释放由异步任务负责
                 // 不在外层 finally 中释放，因为异步任务可能还在运行
                 return;
@@ -1515,9 +1552,14 @@ namespace IppServer.Host
             }
         }
         
-        private SemaphoreSlim GetQueueLock(string queueName)
+        /// <summary>
+        /// 取打印机级别的串行锁。
+        /// 注意：必须按"打印机"而不是"队列"加锁 —— 多个队列可能指向同一台打印机，
+        /// 按队列加锁会让它们同时向同一台打印机提交作业。
+        /// </summary>
+        private SemaphoreSlim GetPrinterLock(string printerName)
         {
-            var key = string.IsNullOrWhiteSpace(queueName) ? string.Empty : queueName;
+            var key = string.IsNullOrWhiteSpace(printerName) ? string.Empty : printerName;
             return _queueLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
         }
         
@@ -1988,12 +2030,19 @@ namespace IppServer.Host
 
                 var docName = $"IPP Job {queueName} {DateTime.Now:yyyyMMddHHmmss}";
                 
-                var queueLock = GetQueueLock(queueName);
+                var queueLock = GetPrinterLock(printerName);
                 var lockAcquired = false;
                 CancellationTokenSource timeoutCts = null;
                 try
                 {
-                    await queueLock.WaitAsync(token).ConfigureAwait(false);
+                    var acquireStart = DateTime.Now;
+                    if (!await queueLock.WaitAsync(QueueWaitTimeout, token).ConfigureAwait(false))
+                    {
+                        var waited = (DateTime.Now - acquireStart).TotalSeconds;
+                        Log($"[{clientIp}] 队列繁忙：等待打印机 '{printerName}' 超过 {QueueWaitTimeout.TotalSeconds:F0} 秒（实际 {waited:F1} 秒），Send-Document 已拒绝");
+                        await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0507).ConfigureAwait(false);
+                        return;
+                    }
                     lockAcquired = true;
                     
                     timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -2867,13 +2916,17 @@ namespace IppServer.Host
                 throw new InvalidOperationException("重打数据为空，无法提交打印任务");
             }
 
-            var queueLock = GetQueueLock(queueName);
+            var queueLock = GetPrinterLock(printerName);
             var lockAcquired = false;
             CancellationTokenSource timeoutCts = null;
 
             try
             {
-                await queueLock.WaitAsync(_cts.Token).ConfigureAwait(false);
+                // 手动重打同样遵守打印机串行与等待超时
+                if (!await queueLock.WaitAsync(QueueWaitTimeout, _cts.Token).ConfigureAwait(false))
+                {
+                    throw new InvalidOperationException($"打印机 [{printerName}] 繁忙，等待超过 {QueueWaitTimeout.TotalSeconds:F0} 秒");
+                }
                 lockAcquired = true;
 
                 timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
