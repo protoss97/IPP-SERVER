@@ -53,7 +53,7 @@ namespace IppServer.Host.Printing
         }
 
         /// <summary>导出指定打印机的驱动包</summary>
-        internal static ExportResult Export(string printerName, string queueUri, string workRoot)
+        internal static ExportResult Export(string printerName, string queueUri, string workRoot, string packageName = null)
         {
             if (!IsSupported(out var unsupportedReason))
             {
@@ -79,7 +79,9 @@ namespace IppServer.Host.Printing
                     };
                 }
 
-                var safeQueue = MakeSafeName(printerName);
+                // 包名与脚本里的打印机名优先用队列名（干净），避免出现 "\\http://ip:631\HP1018" 这类连接名
+                var displayName = string.IsNullOrWhiteSpace(packageName) ? CleanDisplayName(printerName) : packageName.Trim();
+                var safeQueue = MakeSafeName(displayName);
                 var exportDir = Path.Combine(workRoot, safeQueue);
                 if (Directory.Exists(exportDir))
                 {
@@ -108,10 +110,10 @@ namespace IppServer.Host.Printing
                     .FirstOrDefault() ?? publishedName;
 
                 File.WriteAllText(Path.Combine(exportDir, "install.cmd"),
-                    BuildInstallScript(printerName, driverName, infInPackage, queueUri), new UTF8Encoding(false));
+                    BuildInstallScript(displayName, driverName, infInPackage, queueUri), new UTF8Encoding(false));
 
                 File.WriteAllText(Path.Combine(exportDir, "使用说明.txt"),
-                    BuildReadme(printerName, driverName, queueUri), new UTF8Encoding(true));
+                    BuildReadme(displayName, driverName, queueUri), new UTF8Encoding(true));
 
                 // 打包
                 var zipPath = Path.Combine(workRoot, safeQueue + "-driver.zip");
@@ -261,7 +263,7 @@ namespace IppServer.Host.Printing
             sb.AppendLine("  exit /b 1");
             sb.AppendLine(")");
             sb.AppendLine("echo [1/2] 正在安装打印机驱动...");
-            sb.AppendLine($"pnputil /add-driver \"{infFileName}\" /install");
+            sb.AppendLine($"rundll32 printui.dll,PrintUIEntry /ia /m \"{driverName}\" /f \"{infFileName}\"");
             sb.AppendLine("echo [2/2] 正在创建打印机...");
             sb.AppendLine($"rundll32 printui.dll,PrintUIEntry /if /b \"{printerName}\" /f \"{infFileName}\" /r \"{queueUri}\" /m \"{driverName}\"");
             sb.AppendLine("echo.");
@@ -290,6 +292,18 @@ namespace IppServer.Host.Printing
             sb.AppendLine("  · 请确认符合打印机厂商的许可条款后再分发；");
             sb.AppendLine("  · 仅包含 64 位驱动。");
             return sb.ToString();
+        }
+
+        /// <summary>把 "\\http://ip:631\HP1018" 这类连接名截成 "HP1018"</summary>
+        private static string CleanDisplayName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                return "printer";
+            }
+
+            var index = name.LastIndexOf('\\');
+            return index >= 0 && index < name.Length - 1 ? name.Substring(index + 1) : name;
         }
 
         private static string MakeSafeName(string name)

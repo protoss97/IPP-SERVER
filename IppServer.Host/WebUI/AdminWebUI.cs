@@ -3198,7 +3198,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
 
                 Log($"开始导出驱动包：队列 '{queueName}' → 打印机 '{printerName}'");
                 var result = await System.Threading.Tasks.Task.Run(
-                    () => Printing.DriverPackageExporter.Export(printerName, queueUri, workRoot)).ConfigureAwait(false);
+                    () => Printing.DriverPackageExporter.Export(printerName, queueUri, workRoot, queueName)).ConfigureAwait(false);
 
                 if (!result.Success)
                 {
