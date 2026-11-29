@@ -118,7 +118,7 @@ namespace IppServer.Host.Ui
             _launchedFromAutorun = launchedFromAutorun;
             Text = "IPP Server 管理控制台";
             Width = 900;
-            Height = 640;
+            Height = 700;
             Font = new System.Drawing.Font("Segoe UI", 9F);
             BackColor = System.Drawing.Color.WhiteSmoke;
             FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -681,10 +681,13 @@ namespace IppServer.Host.Ui
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 2,
+                RowCount = 2,
                 Padding = new Padding(0, 8, 0, 0)
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             var optionsPanel = new FlowLayoutPanel
             {
@@ -711,20 +714,26 @@ namespace IppServer.Host.Ui
                 AutoSize = true,
                 WrapContents = false,
                 FlowDirection = FlowDirection.LeftToRight,
-                Margin = new Padding(0, 4, 0, 0)
+                Anchor = AnchorStyles.Right,
+                Margin = new Padding(0, 6, 0, 0)
             };
             restartPanel.Controls.Add(new Label
             {
-                Text = "自动重启间隔(分钟，0=禁用)：",
+                Text = "每隔",
                 AutoSize = true,
-                Margin = new Padding(0, 6, 2, 0)
+                Margin = new Padding(0, 6, 4, 0)
             });
             _restartMinutesInput.Minimum = 0;
             _restartMinutesInput.Maximum = 1440;
-            _restartMinutesInput.Width = 70;
-            _restartMinutesInput.Margin = new Padding(0, 3, 0, 0);
+            _restartMinutesInput.Width = 60;
+            _restartMinutesInput.Margin = new Padding(0, 2, 4, 0);
             restartPanel.Controls.Add(_restartMinutesInput);
-            optionsPanel.Controls.Add(restartPanel);
+            restartPanel.Controls.Add(new Label
+            {
+                Text = "分钟重启服务（0=禁用）",
+                AutoSize = true,
+                Margin = new Padding(0, 6, 0, 0)
+            });
 
             var buttonsPanel = new FlowLayoutPanel
             {
@@ -746,6 +755,8 @@ namespace IppServer.Host.Ui
 
             layout.Controls.Add(optionsPanel, 0, 0);
             layout.Controls.Add(buttonsPanel, 1, 0);
+            // 自动重启间隔放在按钮下方、右对齐（避免挤压左侧复选框而显示不全）
+            layout.Controls.Add(restartPanel, 1, 1);
 
             return layout;
         }
