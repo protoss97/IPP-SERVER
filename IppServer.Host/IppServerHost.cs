@@ -186,6 +186,7 @@ namespace IppServer.Host
             Directory.CreateDirectory(_jobCacheDirectory);
 
             _jobHistoryFile = Path.Combine(_jobCacheDirectory, "jobs-history.json");
+            CleanupJobCacheDirectory();
             LoadJobHistory();
             
             // 初始化私有 UDP 发现服务，并同步当前配置（始终启用）
@@ -2721,6 +2722,35 @@ namespace IppServer.Host
             return false;
         }
 
+        /// <summary>
+        /// 启动时清理过期的作业缓存文件。
+        /// payload 里是用户文档原文，既占空间也不该长期留存，只保留最近 2 天（供"重打"用）。
+        /// </summary>
+        private void CleanupJobCacheDirectory()
+        {
+            try
+            {
+                var cutoff = DateTime.Now.AddDays(-2);
+                foreach (var file in Directory.GetFiles(_jobCacheDirectory, "payload-*"))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTime(file) < cutoff)
+                        {
+                            File.Delete(file);
+                        }
+                    }
+                    catch
+                    {
+                        // 单个文件删除失败忽略
+                    }
+                }
+            }
+            catch
+            {
+                // 清理失败不影响启动
+            }
+        }
         private string TryPersistJobPayload(int jobId, byte[] data)
         {
             if (data == null || data.Length == 0)

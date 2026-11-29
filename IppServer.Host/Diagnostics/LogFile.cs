@@ -1,22 +1,32 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Text;
 
 namespace IppServer.Host.Diagnostics
 {
     /// <summary>
-    /// 极简文件日志：%ProgramData%\IppServer\logs\ipp-yyyyMMdd.log，单文件超过 8MB 自动滚动。
+    /// 极简文件日志。
     ///
-    /// 为什么需要：程序只在 UI 里显示日志，问题发生后无法追溯（尤其是服务长时间运行、
-    /// 客户端报错但人不在机器前的情况）。文件日志是排障的基础设施。
+    /// 定位：这是一个打印机共享小工具，日志只用于"出问题时能回看最近发生了什么"，
+    /// 不需要长期归档。因此策略是**小体积 + 循环覆盖**：
+    ///   - 单文件 1 MB，写满后滚动
+    ///   - 每天最多 2 个文件（当前 + 1 个滚动备份），更早的直接覆盖
+    ///   - 只保留最近 2 天的文件，更旧的在换天时删除
+    /// 最坏情况磁盘占用约 4 MB（2 天 × 2 文件 × 1 MB）。
+    ///
     /// 写入失败一律静默——日志绝不能影响打印主流程。
     /// </summary>
     internal static class LogFile
     {
-        private const long MaxBytes = 8 * 1024 * 1024;
+        private const long MaxBytes = 1 * 1024 * 1024;   // 单个文件 1 MB
+        private const int MaxFilesPerDay = 2;            // 每天最多 2 个文件
+        private const int RetentionDays = 2;             // 只保留最近 2 天
+
         private static readonly object SyncRoot = new object();
         private static string _currentDate;
         private static string _currentPath;
+        private static DateTime _lastCleanupDate = DateTime.MinValue;
 
         public static void Write(string message)
         {
@@ -31,6 +41,7 @@ namespace IppServer.Host.Diagnostics
                 {
                     var now = DateTime.Now;
                     var date = now.ToString("yyyyMMdd");
+
                     if (_currentDate != date || _currentPath == null)
                     {
                         _currentDate = date;
@@ -43,6 +54,7 @@ namespace IppServer.Host.Diagnostics
                         Directory.CreateDirectory(directory);
                     }
 
+                    CleanupOldFilesIfNeeded(directory, now);
                     RollIfNeeded(_currentPath);
 
                     var line = now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + message + Environment.NewLine;
@@ -55,15 +67,21 @@ namespace IppServer.Host.Diagnostics
             }
         }
 
-        private static string BuildPath(string date)
+        /// <summary>日志目录（供 UI/诊断使用）</summary>
+        public static string GetLogDirectory()
         {
-            var baseDirectory = Path.Combine(
+            return Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
                 "IppServer",
                 "logs");
-            return Path.Combine(baseDirectory, "ipp-" + date + ".log");
         }
 
+        private static string BuildPath(string date)
+        {
+            return Path.Combine(GetLogDirectory(), "ipp-" + date + ".log");
+        }
+
+        /// <summary>超过单文件上限：滚动到带序号的文件，超出每天的文件数时覆盖最旧的</summary>
         private static void RollIfNeeded(string path)
         {
             try
@@ -74,17 +92,90 @@ namespace IppServer.Host.Diagnostics
                     return;
                 }
 
-                var rolled = path + ".1";
-                if (File.Exists(rolled))
+                // 从后往前滚动：ipp-xxx.1.log → ipp-xxx.2.log … ，超过上限的删除
+                var basePath = Path.Combine(
+                    Path.GetDirectoryName(path) ?? string.Empty,
+                    Path.GetFileNameWithoutExtension(path));
+
+                // 删除最旧的那份（MaxFilesPerDay-1 个备份之外）
+                var oldest = basePath + "." + (MaxFilesPerDay - 1) + ".log";
+                if (File.Exists(oldest))
                 {
-                    File.Delete(rolled);
+                    File.Delete(oldest);
                 }
 
-                File.Move(path, rolled);
+                // 依次后移
+                for (var index = MaxFilesPerDay - 2; index >= 1; index--)
+                {
+                    var from = basePath + "." + index + ".log";
+                    var to = basePath + "." + (index + 1) + ".log";
+                    if (File.Exists(from))
+                    {
+                        if (File.Exists(to))
+                        {
+                            File.Delete(to);
+                        }
+
+                        File.Move(from, to);
+                    }
+                }
+
+                var firstBackup = basePath + ".1.log";
+                if (File.Exists(firstBackup))
+                {
+                    File.Delete(firstBackup);
+                }
+
+                File.Move(path, firstBackup);
             }
             catch
             {
-                // 滚动失败继续写原文件
+                // 滚动失败就继续写原文件
+            }
+        }
+
+        /// <summary>每天首次写入时清理过期日志（避免长期运行后日志无限增长）</summary>
+        private static void CleanupOldFilesIfNeeded(string directory, DateTime now)
+        {
+            if (string.IsNullOrEmpty(directory))
+            {
+                return;
+            }
+
+            if (_lastCleanupDate.Date == now.Date)
+            {
+                return;
+            }
+
+            _lastCleanupDate = now;
+
+            try
+            {
+                var cutoff = now.Date.AddDays(-RetentionDays);
+                foreach (var file in Directory.GetFiles(directory, "ipp-*.log"))
+                {
+                    var name = Path.GetFileNameWithoutExtension(file);
+                    var datePart = name.Length >= 12 ? name.Substring(4, 8) : null;
+                    if (datePart == null)
+                    {
+                        continue;
+                    }
+
+                    if (!DateTime.TryParseExact(datePart, "yyyyMMdd", CultureInfo.InvariantCulture,
+                            DateTimeStyles.None, out var fileDate))
+                    {
+                        continue;
+                    }
+
+                    if (fileDate < cutoff)
+                    {
+                        File.Delete(file);
+                    }
+                }
+            }
+            catch
+            {
+                // 清理失败忽略
             }
         }
     }
