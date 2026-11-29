@@ -130,6 +130,9 @@ namespace IppServer.Host.Ui
             SetTcpTaskList(new BindingList<TcpPrinterTask>(_settings.TcpPrinterTasks ?? new List<TcpPrinterTask>()));
             _suppressAutoSave = false;
             _tcpServer = new Tcp9100PrintServer(AppendLog);
+
+            // 清理历史遗留的无效 TCP 9100 任务（旧版本允许把主机型/GDI 打印机加进来）
+            PurgeInvalidTcpTasks();
             
             // 如果未设置管理员密码，创建初始化令牌（允许GUI首次设置密码）
             if (string.IsNullOrEmpty(_settings.AdminPasswordHash))
@@ -1606,6 +1609,76 @@ namespace IppServer.Host.Ui
             }
         }
 
+        /// <summary>
+        /// 校验某台打印机能否用于 TCP 9100 直通。
+        /// 主机型（GDI）打印机只认自家驱动产生的私有数据流，客户端无法正确生成，
+        /// 因此无论从 GUI 还是 Web 添加都必须拒绝。
+        /// </summary>
+        private static (bool Allowed, string Message) ValidateTcpTaskPrinter(string printerName)
+        {
+            if (string.IsNullOrWhiteSpace(printerName))
+            {
+                return (false, "未选择打印机");
+            }
+
+            try
+            {
+                var kind = Diagnostics.PrinterKindDetector.DetectCached(printerName);
+                if (kind.IsHostBased)
+                {
+                    return (false,
+                        $"打印机 [{printerName}] 是主机型(GDI)打印机，不支持 TCP 9100 直通（原因：{kind.Reason}）。请改用 IPP 方式共享。");
+                }
+            }
+            catch
+            {
+                // 检测失败时放行，避免误伤
+            }
+
+            return (true, null);
+        }
+        /// <summary>
+        /// 清理无效的 TCP 9100 共享任务。
+        /// 旧版本 Web 端没有校验，可能把主机型(GDI)打印机加进来，这类任务永远打不出来，启动时移除。
+        /// </summary>
+        private void PurgeInvalidTcpTasks()
+        {
+            try
+            {
+                if (_tcpTasks == null || _tcpTasks.Count == 0)
+                {
+                    return;
+                }
+
+                var removed = 0;
+                for (var index = _tcpTasks.Count - 1; index >= 0; index--)
+                {
+                    var task = _tcpTasks[index];
+                    if (task == null || string.IsNullOrWhiteSpace(task.PrinterName))
+                    {
+                        continue;
+                    }
+
+                    var validation = ValidateTcpTaskPrinter(task.PrinterName);
+                    if (!validation.Allowed)
+                    {
+                        _tcpTasks.RemoveAt(index);
+                        removed++;
+                        AppendLog("[TCP 9100] 已移除无效共享：" + validation.Message);
+                    }
+                }
+
+                if (removed > 0)
+                {
+                    PersistSettingsSilently();
+                    UpdateTcpFirewallRules();
+                }
+            }
+            catch (Exception ex)
+            {
+                AppendLog("[TCP 9100] 清理无效共享失败：" + ex.Message);
+            }
+        }
         private void AddTcpTask()
         {
             var port = 9100;
@@ -2104,6 +2177,14 @@ namespace IppServer.Host.Ui
                         try
                         {
                             if (_tcpTasks == null) return (false, "TCP 任务列表未初始化");
+
+                            // 主机型(GDI)打印机禁止通过 TCP 9100 共享（与 GUI 行为一致）
+                            var addValidation = ValidateTcpTaskPrinter(task?.PrinterName);
+                            if (!addValidation.Allowed)
+                            {
+                                return (false, addValidation.Message);
+                            }
+
                             _tcpTasks.Add(task);
                             PersistSettingsSilently();
                             // 更新TCP防火墙规则
@@ -2136,6 +2217,14 @@ namespace IppServer.Host.Ui
                         {
                             if (_tcpTasks == null || index < 0 || index >= _tcpTasks.Count)
                                 return (false, "无效的任务索引");
+
+                            // 主机型(GDI)打印机禁止通过 TCP 9100 共享（与 GUI 行为一致）
+                            var updateValidation = ValidateTcpTaskPrinter(task?.PrinterName);
+                            if (!updateValidation.Allowed)
+                            {
+                                return (false, updateValidation.Message);
+                            }
+
                             _tcpTasks[index] = task;
                             PersistSettingsSilently();
                             // 更新TCP防火墙规则

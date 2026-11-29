@@ -911,11 +911,14 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         <select id=""jobQueueFilter"" onchange=""setJobQueueFilter(this.value)"" style=""padding: 6px 10px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; min-width: 200px;"">
             <option value=""all"">全部队列</option>
         </select>
+        <button id=""btnDeleteSelectedJobs"" class=""btn btn-danger"" onclick=""deleteSelectedJobs()"" disabled style=""padding: 6px 14px;"">删除选中（0）</button>
+        <span id=""jobSelectionHint"" style=""color: #888; font-size: 13px;""></span>
     </div>
     <div class=""jobs-table-wrapper"">
         <table class=""jobs-table"">
             <thead>
                 <tr>
+                    <th style=""width: 40px; text-align: center;""><input type=""checkbox"" id=""jobsSelectAll"" title=""全选当前列表"" onchange=""toggleSelectAllJobs(this.checked)"" style=""width:16px;height:16px;cursor:pointer;""></th>
                     <th style=""width: 80px;"">作业ID</th>
                     <th>文档名称</th>
                     <th style=""width: 150px;"">用户 / 客户端</th>
@@ -927,7 +930,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
                 </tr>
             </thead>
             <tbody id=""jobsTableBody"">
-                <tr><td colspan=""8""><div class=""jobs-empty"">正在加载作业信息...</div></td></tr>
+                <tr><td colspan=""9""><div class=""jobs-empty"">正在加载作业信息...</div></td></tr>
             </tbody>
         </table>
     </div>
@@ -2161,7 +2164,7 @@ function loadJobs() {
             console.error('加载任务列表失败：', err);
             const tbody = document.getElementById('jobsTableBody');
             if (tbody) {
-                tbody.innerHTML = '<tr><td colspan=""8""><div class=""jobs-empty"">加载失败，请稍后重试</div></td></tr>';
+                tbody.innerHTML = '<tr><td colspan=""9""><div class=""jobs-empty"">加载失败，请稍后重试</div></td></tr>';
             }
         });
 }
@@ -2210,7 +2213,7 @@ function renderJobsTable() {
         filtered = filtered.filter(job => job.queue === currentQueueFilter);
     }
     if (!filtered.length) {
-        tbody.innerHTML = '<tr><td colspan=""8""><div class=""jobs-empty"">当前没有符合条件的打印任务</div></td></tr>';
+        tbody.innerHTML = '<tr><td colspan=""9""><div class=""jobs-empty"">当前没有符合条件的打印任务</div></td></tr>';
         return;
     }
     const rows = filtered.map(job => {
@@ -2224,7 +2227,12 @@ function renderJobsTable() {
         // 格式化作业ID：TCP任务显示为#TCP-{id}，IPP任务显示为#IPP-{id}
         var jobIdPrefix = job.isTcpJob ? 'TCP' : 'IPP';
         var formattedJobId = job.isTcpJob ? job.id : (jobIdPrefix + '-' + job.id);
+        var canDelete = !job.isTcpJob;
+        var selectCell = canDelete
+            ? '<td style=""text-align:center;""><input type=""checkbox"" class=""job-select"" data-job-id=""' + job.id + '"" style=""width:16px;height:16px;cursor:pointer;"" onchange=""updateJobSelectionState()""></td>'
+            : '<td style=""text-align:center;color:#ccc;"">-</td>';
         return '<tr>' +
+            selectCell +
             '<td><strong>#' + formattedJobId + '</strong></td>' +
             '<td><div>' + escapeHtml(job.name || '(未指定)') + '</div>' +
                 (formatInfo ? '<small style=""color:#6b7280"">' + formatInfo + '</small>' : '') +
@@ -2273,6 +2281,76 @@ function reprintJob(jobId) {
         return;
     }
     performJobAction(jobId, 'reprint');
+}
+
+function toggleSelectAllJobs(checked) {
+    var boxes = document.querySelectorAll('#jobsTableBody .job-select');
+    boxes.forEach(function(box) { box.checked = !!checked; });
+    updateJobSelectionState();
+}
+
+function updateJobSelectionState() {
+    var boxes = document.querySelectorAll('#jobsTableBody .job-select');
+    var selected = 0;
+    boxes.forEach(function(box) { if (box.checked) { selected++; } });
+
+    var button = document.getElementById('btnDeleteSelectedJobs');
+    if (button) {
+        button.textContent = '删除选中（' + selected + '）';
+        button.disabled = selected === 0;
+    }
+
+    var hint = document.getElementById('jobSelectionHint');
+    if (hint) {
+        hint.textContent = selected > 0 ? ('已选择 ' + selected + ' 个作业') : '';
+    }
+
+    var all = document.getElementById('jobsSelectAll');
+    if (all) {
+        all.checked = (boxes.length > 0 && selected === boxes.length);
+    }
+}
+
+function deleteSelectedJobs() {
+    var boxes = document.querySelectorAll('#jobsTableBody .job-select');
+    var ids = [];
+    boxes.forEach(function(box) { if (box.checked) { ids.push(box.getAttribute('data-job-id')); } });
+
+    if (ids.length === 0) {
+        alert('请先勾选要删除的作业');
+        return;
+    }
+
+    if (!confirm('确定删除选中的 ' + ids.length + ' 条作业记录吗？此操作不可撤销。')) {
+        return;
+    }
+
+    var button = document.getElementById('btnDeleteSelectedJobs');
+    if (button) { button.disabled = true; button.textContent = '正在删除…'; }
+
+    var failed = 0;
+    var done = 0;
+
+    function next() {
+        if (done >= ids.length) {
+            if (failed > 0) {
+                alert('删除完成，其中 ' + failed + ' 条失败');
+            }
+            loadJobs();
+            return;
+        }
+
+        var id = ids[done++];
+        fetch(getJobsApiBase() + '/' + id, { method: 'DELETE' })
+            .then(function(r) { return r.json(); })
+            .then(function(data) {
+                if (data.error || data.success === false) { failed++; }
+            })
+            .catch(function() { failed++; })
+            .finally(next);
+    }
+
+    next();
 }
 
 function deleteJob(jobId) {
