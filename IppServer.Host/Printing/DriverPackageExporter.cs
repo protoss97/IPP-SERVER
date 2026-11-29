@@ -109,8 +109,11 @@ namespace IppServer.Host.Printing
                     .Select(Path.GetFileName)
                     .FirstOrDefault() ?? publishedName;
 
+                // 关键：cmd.exe 里 chcp 936 是 GBK 代码页，
+                // 脚本必须按 GBK 写出，否则中文提示全是乱码
                 File.WriteAllText(Path.Combine(exportDir, "install.cmd"),
-                    BuildInstallScript(displayName, driverName, infInPackage, queueUri), new UTF8Encoding(false));
+                    BuildInstallScript(displayName, driverName, infInPackage, queueUri),
+                    GetConsoleEncoding());
 
                 File.WriteAllText(Path.Combine(exportDir, "使用说明.txt"),
                     BuildReadme(displayName, driverName, queueUri), new UTF8Encoding(true));
@@ -242,11 +245,23 @@ namespace IppServer.Host.Printing
             return Encoding.Default.GetString(bytes);
         }
 
+        /// <summary>控制台脚本编码：中文 Windows 用 GBK(936)，其它情况回退到系统 ANSI</summary>
+        private static Encoding GetConsoleEncoding()
+        {
+            try
+            {
+                return Encoding.GetEncoding(936);
+            }
+            catch
+            {
+                return Encoding.Default;
+            }
+        }
         private static string BuildInstallScript(string printerName, string driverName, string infFileName, string queueUri)
         {
             var sb = new StringBuilder();
             sb.AppendLine("@echo off");
-            sb.AppendLine("chcp 936 >nul");
+            sb.AppendLine("chcp 936 >nul 2>&1");
             sb.AppendLine("setlocal");
             sb.AppendLine("cd /d \"%~dp0\"");
             sb.AppendLine("echo ================================================");
