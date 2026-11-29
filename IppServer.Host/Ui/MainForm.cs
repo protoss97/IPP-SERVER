@@ -687,15 +687,16 @@ namespace IppServer.Host.Ui
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            // 第 1 行固定高度（选项 + 按钮），第 2 行占剩余。
+            // 之前两行都用 AutoSize 且子控件 Dock=Fill，第一行会吃掉全部高度，导致第二行高度为 0 而不可见。
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             var optionsPanel = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 FlowDirection = FlowDirection.LeftToRight,
-                AutoSize = true,
-                WrapContents = true
+                WrapContents = false
             };
 
             _autoStartCheckBox.Text = "启动后自动开启服务";
