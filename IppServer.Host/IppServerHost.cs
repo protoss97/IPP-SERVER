@@ -671,13 +671,13 @@ namespace IppServer.Host
         {
             if (string.IsNullOrWhiteSpace(prefix))
             {
-                return 8631;
+                return 631;
             }
 
             try
             {
                 // 优先使用正则表达式直接从字符串中提取端口号（更可靠，不受URI解析影响）
-                // 支持格式：http://+:8631/printers/ 或 http://192.168.1.1:8631/printers/
+                // 支持格式：http://+:631/printers/ 或 http://192.168.1.1:631/printers/
                 var match = System.Text.RegularExpressions.Regex.Match(prefix, @":(\d+)/");
                 if (match.Success && int.TryParse(match.Groups[1].Value, out var parsedPort) && parsedPort > 0)
                 {
@@ -701,7 +701,7 @@ namespace IppServer.Host
                     return parsedPort;
                 }
                 
-                return 8631; // 默认值
+                return 631; // 默认值（标准 IPP 端口）
             }
             catch
             {
@@ -719,7 +719,7 @@ namespace IppServer.Host
                     // 忽略
                 }
                 
-                return 8631;
+                return 631;
             }
         }
         
@@ -771,13 +771,13 @@ namespace IppServer.Host
         {
             if (string.IsNullOrEmpty(prefix))
             {
-                return "http://+:8631/";
+                return "http://+:631/";
             }
             
             try
             {
                 // 提取协议、主机和端口，构建根路径前缀
-                // 例如：http://+:8631/printers/ -> http://+:8631/
+                // 例如：http://+:631/printers/ -> http://+:631/
                 var match = System.Text.RegularExpressions.Regex.Match(prefix, @"^(https?://[^/]+)/", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
                 if (match.Success)
                 {
@@ -816,7 +816,7 @@ namespace IppServer.Host
                     // 忽略
                 }
                 
-                return "http://+:8631/";
+                return "http://+:631/";
             }
         }
         

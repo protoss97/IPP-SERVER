@@ -1627,7 +1627,7 @@ function renderSystemSettings(data, container) {
     // 监听端口
     html += '<div class=""form-group"">';
     html += '<label>监听端口</label>';
-    html += '<input type=""number"" id=""setting-port"" name=""port"" min=""1"" max=""65535"" value=""' + (data.port || 8631) + '"">';
+    html += '<input type=""number"" id=""setting-port"" name=""port"" min=""1"" max=""65535"" value=""' + (data.port || 631) + '"">';
     html += '<div class=""help-text"">端口范围：1 - 65535</div>';
     html += '</div>';
     
@@ -1757,9 +1757,9 @@ function saveSystemSettings() {
         data.adminPassword = adminPassword;
     }
     
-    // 验证
-    if (data.port < 1 || data.port > 65535) {
-        alert('端口范围必须在 1 - 65535 之间');
+    // 验证：80 / 631 为标准端口，其余需 >= 1024
+    if (isNaN(data.port) || (data.port !== 80 && data.port !== 631 && (data.port < 1024 || data.port > 65535))) {
+        alert('监听端口无效：请填写 1024-65535 之间的端口，或标准端口 80 / 631（推荐 631）');
         return;
     }
     if (!data.path.startsWith('/') || !data.path.endsWith('/')) {
@@ -3730,7 +3730,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 var localIps = _getLocalIpAddresses();
                 
                 // 从BasePrefix中提取参数
-                var basePrefix = settings.BasePrefix ?? "http://+:8631/printers/";
+                var basePrefix = settings.BasePrefix ?? "http://+:631/printers/";
                 var port = _extractPortFromPrefix(basePrefix);
                 var path = _extractPathFromPrefix(basePrefix);
                 
@@ -3836,7 +3836,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 var data = ParseJsonToDictionary(bodyText);
                 
                 var interfaceValue = data.ContainsKey("interface") ? data["interface"]?.ToString() : "+";
-                var port = data.ContainsKey("port") && int.TryParse(data["port"]?.ToString(), out var p) ? p : 8631;
+                var port = data.ContainsKey("port") && int.TryParse(data["port"]?.ToString(), out var p) ? p : 631;
                 var path = data.ContainsKey("path") ? data["path"]?.ToString() : "/printers/";
                 var autoStart = data.ContainsKey("autoStart") && bool.TryParse(data["autoStart"]?.ToString(), out var asVal) ? asVal : false;
                 var runOnBoot = data.ContainsKey("runOnBoot") && bool.TryParse(data["runOnBoot"]?.ToString(), out var robVal) ? robVal : false;
@@ -3891,9 +3891,15 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 }
                 
                 // 验证
-                if (port < 1 || port > 65535)
+                // 端口校验：80 / 631 是标准端口，其余必须 >= 1024
+                // （之前只校验 1-65535，用户误填 1 会让服务监听在端口 1，631 直接不可用）
+                if (port != 80 && port != 631 && (port < 1024 || port > 65535))
                 {
-                    var error = new Dictionary<string, object> { ["success"] = false, ["message"] = "端口范围必须在 1 - 65535 之间" };
+                    var error = new Dictionary<string, object>
+                    {
+                        ["success"] = false,
+                        ["message"] = "监听端口无效：请使用 1024-65535 之间的端口，或标准端口 80 / 631"
+                    };
                     await WriteJsonResponse(response, HttpStatusCode.BadRequest, error).ConfigureAwait(false);
                     return;
                 }

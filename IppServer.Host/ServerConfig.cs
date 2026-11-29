@@ -20,7 +20,7 @@ namespace IppServer.Host
         public int ServiceRestartMinutes { get; }
 
         public static ServerConfig Default => new ServerConfig(
-            "http://+:8631/printers/",
+            "http://+:631/printers/",
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
 
         public static ServerConfig FromUserInput(string prefix, IReadOnlyCollection<Configuration.PrinterMapping> mappings, int serviceRestartMinutes = 60)

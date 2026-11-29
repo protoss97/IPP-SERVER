@@ -402,7 +402,7 @@ namespace IppServer.Host.Discovery
         {
             if (string.IsNullOrWhiteSpace(prefix))
             {
-                return 8631;
+                return 631;
             }
 
             try
@@ -429,7 +429,7 @@ namespace IppServer.Host.Discovery
             {
             }
 
-            return 8631;
+            return 631;
         }
 
         private static string ExtractPathFromPrefix(string prefix)
