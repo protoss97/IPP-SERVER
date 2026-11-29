@@ -432,7 +432,8 @@ namespace IppServer.Host.Ui
             };
             mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 190));
             mainLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
+            // 60 → 96：底部现在有两行（按钮一行 + 自动重启一行），高度不够会被裁掉
+            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));
 
             mainLayout.Controls.Add(CreateListenerGroup(), 0, 0);
             mainLayout.Controls.Add(CreateSharingGroup(), 0, 1);
