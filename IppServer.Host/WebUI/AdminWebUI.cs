@@ -662,6 +662,121 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
                 sb.Append("</tbody></table>");
             }
             sb.Append("</div>");
+
+            // ---- 打印机实时状态 ----
+            sb.Append("<div class=\"card\"><h2>打印机实时状态</h2>");
+            if (queueCount == 0)
+            {
+                sb.Append("<div class=\"empty-state\"><i>🖨️</i><p>暂无共享队列</p></div>");
+            }
+            else
+            {
+                sb.Append("<table class=\"queue-table\"><thead><tr>");
+                sb.Append("<th style=\"width:180px;\">打印机</th><th style=\"width:180px;\">队列</th><th style=\"width:120px;\">状态</th><th>原因</th>");
+                sb.Append("</tr></thead><tbody>");
+
+                foreach (var kvp in currentConfig.QueueToPrinter)
+                {
+                    var queueText = WebUtility.HtmlEncode(kvp.Key);
+                    var printerText = WebUtility.HtmlEncode(kvp.Value);
+
+                    var stateText = "空闲";
+                    var stateClass = "status-completed";
+                    var reasonText = "无异常";
+
+                    try
+                    {
+                        var snapshot = Diagnostics.PrinterStatusProvider.Get(kvp.Value);
+                        if (snapshot.State == 4)
+                        {
+                            stateText = "打印中";
+                            stateClass = "status-printing";
+                        }
+                        else if (snapshot.State == 5)
+                        {
+                            stateText = "异常";
+                            stateClass = "status-error";
+                        }
+
+                        reasonText = WebUtility.HtmlEncode(string.Join(", ", snapshot.Reasons));
+                    }
+                    catch
+                    {
+                        stateText = "未知";
+                        stateClass = "status-stopped";
+                        reasonText = "-";
+                    }
+
+                    sb.Append($"<tr><td><strong>{printerText}</strong></td><td>{queueText}</td><td><span class=\"status-badge {stateClass}\">{stateText}</span></td><td>{reasonText}</td></tr>");
+                }
+
+                sb.Append("</tbody></table>");
+            }
+            sb.Append("</div>");
+
+            // ---- 最近作业 ----
+            sb.Append("<div class=\"card\"><h2>最近作业</h2>");
+            var recentJobs = new List<IppServerHost.CompletedJob>();
+            try
+            {
+                foreach (var kvp in _completedJobs)
+                {
+                    if (kvp.Value == null)
+                    {
+                        continue;
+                    }
+
+                    lock (kvp.Value)
+                    {
+                        recentJobs.AddRange(kvp.Value);
+                    }
+                }
+
+                recentJobs = recentJobs
+                    .OrderByDescending(j => j.CompletedTime != DateTime.MaxValue ? j.CompletedTime : j.CreatedTime)
+                    .Take(5)
+                    .ToList();
+            }
+            catch
+            {
+                // 忽略
+            }
+
+            if (recentJobs.Count == 0)
+            {
+                sb.Append("<div class=\"empty-state\"><i>📭</i><p>暂无作业记录</p></div>");
+            }
+            else
+            {
+                sb.Append("<table class=\"queue-table\"><thead><tr>");
+                sb.Append("<th style=\"width:70px;\">ID</th><th>文档</th><th style=\"width:150px;\">客户端</th><th style=\"width:130px;\">状态</th><th style=\"width:150px;\">时间</th>");
+                sb.Append("</tr></thead><tbody>");
+
+                foreach (var job in recentJobs)
+                {
+                    var jobStatusText = job.JobState == 9 ? "已完成"
+                        : job.JobState == 7 ? "已取消"
+                        : job.JobState == 8 ? "已中止"
+                        : job.JobState == 5 ? "打印中" : "等待中";
+
+                    var jobStatusClass = job.JobState == 9 ? "status-completed"
+                        : job.JobState == 5 ? "status-printing"
+                        : job.JobState == 3 ? "status-pending" : "status-error";
+
+                    var when = job.CompletedTime != DateTime.MaxValue ? job.CompletedTime : job.CreatedTime;
+
+                    sb.Append("<tr>");
+                    sb.Append($"<td>{job.JobId}</td>");
+                    sb.Append($"<td>{WebUtility.HtmlEncode(job.JobName ?? "(未指定)")}</td>");
+                    sb.Append($"<td>{WebUtility.HtmlEncode(job.ClientIp ?? "-")}</td>");
+                    sb.Append($"<td><span class=\"status-badge {jobStatusClass}\">{jobStatusText}</span></td>");
+                    sb.Append($"<td>{when:MM-dd HH:mm:ss}</td>");
+                    sb.Append("</tr>");
+                }
+
+                sb.Append("</tbody></table>");
+            }
+            sb.Append("</div>");
             
             return sb.ToString();
         }
@@ -790,6 +905,12 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         <button class=""job-tab"" data-job-tab=""completed"">已完成<span class=""count"" id=""jobCountCompleted"">0</span></button>
         <button class=""job-tab"" data-job-tab=""stopped"">已停止<span class=""count"" id=""jobCountStopped"">0</span></button>
         <button class=""job-tab"" data-job-tab=""error"">错误<span class=""count"" id=""jobCountError"">0</span></button>
+    </div>
+    <div style=""margin: 12px 0; display: flex; align-items: center; gap: 10px;"">
+        <label for=""jobQueueFilter"" style=""color: #666; font-size: 14px;"">按队列筛选：</label>
+        <select id=""jobQueueFilter"" onchange=""setJobQueueFilter(this.value)"" style=""padding: 6px 10px; border: 1px solid #ddd; border-radius: 4px; font-size: 14px; min-width: 200px;"">
+            <option value=""all"">全部队列</option>
+        </select>
     </div>
     <div class=""jobs-table-wrapper"">
         <table class=""jobs-table"">
@@ -1973,6 +2094,24 @@ function loadJobs() {
             }));
             
             jobsCache = allJobs;
+
+            // 刷新按队列筛选下拉选项（保留当前选择）
+            var queueSelect = document.getElementById('jobQueueFilter');
+            if (queueSelect) {
+                var queueNames = [];
+                allJobs.forEach(function(j) {
+                    if (j.queue && queueNames.indexOf(j.queue) < 0) { queueNames.push(j.queue); }
+                });
+                queueNames.sort();
+                var previous = queueSelect.value || 'all';
+                var optionsHtml = '<option value=""all"">全部队列</option>';
+                queueNames.forEach(function(q) {
+                    optionsHtml += '<option value=""' + escapeHtml(q) + '"">' + escapeHtml(q) + '</option>';
+                });
+                queueSelect.innerHTML = optionsHtml;
+                queueSelect.value = queueNames.indexOf(previous) >= 0 ? previous : 'all';
+                currentQueueFilter = queueSelect.value;
+            }
             
             // 重新计算统计
             var summary = {
@@ -2022,12 +2161,22 @@ function updateJobCounters(summary) {
     });
 }
 
+var currentQueueFilter = 'all';
+
+function setJobQueueFilter(value) {
+    currentQueueFilter = value || 'all';
+    renderJobsTable();
+}
+
 function renderJobsTable() {
     const tbody = document.getElementById('jobsTableBody');
     if (!tbody) return;
     let filtered = jobsCache;
     if (currentJobTab !== 'all') {
         filtered = jobsCache.filter(job => (job.status || 'pending') === currentJobTab);
+    }
+    if (currentQueueFilter !== 'all') {
+        filtered = filtered.filter(job => job.queue === currentQueueFilter);
     }
     if (!filtered.length) {
         tbody.innerHTML = '<tr><td colspan=""8""><div class=""jobs-empty"">当前没有符合条件的打印任务</div></td></tr>';
@@ -2163,6 +2312,7 @@ function loadPrinters() {
                         html += '<div class=""printer-uri""><code>' + escapeHtml(printer.uri) + '</code><button class=""copy-btn"" data-action=""copy-uri"" data-uri=""' + escapeHtml(printer.uri) + '"">复制</button></div>';
                         html += '<div style=""margin-top: 10px; display: flex; gap: 5px; flex-wrap: wrap;"">';
                         html += '<button class=""btn btn-sm btn-warning"" data-action=""edit-queue"" data-printer=""' + escapeHtml(printer.name) + '"" data-queue=""' + escapeHtml(printer.queueName) + '"">编辑</button>';
+                        html += '<a class=""btn btn-sm btn-primary"" style=""text-decoration:none;"" href=""' + getApiBase() + '/ppd/' + encodeURIComponent(printer.queueName) + '"" title=""下载 PPD（Linux 客户端强制走 PDF 渲染）"">下载 PPD</a>';
                         html += '<button class=""btn btn-sm btn-danger"" data-action=""remove-queue"" data-printer=""' + escapeHtml(printer.name) + '"">移除</button>';
                         html += '</div>';
                     } else {
@@ -2771,6 +2921,149 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
 
         #region API处理方法
 
+        /// <summary>
+        /// 生成并下载 PPD 文件。
+        ///
+        /// 用途：部分 Linux 桌面（如麒麟的打印面板）不提供 "IPP Everywhere" 选项，
+        /// 只能"提供 PPD 文件"。装上这份 PPD 后，CUPS 会把文档转成 PDF 发给本服务，
+        /// 由服务端渲染打印（即已验证可用的 PDF 路径），避免落到 PWG/PCL 的兼容问题。
+        /// </summary>
+        private async Task HandlePpdDownloadAsync(HttpListenerResponse response, string queueName)
+        {
+            try
+            {
+                queueName = System.Uri.UnescapeDataString(queueName ?? string.Empty).Trim('/');
+
+                ServerConfig currentConfig;
+                lock (_configLock)
+                {
+                    currentConfig = _config;
+                }
+
+                if (string.IsNullOrEmpty(queueName) || !currentConfig.QueueToPrinter.TryGetValue(queueName, out var printerName))
+                {
+                    var notFound = Encoding.UTF8.GetBytes("未找到队列：" + queueName);
+                    response.StatusCode = 404;
+                    response.ContentType = "text/plain; charset=utf-8";
+                    response.ContentLength64 = notFound.Length;
+                    await response.OutputStream.WriteAsync(notFound, 0, notFound.Length).ConfigureAwait(false);
+                    response.OutputStream.Close();
+                    return;
+                }
+
+                var ppd = BuildPdfPassthroughPpd(printerName, queueName);
+                var bytes = Encoding.UTF8.GetBytes(ppd);
+                var fileName = $"{queueName}.ppd";
+
+                response.StatusCode = 200;
+                response.ContentType = "application/vnd.cups-ppd";
+                response.AddHeader("Content-Disposition", $"attachment; filename=\"{fileName}\"");
+                response.ContentLength64 = bytes.Length;
+                await response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+                response.OutputStream.Close();
+
+                Log($"已生成 PPD：队列 '{queueName}' → 打印机 '{printerName}'");
+            }
+            catch (Exception ex)
+            {
+                Log("生成 PPD 失败：" + ex.Message);
+                try
+                {
+                    response.StatusCode = 500;
+                    var msg = Encoding.UTF8.GetBytes("生成 PPD 失败：" + ex.Message);
+                    response.ContentType = "text/plain; charset=utf-8";
+                    response.ContentLength64 = msg.Length;
+                    await response.OutputStream.WriteAsync(msg, 0, msg.Length).ConfigureAwait(false);
+                    response.OutputStream.Close();
+                }
+                catch
+                {
+                    // 忽略
+                }
+            }
+        }
+
+        /// <summary>生成"PDF 直通"PPD：CUPS 侧把文档转成 PDF 后原样发给服务端</summary>
+        private string BuildPdfPassthroughPpd(string printerName, string queueName)
+        {
+            string vendor = "IPP Server";
+            string model = printerName ?? "Printer";
+
+            try
+            {
+                var driver = Printing.PrintDriverInfo.GetDriverName(printerName);
+                if (!string.IsNullOrWhiteSpace(driver))
+                {
+                    var parts = driver.Trim().Split(new[] { ' ' }, 2);
+                    vendor = parts[0];
+                    if (parts.Length > 1)
+                    {
+                        model = parts[1];
+                    }
+                }
+            }
+            catch
+            {
+                // 用默认值
+            }
+
+            var sb = new StringBuilder();
+            sb.AppendLine("*PPD-Adobe: \"4.3\"");
+            sb.AppendLine("*FormatVersion: \"4.3\"");
+            sb.AppendLine("*FileVersion: \"2.0\"");
+            sb.AppendLine("*LanguageVersion: English");
+            sb.AppendLine("*LanguageEncoding: ISOLatin1");
+            sb.AppendLine("*PCFileName: \"IPPSRV.PPD\"");
+            sb.AppendLine($"*Manufacturer: \"{vendor}\"");
+            sb.AppendLine($"*ModelName: \"{model}\"");
+            sb.AppendLine($"*ShortNickName: \"{model} (IPP Server)\"");
+            sb.AppendLine($"*NickName: \"{model} (IPP Server, 服务端渲染) v2.0.0\"");
+            sb.AppendLine("*PSVersion: \"(3010.000) 0\"");
+            sb.AppendLine("*LanguageLevel: \"3\"");
+            sb.AppendLine("*ColorDevice: True");
+            sb.AppendLine("*DefaultColorSpace: Gray");
+            sb.AppendLine("*FileSystem: False");
+            sb.AppendLine("*Throughput: \"1\"");
+            sb.AppendLine("*LandscapeOrientation: Plus90");
+            sb.AppendLine("*TTRasterizer: Type42");
+            sb.AppendLine("*cupsManualCopies: True");
+            sb.AppendLine();
+            sb.AppendLine("*cupsFilter2: \"application/vnd.cups-pdf application/pdf 0 -\"");
+            sb.AppendLine();
+            sb.AppendLine("*OpenUI *PageSize/Media Size: PickOne");
+            sb.AppendLine("*OrderDependency: 10 AnySetup *PageSize");
+            sb.AppendLine("*DefaultPageSize: A4");
+            sb.AppendLine("*PageSize A4/A4: \"<</PageSize[595 842]>>setpagedevice\"");
+            sb.AppendLine("*PageSize Letter/US Letter: \"<</PageSize[612 792]>>setpagedevice\"");
+            sb.AppendLine("*CloseUI: *PageSize");
+            sb.AppendLine();
+            sb.AppendLine("*OpenUI *PageRegion/Media Size: PickOne");
+            sb.AppendLine("*OrderDependency: 10 AnySetup *PageRegion");
+            sb.AppendLine("*DefaultPageRegion: A4");
+            sb.AppendLine("*PageRegion A4/A4: \"<</PageSize[595 842]>>setpagedevice\"");
+            sb.AppendLine("*PageRegion Letter/US Letter: \"<</PageSize[612 792]>>setpagedevice\"");
+            sb.AppendLine("*CloseUI: *PageRegion");
+            sb.AppendLine();
+            sb.AppendLine("*DefaultImageableArea: A4");
+            sb.AppendLine("*ImageableArea A4: \"0 0 595 842\"");
+            sb.AppendLine("*ImageableArea Letter: \"0 0 612 792\"");
+            sb.AppendLine();
+            sb.AppendLine("*DefaultPaperDimension: A4");
+            sb.AppendLine("*PaperDimension A4: \"595 842\"");
+            sb.AppendLine("*PaperDimension Letter: \"612 792\"");
+            sb.AppendLine();
+            sb.AppendLine("*OpenUI *Resolution/Output Resolution: PickOne");
+            sb.AppendLine("*OrderDependency: 20 AnySetup *Resolution");
+            sb.AppendLine("*DefaultResolution: 300dpi");
+            sb.AppendLine("*Resolution 300dpi/300 DPI: \"<</HWResolution[300 300]>>setpagedevice\"");
+            sb.AppendLine("*CloseUI: *Resolution");
+            sb.AppendLine();
+            sb.AppendLine("*cupsLanguages: \"en\"");
+            sb.AppendLine("*cupsStrings: \"IPP Server\"");
+            sb.AppendLine($"*cupsQueue: \"{queueName}\"");
+
+            return sb.ToString();
+        }
         public async Task HandleApiRequestAsync(HttpListenerRequest request, HttpListenerResponse response, CancellationToken token)
         {
             var absolutePath = request.Url.AbsolutePath.TrimStart('/');
@@ -2800,6 +3093,13 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 return;
             }
             
+            // PPD 下载：客户端安装时需要，不含敏感信息，故不要求登录
+            if (path.StartsWith("api/ppd/"))
+            {
+                await HandlePpdDownloadAsync(response, path.Substring("api/ppd/".Length)).ConfigureAwait(false);
+                return;
+            }
+
             // 其他API需要认证检查
             if (!CheckAuthentication(request, response))
             {
