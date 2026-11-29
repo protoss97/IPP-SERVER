@@ -47,6 +47,7 @@ namespace IppServer.Host.Discovery
 
         private readonly string _instanceName;      // 例如 "HP1018"
         private readonly string _serviceType;       // _ipp._tcp.local
+        private readonly string _subServiceType;    // _universal._sub._ipp._tcp.local（AirPrint 标记）
         private readonly string _hostName;          // win-pc.local
         private readonly string _queueName;
         private readonly string _printerName;
@@ -70,6 +71,9 @@ namespace IppServer.Host.Discovery
         {
             _instanceName = SanitizeLabel(string.IsNullOrWhiteSpace(serviceName) ? "IPP-Printer" : serviceName);
             _serviceType = "_ipp._tcp.local";
+            // AirPrint 专用子类型：macOS/iOS 靠它把打印机识别为 AirPrint（无驱动）打印机。
+            // 没有这条 PTR 记录时，macOS 只提供通用 PostScript/PCL 驱动。
+            _subServiceType = "_universal._sub._ipp._tcp.local";
             _hostName = SanitizeLabel(GetLocalHostName()) + ".local";
             _queueName = queueName ?? string.Empty;
             _printerName = printerName ?? string.Empty;
@@ -246,6 +250,13 @@ namespace IppServer.Host.Discovery
                 results.Add(Tuple.Create("ptr:" + FullServiceName, BuildPtrRecord()));
             }
 
+            // AirPrint 子类型查询（macOS/iOS 会主动查这个）
+            if (string.Equals(normalized, _subServiceType, StringComparison.OrdinalIgnoreCase)
+                && (wantsAny || qType == TypePtr))
+            {
+                results.Add(Tuple.Create("ptr:sub:" + FullServiceName, BuildPtrRecord(PtrTtl, _subServiceType)));
+            }
+
             if (isInstance && (wantsAny || qType == TypeSrv))
             {
                 results.Add(Tuple.Create("srv:" + FullServiceName, BuildSrvRecord()));
@@ -287,6 +298,7 @@ namespace IppServer.Host.Discovery
                 var records = new List<byte[]>
                 {
                     BuildPtrRecord(),
+                    BuildPtrRecord(PtrTtl, _subServiceType),
                     BuildSrvRecord(),
                     BuildTxtRecord()
                 };
@@ -317,6 +329,7 @@ namespace IppServer.Host.Discovery
                 var records = new List<byte[]>
                 {
                     BuildPtrRecord(0),
+                    BuildPtrRecord(0, _subServiceType),
                     BuildSrvRecord(0),
                     BuildTxtRecord(0)
                 };
@@ -354,10 +367,10 @@ namespace IppServer.Host.Discovery
 
         // ---------------- 资源记录构造 ----------------
 
-        private byte[] BuildPtrRecord(uint ttl = PtrTtl)
+        private byte[] BuildPtrRecord(uint ttl = PtrTtl, string ownerName = null)
         {
             var record = new List<byte>();
-            WriteName(record, _serviceType);
+            WriteName(record, string.IsNullOrEmpty(ownerName) ? _serviceType : ownerName);
             WriteU16(record, TypePtr);
             WriteU16(record, 0x8001);      // IN + cache-flush
             WriteU32(record, ttl);
