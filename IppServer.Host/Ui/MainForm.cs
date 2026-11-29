@@ -2021,7 +2021,7 @@ namespace IppServer.Host.Ui
             try
             {
                 SaveSettings(showMessage: false);
-                var config = ServerConfig.FromUserInput(_settings.BasePrefix, _settings.PrinterMappings);
+                var config = ServerConfig.FromUserInput(_settings.BasePrefix, _settings.PrinterMappings, _settings.ServiceRestartMinutes);
                 _host = new IppServerHost(config, AppendLog, _settings.EnableMdnsDiscovery);
                 _host.IppServiceStateChanged += OnIppServiceStateChanged;
                 

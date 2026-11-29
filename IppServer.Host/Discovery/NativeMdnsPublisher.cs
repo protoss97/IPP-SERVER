@@ -455,7 +455,7 @@ namespace IppServer.Host.Discovery
                 "UUID=" + BuildStableUuid(),
                 "note=IPP Server",
                 "printer-state=3",                               // 3 = idle
-                "usb_MFG=IPP Server",
+                "usb_MFG=" + ResolveVendor(),
                 "usb_MDL=" + _printerName,
                 "PaperMax=legal-A4"
             };
@@ -463,6 +463,32 @@ namespace IppServer.Host.Discovery
             return entries;
         }
 
+        /// <summary>
+        /// 从打印机驱动名推断厂商（"HP LaserJet 1018" → "HP"）。
+        /// macOS 在添加打印机时用 usb_MFG + usb_MDL 命名驱动，
+        /// 写死 "IPP Server" 会显示成 "IPP Server HP1018"，不够直观。
+        /// </summary>
+        private string ResolveVendor()
+        {
+            try
+            {
+                var driver = Printing.PrintDriverInfo.GetDriverName(_printerName);
+                if (!string.IsNullOrWhiteSpace(driver))
+                {
+                    var token = driver.Trim().Split(new[] { ' ', '-' }, StringSplitOptions.RemoveEmptyEntries);
+                    if (token.Length > 0 && token[0].Length >= 2 && token[0].Length <= 16)
+                    {
+                        return token[0];
+                    }
+                }
+            }
+            catch
+            {
+                // 忽略
+            }
+
+            return "IPP Server";
+        }
         private byte[] BuildARecord(IPAddress ip, uint ttl)
         {
             var record = new List<byte>();

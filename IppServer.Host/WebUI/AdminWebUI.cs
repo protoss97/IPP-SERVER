@@ -3396,7 +3396,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                         {
                             try
                             {
-                                var newConfig = ServerConfig.FromUserInput(newBasePrefix, settings.PrinterMappings);
+                                var newConfig = ServerConfig.FromUserInput(newBasePrefix, settings.PrinterMappings, settings.ServiceRestartMinutes);
                                 // 更新当前配置（热更新）
                                 lock (_configLock)
                                 {

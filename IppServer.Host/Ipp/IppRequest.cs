@@ -13,6 +13,9 @@ namespace IppServer.Host.Ipp
         public IList<IppAttribute> Attributes { get; } = new List<IppAttribute>();
 
         public byte[] DocumentData { get; set; } = new byte[0];
+
+        /// <summary>HTTP User-Agent，用于识别客户端操作系统</summary>
+        public string UserAgent { get; set; }
     }
 
     internal sealed class IppAttribute

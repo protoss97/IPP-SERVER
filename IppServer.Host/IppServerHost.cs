@@ -61,6 +61,12 @@ namespace IppServer.Host
         private readonly string _jobHistoryFile;
         public event Action<bool> IppServiceStateChanged;
         private bool _ippServiceEnabled = true;
+
+        /// <summary>服务启动时间（用于自动重启计时）</summary>
+        private DateTime _startedAt = DateTime.Now;
+
+        /// <summary>自动重启定时器</summary>
+        private System.Threading.Timer _autoRestartTimer;
         private readonly object _serviceStateLock = new object();
         private readonly object _jobHistoryLock = new object();
         // Web管理界面
@@ -366,6 +372,89 @@ namespace IppServer.Host
             }
         }
 
+        /// <summary>
+        /// 自动重启：长时间运行后 HttpListener 或打印机驱动可能失联
+        /// （日志里出现过 HttpListenerException - 指定的网络名不再可用），
+        /// 定期在空闲时重启进程可以恢复。间隔由 ServiceRestartMinutes 配置，0 = 禁用。
+        /// </summary>
+        private void StartAutoRestartTimer()
+        {
+            var minutes = _config.ServiceRestartMinutes;
+            if (minutes <= 0)
+            {
+                Log("自动重启：已禁用（ServiceRestartMinutes = 0）");
+                return;
+            }
+
+            _autoRestartTimer = new System.Threading.Timer(
+                _ => CheckAutoRestart(),
+                null,
+                TimeSpan.FromMinutes(1),
+                TimeSpan.FromMinutes(1));
+
+            Log($"自动重启：每 {minutes} 分钟在空闲时重启服务（释放缓存、恢复监听）");
+        }
+
+        private void CheckAutoRestart()
+        {
+            try
+            {
+                var minutes = _config.ServiceRestartMinutes;
+                if (minutes <= 0)
+                {
+                    return;
+                }
+
+                if ((DateTime.Now - _startedAt).TotalMinutes < minutes)
+                {
+                    return;
+                }
+
+                // 有打印正在进行就先跳过，等下一个周期
+                foreach (var entry in _queueLocks)
+                {
+                    if (entry.Value.CurrentCount == 0)
+                    {
+                        Log("自动重启：当前有打印作业正在进行，跳过本次重启");
+                        return;
+                    }
+                }
+
+                _startedAt = DateTime.Now;
+                RestartSelf(minutes);
+            }
+            catch (Exception ex)
+            {
+                Log("自动重启失败：" + ex.Message);
+            }
+        }
+
+        /// <summary>重启自身进程：先让 cmd 等待 2 秒，再以相同参数启动新实例</summary>
+        private void RestartSelf(int minutes)
+        {
+            try
+            {
+                Log($"自动重启：服务已运行 {minutes} 分钟，正在重启以释放缓存...");
+
+                var exePath = Process.GetCurrentProcess().MainModule.FileName;
+                var arguments = $"/c timeout /t 2 /nobreak >nul & start \"\" \"{exePath}\" --autorun";
+                var startInfo = new ProcessStartInfo("cmd.exe", arguments)
+                {
+                    CreateNoWindow = true,
+                    UseShellExecute = false
+                };
+
+                Process.Start(startInfo);
+            }
+            catch (Exception ex)
+            {
+                Log("自动重启启动失败：" + ex.Message);
+                return;
+            }
+
+            // 立即退出，释放端口；新实例 2 秒后接管
+            Environment.Exit(0);
+        }
         public (bool Success, string Message) StartIppService()
         {
             lock (_serviceStateLock)
@@ -432,6 +521,9 @@ namespace IppServer.Host
             }
             _listener.Start();
             _listenerLoop = Task.Run(ListenLoopAsync);
+
+            _startedAt = DateTime.Now;
+            StartAutoRestartTimer();
             
             // 获取本机IP地址
             var localIps = GetLocalIpAddresses();
@@ -1038,6 +1130,7 @@ namespace IppServer.Host
                 
                 var payload = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
                 var ippRequest = IppRequestParser.Parse(payload);
+                ippRequest.UserAgent = request.UserAgent;
                 
                 // 线程安全地获取当前配置
                 ServerConfig currentConfig;
@@ -1278,21 +1371,21 @@ namespace IppServer.Host
                 docFormat = DetectFileFormat(ippRequest.DocumentData, jobName);
             }
             
-            // 记录打印任务信息
-            Log($" 收到客户端{clientIp}的请求的打印任务：");
-            Log($"  客户端IP：{clientIp}/客户端用户{userName}");
-            Log($"  文档名：{jobName ?? "(未指定)"}");
-            Log($"  文件大小：{fileSizeStr} ({fileSize:N0} 字节)");
-            Log($"  源文档：{docFormat}（客户端声明或按文件名推断；实际传输格式见下方载荷识别）");
+            // 记录打印任务信息（谁、哪台机器、什么系统、打了什么）
+            Log($"[{clientIp}] ===== 收到打印作业 =====");
+            Log($"[{clientIp}]   客户端：{Diagnostics.ClientInfo.Describe(clientIp, ippRequest.UserAgent)}");
+            Log($"[{clientIp}]   用户：{userName ?? "(未指定)"}");
+            Log($"[{clientIp}]   文档：{jobName ?? "(未指定)"}（{fileSizeStr}，{fileSize:N0} 字节）");
+            Log($"[{clientIp}]   目标：队列 '{queueName}' → 打印机 '{printerName}'");
+            Log($"[{clientIp}]   源文档：{docFormat}（客户端声明或按文件名推断；实际传输格式见下方载荷识别）");
             var payloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
-            Log($"  载荷识别：{payloadInfo.ToLogLine()}");
+            Log($"[{clientIp}]   载荷识别：{payloadInfo.ToLogLine()}");
             if (payloadInfo.NeedsRendering)
             {
                 Log(payloadInfo.Kind == "PDF"
-                    ? $"  PDF 将由服务端渲染后打印（客户端无需安装驱动）"
-                    : $"  警告：客户端发送的是 {payloadInfo.Kind} 原文，当前仅 PDF 支持服务端渲染，该格式可能无法输出。");
+                    ? $"[{clientIp}]   PDF 将由服务端渲染后打印（客户端无需安装驱动）"
+                    : $"[{clientIp}]   警告：客户端发送的是 {payloadInfo.Kind} 原文，当前仅 PDF 支持服务端渲染，该格式可能无法输出。");
             }
-            Log($"  目标：队列 '{queueName}' -> 打印机 '{printerName}'");
 
             var queueLock = GetQueueLock(queueName);
             var lockAcquired = false;
@@ -1847,7 +1940,12 @@ namespace IppServer.Host
                 var fileSizeStr = FormatFileSize(fileSize);
                 var startTime = DateTime.Now;
                 
-                Log($"[{clientIp}] 收到文档数据：队列 '{queueName}' -> 打印机 '{printerName}'，大小：{fileSizeStr}");
+                // 作业信息（便于排查：谁、哪台机器、什么系统、打了什么）
+                var sendJobName = ExtractAttributeValue(ippRequest, "job-name");
+                Log($"[{clientIp}] ===== 收到文档（Send-Document） =====");
+                Log($"[{clientIp}]   客户端：{Diagnostics.ClientInfo.Describe(clientIp, ippRequest.UserAgent)}");
+                Log($"[{clientIp}]   队列：{queueName} → 打印机：{printerName}");
+                Log($"[{clientIp}]   文档：{sendJobName ?? "(未指定)"}（{fileSizeStr}）");
 
                 var sendPayloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
                 Log($"[{clientIp}]   载荷识别：{sendPayloadInfo.ToLogLine()}");
@@ -3472,7 +3570,7 @@ namespace IppServer.Host
                     
                     // 从配置文件重新加载
                     var settings = Configuration.AppSettingsStore.Load();
-                    var newConfig = ServerConfig.FromUserInput(settings.BasePrefix, settings.PrinterMappings);
+                    var newConfig = ServerConfig.FromUserInput(settings.BasePrefix, settings.PrinterMappings, settings.ServiceRestartMinutes);
                     
                     // 更新IP/MAC限制配置
                     lock (_restrictionLock)

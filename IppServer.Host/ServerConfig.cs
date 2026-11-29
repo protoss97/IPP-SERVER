@@ -5,21 +5,25 @@ namespace IppServer.Host
 {
     internal sealed class ServerConfig
     {
-        internal ServerConfig(string basePrefix, IReadOnlyDictionary<string, string> queueToPrinter)
+        internal ServerConfig(string basePrefix, IReadOnlyDictionary<string, string> queueToPrinter, int serviceRestartMinutes = 60)
         {
             BasePrefix = basePrefix;
             QueueToPrinter = queueToPrinter;
+            ServiceRestartMinutes = serviceRestartMinutes;
         }
 
         public string BasePrefix { get; }
 
         public IReadOnlyDictionary<string, string> QueueToPrinter { get; }
 
+        /// <summary>自动重启间隔（分钟），0 表示禁用</summary>
+        public int ServiceRestartMinutes { get; }
+
         public static ServerConfig Default => new ServerConfig(
             "http://+:8631/printers/",
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase));
 
-        public static ServerConfig FromUserInput(string prefix, IReadOnlyCollection<Configuration.PrinterMapping> mappings)
+        public static ServerConfig FromUserInput(string prefix, IReadOnlyCollection<Configuration.PrinterMapping> mappings, int serviceRestartMinutes = 60)
         {
             var normalized = NormalizePrefix(prefix);
 
@@ -27,7 +31,7 @@ namespace IppServer.Host
                 ? BuildMappingDictionary(mappings)
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-            return new ServerConfig(normalized, dictionary.Count > 0 ? dictionary : Default.QueueToPrinter);
+            return new ServerConfig(normalized, dictionary.Count > 0 ? dictionary : Default.QueueToPrinter, serviceRestartMinutes);
         }
 
         private static Dictionary<string, string> BuildMappingDictionary(IEnumerable<Configuration.PrinterMapping> mappings)
