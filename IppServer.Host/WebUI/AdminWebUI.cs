@@ -2053,6 +2053,9 @@ document.addEventListener('click', function(e) {
         case 'delete-job':
             deleteJob(btn.getAttribute('data-job-id'));
             break;
+        case 'download-driver':
+            downloadDriverPackage(btn.getAttribute('data-queue'));
+            break;
         case 'test-print':
             var testUri = btn.getAttribute('data-uri');
             if (testUri) {
@@ -2413,10 +2416,65 @@ function downloadDriverPackage(queueName) {
         alert(driverExportInfo.reason || '当前系统不支持导出驱动包（需要 Windows 8 / 10 / 11）');
         return;
     }
-    if (!confirm('将把主机上已安装的驱动打包下载（可能有一定体积）。\n请确认符合打印机厂商的许可条款。\n\n继续？')) {
+    if (!queueName) {
+        alert('未获取到队列名称');
         return;
     }
-    window.location.href = getApiBase() + '/driver/' + encodeURIComponent(queueName);
+    if (!confirm('将把主机上已安装的驱动打包下载（可能有一定体积，导出需要几秒）。\n\n请确认符合打印机厂商的许可条款。\n\n继续？')) {
+        return;
+    }
+
+    // 用 fetch 处理：成功则触发浏览器下载，失败则弹出具体原因（而不是跳转到 JSON 页面）
+    var previousText = '';
+    var button = document.querySelector('[data-action=""download-driver""][data-queue=""' + queueName + '""]');
+    if (button) {
+        previousText = button.textContent;
+        button.disabled = true;
+        button.textContent = '正在导出…';
+    }
+
+    function restoreButton() {
+        if (button) {
+            button.disabled = false;
+            button.textContent = previousText || '驱动包（实验性）';
+        }
+    }
+
+    fetch(getApiBase() + '/driver/' + encodeURIComponent(queueName))
+        .then(function(response) {
+            var contentType = response.headers.get('Content-Type') || '';
+            if (!response.ok || contentType.indexOf('application/json') >= 0) {
+                return response.json()
+                    .then(function(data) { throw new Error(data.error || ('HTTP ' + response.status)); })
+                    .catch(function(parseError) {
+                        if (parseError instanceof Error && parseError.message.indexOf('HTTP') === 0) { throw parseError; }
+                        throw new Error('导出失败（HTTP ' + response.status + '）');
+                    });
+            }
+
+            var disposition = response.headers.get('Content-Disposition') || '';
+            var match = /filename=""?([^"";]+)""?/i.exec(disposition);
+            var fileName = match ? match[1] : (queueName + '-driver.zip');
+
+            return response.blob().then(function(blob) {
+                return { blob: blob, fileName: fileName };
+            });
+        })
+        .then(function(result) {
+            var url = URL.createObjectURL(result.blob);
+            var link = document.createElement('a');
+            link.href = url;
+            link.download = result.fileName;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            setTimeout(function() { URL.revokeObjectURL(url); }, 10000);
+            restoreButton();
+        })
+        .catch(function(error) {
+            restoreButton();
+            alert('导出驱动包失败：' + error.message);
+        });
 }
 
 function loadPrinters() {
