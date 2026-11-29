@@ -432,12 +432,13 @@ namespace IppServer.Host.Ui
             };
             mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 190));
             mainLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            // 60 → 96：底部现在有两行（按钮一行 + 自动重启一行），高度不够会被裁掉
-            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));
+            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
+            mainLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
 
             mainLayout.Controls.Add(CreateListenerGroup(), 0, 0);
             mainLayout.Controls.Add(CreateSharingGroup(), 0, 1);
-            mainLayout.Controls.Add(CreateActionsPanel(), 0, 2);
+            mainLayout.Controls.Add(CreateAutoRestartGroup(), 0, 2);
+            mainLayout.Controls.Add(CreateActionsPanel(), 0, 3);
 
             _configTab.Padding = new Padding(3);
             _configTab.Controls.Add(mainLayout);
@@ -682,15 +683,11 @@ namespace IppServer.Host.Ui
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 2,
-                RowCount = 2,
+                RowCount = 1,
                 Padding = new Padding(0, 8, 0, 0)
             };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            // 第 1 行固定高度（选项 + 按钮），第 2 行占剩余。
-            // 之前两行都用 AutoSize 且子控件 Dock=Fill，第一行会吃掉全部高度，导致第二行高度为 0 而不可见。
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             var optionsPanel = new FlowLayoutPanel
             {
@@ -710,32 +707,6 @@ namespace IppServer.Host.Ui
             _enableMdnsCheckBox.Text = "开启mDNS发现服务";
             _enableMdnsCheckBox.AutoSize = true;
             optionsPanel.Controls.Add(_enableMdnsCheckBox);
-
-            var restartPanel = new FlowLayoutPanel
-            {
-                AutoSize = true,
-                WrapContents = false,
-                FlowDirection = FlowDirection.LeftToRight,
-                Anchor = AnchorStyles.Right,
-                Margin = new Padding(0, 6, 0, 0)
-            };
-            restartPanel.Controls.Add(new Label
-            {
-                Text = "每隔",
-                AutoSize = true,
-                Margin = new Padding(0, 6, 4, 0)
-            });
-            _restartMinutesInput.Minimum = 0;
-            _restartMinutesInput.Maximum = 1440;
-            _restartMinutesInput.Width = 60;
-            _restartMinutesInput.Margin = new Padding(0, 2, 4, 0);
-            restartPanel.Controls.Add(_restartMinutesInput);
-            restartPanel.Controls.Add(new Label
-            {
-                Text = "分钟重启服务（0=禁用）",
-                AutoSize = true,
-                Margin = new Padding(0, 6, 0, 0)
-            });
 
             var buttonsPanel = new FlowLayoutPanel
             {
@@ -757,12 +728,49 @@ namespace IppServer.Host.Ui
 
             layout.Controls.Add(optionsPanel, 0, 0);
             layout.Controls.Add(buttonsPanel, 1, 0);
-            // 自动重启间隔放在按钮下方、右对齐（跨两列，避免宽度不足被裁掉）
-            layout.Controls.Add(restartPanel, 0, 1);
-            layout.SetColumnSpan(restartPanel, 2);
-            restartPanel.Anchor = AnchorStyles.Right;
 
             return layout;
+        }
+
+        /// <summary>自动重启设置分组（独立一行，避免与底部按钮区争抢高度）</summary>
+        private Control CreateAutoRestartGroup()
+        {
+            var group = new GroupBox
+            {
+                Text = "自动重启",
+                Dock = DockStyle.Fill
+            };
+
+            var panel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Padding = new Padding(10, 6, 10, 6)
+            };
+
+            panel.Controls.Add(new Label
+            {
+                Text = "每隔",
+                AutoSize = true,
+                Margin = new Padding(0, 6, 4, 0)
+            });
+
+            _restartMinutesInput.Minimum = 0;
+            _restartMinutesInput.Maximum = 1440;
+            _restartMinutesInput.Width = 60;
+            _restartMinutesInput.Margin = new Padding(0, 3, 4, 0);
+            panel.Controls.Add(_restartMinutesInput);
+
+            panel.Controls.Add(new Label
+            {
+                Text = "分钟重启服务（0=禁用）：服务运行超过该时长后，会在空闲时自动重启以释放缓存、恢复监听",
+                AutoSize = true,
+                Margin = new Padding(0, 6, 0, 0)
+            });
+
+            group.Controls.Add(panel);
+            return group;
         }
 
         private Control CreateSharedStatusPanel()
