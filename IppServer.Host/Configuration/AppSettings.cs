@@ -22,8 +22,9 @@ namespace IppServer.Host.Configuration
         [DataMember(Order = 4)]
         public int? LastUsedPort { get; set; }
 
+        /// <summary>是否启用 mDNS 发现服务</summary>
         [DataMember(Order = 5)]
-        public bool EnableMdnsDiscovery { get; set; } = true; // 默认开启mDNS发现服务
+        public bool EnableMdnsDiscovery { get; set; } = true;
 
         [DataMember(Order = 6)]
         public bool EnableTcp9100Service { get; set; }
@@ -34,13 +35,16 @@ namespace IppServer.Host.Configuration
         [DataMember(Order = 8, EmitDefaultValue = true)]
         public IpMacRestriction IpMacRestriction { get; set; } = IpMacRestriction.CreateDefault();
 
+        /// <summary>管理员密码哈希（SHA256）</summary>
         [DataMember(Order = 9, EmitDefaultValue = false)]
-        public string AdminPasswordHash { get; set; } // 管理员密码哈希（SHA256）
+        public string AdminPasswordHash { get; set; }
 
         /// <summary>
-        /// 自动重启间隔（分钟）。长时间运行后 HttpListener/驱动可能失联，
-        /// 定期在空闲时重启可以避免客户端得不到响应。0 表示禁用。默认 60。
+        /// 自动重启间隔（分钟）。长时间运行后 HttpListener 或打印机驱动可能失联
+        /// （日志中曾出现 "HttpListenerException - 指定的网络名不再可用"），
+        /// 定期在空闲时重启进程可以恢复。0 表示禁用，默认 60。
         /// </summary>
+        [DataMember(Order = 10, EmitDefaultValue = true)]
         public int ServiceRestartMinutes { get; set; } = 60;
 
         public static AppSettings CreateDefault()
@@ -49,4 +53,3 @@ namespace IppServer.Host.Configuration
         }
     }
 }
-

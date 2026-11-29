@@ -24,10 +24,10 @@ namespace IppServer.Host.Configuration
 
             try
             {
-                using (var stream = File.OpenRead(path))
-                {
-                    return (AppSettings)Serializer.ReadObject(stream);
-                }
+                var json = File.ReadAllText(path, Encoding.UTF8);
+                var settings = Deserialize(json);
+                Normalize(settings, json);
+                return settings;
             }
             catch (Exception ex)
             {
@@ -38,9 +38,10 @@ namespace IppServer.Host.Configuration
                     var backupPath = path + ".bak";
                     if (File.Exists(backupPath))
                     {
-                        using (var backupStream = File.OpenRead(backupPath))
                         {
-                            var recovered = (AppSettings)Serializer.ReadObject(backupStream);
+                            var backupJson = File.ReadAllText(backupPath, Encoding.UTF8);
+                            var recovered = Deserialize(backupJson);
+                            Normalize(recovered, backupJson);
                             Diagnostics.LogFile.Write("配置文件损坏，已从备份恢复：" + ex.Message);
                             return recovered;
                         }
@@ -66,6 +67,38 @@ namespace IppServer.Host.Configuration
             }
         }
 
+        private static AppSettings Deserialize(string json)
+        {
+            using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json ?? string.Empty)))
+            {
+                return (AppSettings)Serializer.ReadObject(stream);
+            }
+        }
+
+        /// <summary>
+        /// 兼容旧配置文件：新增字段在老文件里不存在时，反序列化会得到 0，
+        /// 这里按"缺省即默认值"补齐，避免老用户升级后自动重启功能被静默关闭。
+        /// </summary>
+        private static void Normalize(AppSettings settings, string json)
+        {
+            if (settings == null)
+            {
+                return;
+            }
+
+            json = json ?? string.Empty;
+
+            if (json.IndexOf("ServiceRestartMinutes", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                settings.ServiceRestartMinutes = 60;
+            }
+
+            if (settings.ServiceRestartMinutes < 0)
+            {
+                // 负数视为禁用（0 也是禁用，但保持与老配置兼容）
+                settings.ServiceRestartMinutes = 0;
+            }
+        }
         public static void Save(AppSettings settings)
         {
             var path = GetPath();

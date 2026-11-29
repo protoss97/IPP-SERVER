@@ -437,7 +437,8 @@ namespace IppServer.Host
                 Log($"自动重启：服务已运行 {minutes} 分钟，正在重启以释放缓存...");
 
                 var exePath = Process.GetCurrentProcess().MainModule.FileName;
-                var arguments = $"/c timeout /t 2 /nobreak >nul & start \"\" \"{exePath}\" --autorun";
+                // 不带参数启动即可：程序启动时会按 appsettings.json 的 AutoStart 自动开服
+                var arguments = $"/c timeout /t 2 /nobreak >nul & start \"\" \"{exePath}\"";
                 var startInfo = new ProcessStartInfo("cmd.exe", arguments)
                 {
                     CreateNoWindow = true,
