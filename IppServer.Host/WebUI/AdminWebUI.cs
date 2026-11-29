@@ -583,6 +583,9 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         <div class=""sidebar-item"" data-section=""printers"">
             <i>🖨️</i>打印机管理
         </div>
+        <div class=""sidebar-item"" data-section=""clients"">
+            <i>🧩</i>客户端接入
+        </div>
         <div class=""sidebar-item"" data-section=""tcp"">
             <i>🔌</i>TCP/IP 打印服务
         </div>
@@ -602,6 +605,9 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         </div>
         <div class=""content-section"" id=""printers"">
             {BuildPrintersSection(baseUrl, port)}
+        </div>
+        <div class=""content-section"" id=""clients"">
+            {BuildClientsSection(baseUrl, port)}
         </div>
         <div class=""content-section"" id=""tcp"">
             {BuildTcpSection()}
@@ -660,6 +666,118 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
             return sb.ToString();
         }
 
+        /// <summary>客户端接入指引：按操作系统给出添加步骤，并列出可复制的队列地址</summary>
+        private string BuildClientsSection(string baseUrl, int port)
+        {
+            ServerConfig currentConfig;
+            lock (_configLock)
+            {
+                currentConfig = _config;
+            }
+
+            var localIps = _getLocalIpAddresses();
+            var serverIp = localIps.Count > 0 ? localIps[0].ToString() : "服务器IP";
+            var hostName = (Environment.MachineName ?? "server").ToLowerInvariant() + ".local";
+
+            var sb = new StringBuilder();
+
+            sb.Append("<div class=\"card\"><h2>客户端接入指引</h2>");
+            sb.Append("<p style=\"margin:0 0 16px 0;color:#666;\">客户端无需安装本程序。Windows 需安装打印机驱动；Linux（麒麟/UOS）与 macOS 可直接无驱动（IPP Everywhere）打印。</p>");
+
+            // 地址表
+            sb.Append("<h3 style=\"margin:0 0 10px 0;font-size:16px;color:#333;\">可用地址</h3>");
+            if (currentConfig.QueueToPrinter.Count == 0)
+            {
+                sb.Append("<div class=\"empty-state\"><i>📭</i><p>当前没有共享队列，请先在「打印机管理」中添加</p></div>");
+            }
+            else
+            {
+                sb.Append("<table class=\"queue-table\"><thead><tr>");
+                sb.Append("<th style=\"width:160px;\">队列</th>");
+                sb.Append("<th>IPP 地址（Linux / macOS 推荐）</th>");
+                sb.Append("<th>HTTP 地址（Windows 添加打印机）</th>");
+                sb.Append("</tr></thead><tbody>");
+
+                foreach (var kvp in currentConfig.QueueToPrinter)
+                {
+                    var queue = kvp.Key;
+                    var ippUri = $"ipp://{serverIp}:{port}/printers/{queue}";
+                    var httpUri = $"{baseUrl}/printers/{queue}";
+
+                    sb.Append("<tr>");
+                    sb.Append($"<td><strong>{WebUtility.HtmlEncode(queue)}</strong></td>");
+                    sb.Append($"<td><code>{WebUtility.HtmlEncode(ippUri)}</code> <button class=\"copy-btn\" data-action=\"copy-uri\" data-uri=\"{WebUtility.HtmlEncode(ippUri)}\">复制</button></td>");
+                    sb.Append($"<td><code>{WebUtility.HtmlEncode(httpUri)}</code> <button class=\"copy-btn\" data-action=\"copy-uri\" data-uri=\"{WebUtility.HtmlEncode(httpUri)}\">复制</button></td>");
+                    sb.Append("</tr>");
+                }
+
+                sb.Append("</tbody></table>");
+            }
+
+            sb.Append($"<p style=\"margin:12px 0 0 0;color:#666;font-size:13px;\">自动发现使用的主机名：<code>{WebUtility.HtmlEncode(hostName)}</code>（同一网段且 mDNS 未被拦截时，客户端可自动发现打印机）</p>");
+            sb.Append("</div>");
+
+            // 按系统分步骤
+            sb.Append("<div class=\"card\"><h2>按操作系统查看添加步骤</h2>");
+            sb.Append("<div class=\"about-tabs\" style=\"margin-bottom:20px;\">");
+            sb.Append("<button class=\"about-tab active\" onclick=\"switchClientTab('windows', event)\">🪟 Windows</button>");
+            sb.Append("<button class=\"about-tab\" onclick=\"switchClientTab('linux', event)\">🐧 Linux（麒麟 / UOS）</button>");
+            sb.Append("<button class=\"about-tab\" onclick=\"switchClientTab('macos', event)\">🍎 macOS</button>");
+            sb.Append("</div>");
+
+            // Windows
+            sb.Append("<div class=\"about-tab-content active\" id=\"client-windows\">");
+            sb.Append("<ol style=\"line-height:2;color:#555;padding-left:22px;\">");
+            sb.Append("<li>在客户端安装与主机端<strong>一致的打印机驱动</strong>（GDI 打印机必须安装驱动才能输出）。</li>");
+            sb.Append("<li>打开「控制面板 → 设备和打印机 → 添加打印机」。</li>");
+            sb.Append("<li>选择「我需要的打印机不在列表中」→「按名称选择共享打印机」。</li>");
+            sb.Append($"<li>输入 HTTP 地址：<code>http://{WebUtility.HtmlEncode(serverIp)}:{port}/printers/&lt;队列名&gt;</code>。</li>");
+            sb.Append("<li>选择已安装的驱动并完成添加，然后打印测试页。</li>");
+            sb.Append("</ol>");
+            sb.Append("<p style=\"margin:10px 0 0 0;color:#d9534f;font-size:13px;\">注意：Windows 自带的 IPP 客户端（inetpp）对第三方 IPP 服务支持有限，建议使用「HTTP 地址 + 已装驱动」的方式。</p>");
+            sb.Append("</div>");
+
+            // Linux
+            sb.Append("<div class=\"about-tab-content\" id=\"client-linux\">");
+            sb.Append("<p style=\"margin:0 0 8px 0;color:#555;\"><strong>方式一：图形界面（推荐）</strong></p>");
+            sb.Append("<ol style=\"line-height:2;color:#555;padding-left:22px;\">");
+            sb.Append("<li>打开「系统设置 → 打印机」，点击「添加」。</li>");
+            sb.Append("<li>在「自动查找 / 默认」列表中选择本机广播出的打印机（依赖 mDNS 自动发现）。</li>");
+            sb.Append("<li>驱动选择显示为「IPP Everywhere」或「&lt;厂家&gt; &lt;型号&gt;」的无驱动选项，不要选 PostScript / PCL 通用驱动。</li>");
+            sb.Append("<li>添加完成后打印测试页。</li>");
+            sb.Append("</ol>");
+            sb.Append("<p style=\"margin:14px 0 8px 0;color:#555;\"><strong>方式二：命令行</strong></p>");
+            sb.Append($"<pre style=\"background:#f5f5f5;padding:12px;border-radius:6px;overflow:auto;font-size:13px;\">sudo lpadmin -p &lt;队列名&gt; -E -v ipp://{WebUtility.HtmlEncode(serverIp)}:{port}/printers/&lt;队列名&gt; -m everywhere\nlp -d &lt;队列名&gt; /usr/share/cups/data/testprint</pre>");
+            sb.Append("</div>");
+
+            // macOS
+            sb.Append("<div class=\"about-tab-content\" id=\"client-macos\">");
+            sb.Append("<p style=\"margin:0 0 8px 0;color:#555;\"><strong>方式一：图形界面（推荐）</strong></p>");
+            sb.Append("<ol style=\"line-height:2;color:#555;padding-left:22px;\">");
+            sb.Append("<li>打开「系统设置 → 打印机与扫描仪」，点击「+」。</li>");
+            sb.Append("<li>在「默认（Bonjour）」标签页中选择发现的打印机。</li>");
+            sb.Append("<li>「使用」选择「IPP Everywhere」（可能显示为「&lt;厂家&gt; &lt;型号&gt;」），不要选通用 PostScript 驱动。</li>");
+            sb.Append("<li>添加完成后打印测试页。</li>");
+            sb.Append("</ol>");
+            sb.Append("<p style=\"margin:14px 0 8px 0;color:#555;\"><strong>方式二：命令行</strong></p>");
+            sb.Append($"<pre style=\"background:#f5f5f5;padding:12px;border-radius:6px;overflow:auto;font-size:13px;\">lpadmin -p &lt;队列名&gt; -E -v ipp://{WebUtility.HtmlEncode(serverIp)}:{port}/printers/&lt;队列名&gt; -m everywhere</pre>");
+            sb.Append("</div>");
+
+            sb.Append("<p style=\"margin:16px 0 0 0;color:#666;font-size:13px;\">若客户端无法自动发现：请确认与服务器在同一网段，并放行 UDP 5353（mDNS）与 TCP " + port + "（IPP）。</p>");
+            sb.Append("</div>");
+
+            sb.Append("<script>");
+            sb.Append("function switchClientTab(tabId, ev) {");
+            sb.Append("  document.querySelectorAll('#clients .about-tab-content').forEach(function(el){ el.classList.remove('active'); });");
+            sb.Append("  document.querySelectorAll('#clients .about-tab').forEach(function(el){ el.classList.remove('active'); });");
+            sb.Append("  var pane = document.getElementById('client-' + tabId);");
+            sb.Append("  if (pane) { pane.classList.add('active'); }");
+            sb.Append("  if (ev && ev.target) { ev.target.classList.add('active'); }");
+            sb.Append("}");
+            sb.Append("</script>");
+
+            return sb.ToString();
+        }
         private string BuildJobsSection()
         {
             return @"
