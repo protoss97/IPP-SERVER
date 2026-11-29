@@ -167,6 +167,9 @@ namespace IppServer.Host
             
             // 加载IP/MAC限制配置
             var settings = Configuration.AppSettingsStore.Load();
+
+            // 应用日志策略（单文件大小 / 保留天数）
+            Diagnostics.LogFile.Configure(settings.LogMaxSizeKB, settings.LogRetentionDays);
             lock (_restrictionLock)
             {
                 _ipMacRestriction = settings.IpMacRestriction ?? Configuration.IpMacRestriction.CreateDefault();

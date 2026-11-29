@@ -47,6 +47,14 @@ namespace IppServer.Host.Configuration
         [DataMember(Order = 10, EmitDefaultValue = true)]
         public int ServiceRestartMinutes { get; set; } = 60;
 
+        /// <summary>日志单文件大小上限（KB），默认 1024（1MB）</summary>
+        [DataMember(Order = 11, EmitDefaultValue = true)]
+        public int LogMaxSizeKB { get; set; } = 1024;
+
+        /// <summary>日志保留天数，默认 2 天</summary>
+        [DataMember(Order = 12, EmitDefaultValue = true)]
+        public int LogRetentionDays { get; set; } = 2;
+
         public static AppSettings CreateDefault()
         {
             return new AppSettings();

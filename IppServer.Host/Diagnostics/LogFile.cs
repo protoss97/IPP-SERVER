@@ -19,9 +19,21 @@ namespace IppServer.Host.Diagnostics
     /// </summary>
     internal static class LogFile
     {
-        private const long MaxBytes = 1 * 1024 * 1024;   // 单个文件 1 MB
         private const int MaxFilesPerDay = 2;            // 每天最多 2 个文件
-        private const int RetentionDays = 2;             // 只保留最近 2 天
+
+        // 可通过界面配置（默认 1MB / 保留 2 天）
+        private static long _maxBytes = 1 * 1024 * 1024;
+        private static int _retentionDays = 2;
+
+        /// <summary>应用日志策略（启动时与配置变更时调用）</summary>
+        public static void Configure(int maxSizeKB, int retentionDays)
+        {
+            lock (SyncRoot)
+            {
+                _maxBytes = Math.Max(64, Math.Min(maxSizeKB, 64 * 1024)) * 1024L;   // 64KB ~ 64MB
+                _retentionDays = Math.Max(1, Math.Min(retentionDays, 30));          // 1 ~ 30 天
+            }
+        }
 
         private static readonly object SyncRoot = new object();
         private static string _currentDate;
@@ -87,7 +99,7 @@ namespace IppServer.Host.Diagnostics
             try
             {
                 var info = new FileInfo(path);
-                if (!info.Exists || info.Length < MaxBytes)
+                if (!info.Exists || info.Length < _maxBytes)
                 {
                     return;
                 }
@@ -151,7 +163,7 @@ namespace IppServer.Host.Diagnostics
 
             try
             {
-                var cutoff = now.Date.AddDays(-RetentionDays);
+                var cutoff = now.Date.AddDays(-_retentionDays);
                 foreach (var file in Directory.GetFiles(directory, "ipp-*.log"))
                 {
                     var name = Path.GetFileNameWithoutExtension(file);

@@ -1655,6 +1655,16 @@ function renderSystemSettings(data, container) {
     html += '<input type=""number"" id=""setting-restart-minutes"" min=""0"" max=""1440"" value=""' + (data.restartMinutes === undefined || data.restartMinutes === null ? 60 : data.restartMinutes) + '"" style=""max-width: 160px;"">';
     html += '<div style=""color: #666; font-size: 12px; margin-top: 5px;"">服务运行超过该时长后，会在空闲时自动重启以释放缓存、恢复监听（默认 60 分钟）</div>';
     html += '</div>';
+    html += '<div class=""form-group"" style=""margin-top: 12px;"">';
+    html += '<label for=""setting-log-size"">日志单文件上限（KB）</label>';
+    html += '<input type=""number"" id=""setting-log-size"" min=""64"" max=""65536"" value=""' + (data.logMaxSizeKB === undefined || data.logMaxSizeKB === null ? 1024 : data.logMaxSizeKB) + '"" style=""max-width: 160px;"">';
+    html += '<div style=""color: #666; font-size: 12px; margin-top: 5px;"">写满后自动滚动为新文件（默认 1024 KB，最小 64 KB）</div>';
+    html += '</div>';
+    html += '<div class=""form-group"" style=""margin-top: 12px;"">';
+    html += '<label for=""setting-log-days"">日志保留天数</label>';
+    html += '<input type=""number"" id=""setting-log-days"" min=""1"" max=""30"" value=""' + (data.logRetentionDays === undefined || data.logRetentionDays === null ? 2 : data.logRetentionDays) + '"" style=""max-width: 160px;"">';
+    html += '<div style=""color: #666; font-size: 12px; margin-top: 5px;"">超过该天数的日志会在换天时自动删除（默认 2 天）</div>';
+    html += '</div>';
     html += '</div>';
     
     // 管理员密码修改
@@ -1730,7 +1740,9 @@ function saveSystemSettings() {
         autoStart: document.getElementById('setting-auto-start').checked,
         runOnBoot: document.getElementById('setting-run-on-boot').checked,
         enableMdns: document.getElementById('setting-enable-mdns').checked,
-        restartMinutes: parseInt(document.getElementById('setting-restart-minutes').value || '60', 10)
+        restartMinutes: parseInt(document.getElementById('setting-restart-minutes').value || '60', 10),
+        logMaxSizeKB: parseInt(document.getElementById('setting-log-size').value || '1024', 10),
+        logRetentionDays: parseInt(document.getElementById('setting-log-days').value || '2', 10)
     };
     
     // 如果输入了新密码，添加到数据中
@@ -1879,6 +1891,10 @@ function saveSystemSettings() {
     });
 }
 
+function toggleLogFilter() {
+    renderSystemLogs(window.__lastLogs || { logs: [] }, document.getElementById('tab-logs'));
+}
+
 function loadSystemLogs() {
     var container = document.getElementById('tab-logs');
     if (!container) return;
@@ -1901,24 +1917,39 @@ function loadSystemLogs() {
 }
 
 function renderSystemLogs(data, container) {
-    var html = '<div style=""margin-bottom: 15px;"">';
+    window.__lastLogs = data;
+    var onlyIssuesBox = document.getElementById('logOnlyIssues');
+    var onlyIssues = !!(onlyIssuesBox && onlyIssuesBox.checked);
+
+    var html = '<div style=""margin-bottom: 15px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap;"">';
     html += '<button class=""btn btn-primary"" onclick=""exportLogs()"">导出日志</button>';
-    html += '<button class=""btn btn-danger"" onclick=""clearLogs()"" style=""margin-left: 10px;"">清除日志</button>';
+    html += '<button class=""btn btn-danger"" onclick=""clearLogs()"">清除日志</button>';
+    html += '<label style=""display: flex; align-items: center; gap: 6px; color: #666; font-size: 14px; cursor: pointer;"">';
+    html += '<input type=""checkbox"" id=""logOnlyIssues"" style=""width:16px;height:16px;""' + (onlyIssues ? ' checked' : '') + ' onchange=""toggleLogFilter()"">只看问题（错误 / 失败 / 异常 / 队列繁忙等）';
+    html += '</label>';
     html += '</div>';
     
     // 黑底绿字终端风格
     html += '<div class=""log-container"" style=""max-height: 500px; overflow-y: auto; background: #000000; padding: 15px; border-radius: 4px; font-family: ""Consolas"", ""Courier New"", monospace; font-size: 13px; color: #00ff00; line-height: 1.6;"">';
     if (data.logs && data.logs.length > 0) {
+        var shown = 0;
         data.logs.forEach(function(log) {
             var timestamp = log.timestamp || '';
             var message = log.message || log || '';
+            var isIssue = /错误|失败|异常|超时|拒绝|已满|繁忙|无法|不支持|error|fail|exception/i.test(message);
+            if (onlyIssues && !isIssue) { return; }
+            shown++;
+            var color = isIssue ? '#ff5555' : '#00ff00';
             html += '<div class=""log-entry"" style=""margin-bottom: 2px; padding: 2px 0;"">';
             if (timestamp) {
-                html += '<span style=""color: #00ff00; margin-right: 10px;"">[' + escapeHtml(timestamp) + ']</span>';
+                html += '<span style=""color: #888888; margin-right: 10px;"">[' + escapeHtml(timestamp) + ']</span>';
             }
-            html += '<span style=""color: #00ff00;"">' + escapeHtml(message) + '</span>';
+            html += '<span style=""color: ' + color + ';"">' + escapeHtml(message) + '</span>';
             html += '</div>';
         });
+        if (shown === 0) {
+            html += '<div class=""log-entry"" style=""padding: 10px; text-align: center; color: #00ff00;"">当前没有匹配的日志</div>';
+        }
     } else {
         html += '<div class=""log-entry"" style=""padding: 10px; text-align: center; color: #00ff00;"">暂无日志记录</div>';
     }
@@ -2894,7 +2925,18 @@ function controlService(action) {
         }
         if (!result.success) {
             alert('操作失败：' + (result.message || '未知错误'));
+            return;
         }
+
+        // 重启后前端状态会短暂失效，给出提示并自动刷新
+        if (action === 'restart') {
+            if (statusMsg) {
+                statusMsg.textContent = '服务正在重启，页面将在 3 秒后自动刷新…';
+            }
+            setTimeout(function() { location.reload(); }, 3000);
+            return;
+        }
+
         loadSystemLogs();
     })
     .catch(function(error) {
@@ -3687,6 +3729,8 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                     ["enableMdns"] = settings.EnableMdnsDiscovery,
                     ["enableTcp9100Service"] = settings.EnableTcp9100Service,
                     ["restartMinutes"] = settings.ServiceRestartMinutes,
+                    ["logMaxSizeKB"] = settings.LogMaxSizeKB,
+                    ["logRetentionDays"] = settings.LogRetentionDays,
                     ["interfaces"] = interfaces,
                     ["hasAdminPassword"] = !string.IsNullOrEmpty(settings.AdminPasswordHash)
                 };
@@ -3723,6 +3767,12 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 var restartMinutes = data.ContainsKey("restartMinutes") && int.TryParse(data["restartMinutes"]?.ToString(), out var rmVal)
                     ? rmVal
                     : settings.ServiceRestartMinutes;
+                var logMaxSizeKB = data.ContainsKey("logMaxSizeKB") && int.TryParse(data["logMaxSizeKB"]?.ToString(), out var lmVal)
+                    ? lmVal
+                    : settings.LogMaxSizeKB;
+                var logRetentionDays = data.ContainsKey("logRetentionDays") && int.TryParse(data["logRetentionDays"]?.ToString(), out var lrVal)
+                    ? lrVal
+                    : settings.LogRetentionDays;
                 
                 // 处理密码修改
                 if (data.ContainsKey("adminPassword") && !string.IsNullOrEmpty(data["adminPassword"]?.ToString()))
@@ -3796,9 +3846,14 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 settings.EnableTcp9100Service = enableTcp9100Service;
                 settings.LastUsedPort = port;
                 settings.ServiceRestartMinutes = restartMinutes;
+                settings.LogMaxSizeKB = Math.Max(64, Math.Min(logMaxSizeKB, 64 * 1024));
+                settings.LogRetentionDays = Math.Max(1, Math.Min(logRetentionDays, 30));
                 
                 // 保存设置
                 Configuration.AppSettingsStore.Save(settings);
+
+                // 立即应用日志策略
+                Diagnostics.LogFile.Configure(settings.LogMaxSizeKB, settings.LogRetentionDays);
                 
                 // 获取新的baseUrl用于前端刷新
                 var localIps = _getLocalIpAddresses();
