@@ -312,7 +312,9 @@ namespace IppServer.Host.Ipp
             string charset = "utf-8",
             string language = "en-us",
             int? queuedJobCount = null,
-            int? printerStateOverride = null)
+            int? printerStateOverride = null,
+            Diagnostics.PrinterCapabilities capabilities = null,
+            string printerStateReasons = null)
         {
             var includedAttributes = new List<string>(); // 用于调试：记录实际包含的属性
             
@@ -420,9 +422,12 @@ namespace IppServer.Host.Ipp
 
                 if (shouldInclude("printer-state-reasons"))
                 {
-                    var printerReason = currentPrinterState == 5 ? "job-printing" :
-                        currentPrinterState == 3 ? "none" :
-                        currentPrinterState == 6 ? "paused" : "none";
+                    // 优先使用调用方传入的真实状态原因（缺纸/卡纸/脱机等）
+                    var printerReason = !string.IsNullOrWhiteSpace(printerStateReasons)
+                        ? printerStateReasons
+                        : currentPrinterState == 5 ? "job-printing" :
+                          currentPrinterState == 3 ? "none" :
+                          currentPrinterState == 6 ? "paused" : "none";
                     WriteStringAttribute(stream, 0x44, "printer-state-reasons", printerReason);
                 }
 
@@ -573,18 +578,44 @@ namespace IppServer.Host.Ipp
 
                 if (shouldInclude("color-supported"))
                 {
-                    WriteBooleanAttribute(stream, "color-supported", false);
+                    WriteBooleanAttribute(stream, "color-supported", capabilities?.SupportsColor ?? false);
                 }
+
                 if (shouldInclude("media-supported"))
                 {
-                    WriteStringAttribute(stream, 0x44, "media-supported", "iso_a4_210x297mm");
+                    // 按打印机实际支持的纸张声明（之前写死 A4）
+                    if (capabilities != null && capabilities.MediaKeywords.Count > 0)
+                    {
+                        var first = true;
+                        foreach (var keyword in capabilities.MediaKeywords)
+                        {
+                            WriteStringAttribute(stream, 0x44, first ? "media-supported" : null, keyword);
+                            first = false;
+                        }
+                    }
+                    else
+                    {
+                        WriteStringAttribute(stream, 0x44, "media-supported", "iso_a4_210x297mm");
+                    }
                 }
 
                 // Windows 可能需要的其他属性
                 if (shouldInclude("printer-resolution-supported") || requestedAttributes == null)
                 {
-                    // 默认分辨率：300x300 dpi
-                    WriteResolutionAttribute(stream, "printer-resolution-supported", 300, 300);
+                    // 按打印机实际支持的分辨率声明（之前写死 300x300）
+                    if (capabilities != null && capabilities.Resolutions.Count > 0)
+                    {
+                        var first = true;
+                        foreach (var resolution in capabilities.Resolutions)
+                        {
+                            WriteResolutionAttribute(stream, first ? "printer-resolution-supported" : null, resolution.Key, resolution.Value);
+                            first = false;
+                        }
+                    }
+                    else
+                    {
+                        WriteResolutionAttribute(stream, "printer-resolution-supported", 300, 300);
+                    }
                 }
 
                 if (shouldInclude("print-color-mode-supported") || requestedAttributes == null)
@@ -596,6 +627,11 @@ namespace IppServer.Host.Ipp
                 if (shouldInclude("sides-supported") || requestedAttributes == null)
                 {
                     WriteStringAttribute(stream, 0x44, "sides-supported", "one-sided");
+                    if (capabilities != null && capabilities.CanDuplex)
+                    {
+                        WriteStringAttribute(stream, 0x44, null, "two-sided-long-edge");
+                        WriteStringAttribute(stream, 0x44, null, "two-sided-short-edge");
+                    }
                 }
 
                 // Windows 可能需要的其他属性
@@ -647,7 +683,7 @@ namespace IppServer.Host.Ipp
 
                 if (shouldInclude("copies-supported"))
                 {
-                    WriteRangeAttribute(stream, "copies-supported", 1, 999);
+                    WriteRangeAttribute(stream, "copies-supported", 1, capabilities?.MaxCopies ?? 999);
                 }
 
                 // 介质来源

@@ -1691,6 +1691,7 @@ namespace IppServer.Host
             var now = DateTime.Now;
             int activeJobCount = 0;
             int? printerStateOverride = null;
+            string printerStateReasons = null;
             bool hasProcessingHold = IsQueueInProcessingHold(queueName, now);
             if (!string.IsNullOrEmpty(queueName))
             {
@@ -1709,13 +1710,32 @@ namespace IppServer.Host
                 {
                     PersistJobHistory();
                 }
-                // 如果存在活动作业，则将打印机状态设置为 processing(5)，否则保持 idle(3)
+                // 有活动作业时上报 processing(4)（之前误用了 5=stopped）
                 if (activeJobCount > 0 || hasProcessingHold)
                 {
-                    printerStateOverride = 5;
+                    printerStateOverride = 4;
+                    printerStateReasons = "job-printing";
                 }
             }
-            
+
+            // 打印机自身故障优先级最高：缺纸/卡纸/脱机/门开 → stopped(5) + 具体原因
+            try
+            {
+                var statusSnapshot = Diagnostics.PrinterStatusProvider.Get(printerName);
+                if (statusSnapshot.State == 5)
+                {
+                    printerStateOverride = 5;
+                    printerStateReasons = statusSnapshot.ReasonsText;
+                }
+            }
+            catch
+            {
+                // 状态查询失败不影响属性返回
+            }
+
+            // 按打印机实际能力（彩色/双面/纸张/分辨率）声明属性
+            var capabilities = Diagnostics.PrinterCapabilityProvider.Get(printerName);
+
             var payload = IppResponseWriter.CreatePrinterAttributesResponse(
                 ippRequest.RequestId,
                 ippRequest.Version,
@@ -1726,7 +1746,9 @@ namespace IppServer.Host
                 requestedCharset,
                 requestedLanguage,
                 hasProcessingHold ? Math.Max(activeJobCount, 1) : activeJobCount,
-                printerStateOverride);
+                printerStateOverride,
+                capabilities,
+                printerStateReasons);
             
             response.StatusCode = (int)HttpStatusCode.OK;
             response.ContentType = "application/ipp";
