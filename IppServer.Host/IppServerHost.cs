@@ -2828,6 +2828,21 @@ namespace IppServer.Host
                         }
                         else
                         {
+                            // GDI(主机型)打印机不理解 PostScript/PCL/ESC-P：
+                            // 直通只会让数据变成"打印机看不懂的垃圾"，作业永远卡在"正在打印"。
+                            // 明确报错，让客户端知道要改用无驱动（PDF/PWG/URF）方式。
+                            var payloadKind = Printing.PayloadInspector.Inspect(documentData).Kind;
+                            if (payloadKind == "PostScript" || payloadKind == "PCL" || payloadKind == "ESC/P")
+                            {
+                                var printerKind = Diagnostics.PrinterKindDetector.DetectCached(printerName);
+                                if (printerKind.IsHostBased)
+                                {
+                                    throw new NotSupportedException(
+                                        $"打印机 [{printerName}] 是主机型(GDI)打印机，无法直接解释 {payloadKind} 数据。"
+                                        + "请在客户端改用无驱动方式（IPP Everywhere / AirPrint，服务端会渲染 PDF/PWG/URF）。");
+                                }
+                            }
+
                             spoolerJobId = WindowsPrinterDispatcher.SendToPrinter(printerName, documentData, docName, timeoutCts.Token);
                         }
                     }
