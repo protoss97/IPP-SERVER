@@ -77,11 +77,7 @@ namespace IppServer.Host
         private readonly object _jobHistoryLock = new object();
         // Web管理界面
         private WebUI.AdminWebUI _adminWebUI;
-        // 客户端辅助工具缓存
-        private byte[] _clientToolBinary;
-        private readonly object _clientToolLock = new object();
-        
-        /// <summary>
+                /// <summary>
         /// 获取 AdminWebUI 实例（用于外部配置回调）
         /// </summary>
         public WebUI.AdminWebUI AdminWebUI => _adminWebUI;
@@ -1067,26 +1063,6 @@ namespace IppServer.Host
                         }
                     }
 
-                    // 客户端辅助工具下载 - 支持 /clienttools/ipp-printer-install-helper.exe 或 /{prefix}/clienttools/ipp-printer-install-helper.exe
-                    if (normalizedPath == "clienttools/ipp-printer-install-helper.exe" ||
-                        System.Text.RegularExpressions.Regex.IsMatch(normalizedPath, @"^[^/]+/clienttools/ipp-printer-install-helper\.exe$", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
-                    {
-                        var helperData = await Task.Run(() => LoadClientToolBinary()).ConfigureAwait(false);
-                        if (helperData != null && helperData.Length > 0)
-                        {
-                            response.StatusCode = (int)HttpStatusCode.OK;
-                            response.ContentType = "application/octet-stream";
-                            response.ContentLength64 = helperData.Length;
-                            response.Headers["Content-Disposition"] = "attachment; filename=\"IppPrinterInstallHelper.exe\"";
-                            await response.OutputStream.WriteAsync(helperData, 0, helperData.Length, token).ConfigureAwait(false);
-                            return;
-                        }
-                        else
-                        {
-                            await WritePlainResponse(response, HttpStatusCode.NotFound, "客户端辅助工具未嵌入到主程序，请重新构建或联系管理员。").ConfigureAwait(false);
-                            return;
-                        }
-                    }
                     
                     // API端点 - 支持 /printers/api/ 和 /api/
                     // 检查是否是队列路径（/printers/queue-name）
@@ -2482,6 +2458,28 @@ namespace IppServer.Host
             sb.Append(".status-badge.off{background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;}");
             sb.Append(".empty-state{text-align:center;padding:40px;color:#6c757d;}");
             sb.Append(".empty-state p{font-size:16px;}");
+            sb.Append(".tabs{display:flex;gap:6px;margin-bottom:0;flex-wrap:wrap;}");
+            sb.Append(".tab{padding:9px 18px;border-radius:8px 8px 0 0;background:#e9ecef;color:#495057;cursor:pointer;font-size:14px;font-weight:500;border:1px solid #dee2e6;border-bottom:none;user-select:none;transition:all .2s;}");
+            sb.Append(".tab:hover{background:#dee2e6;}");
+            sb.Append(".tab.active{background:#fff;color:#667eea;font-weight:600;}");
+            sb.Append(".tab-pane{display:none;background:#fff;border:1px solid #dee2e6;border-radius:0 8px 8px 8px;padding:18px;}");
+            sb.Append(".tab-pane.active{display:block;}");
+            sb.Append(".tab-pane ol{margin:0;padding-left:20px;color:#555;}");
+            sb.Append(".tab-pane li{margin-bottom:10px;line-height:1.7;}");
+            sb.Append(".tab-pane pre{background:#f5f5f5;border:1px solid #e0e0e0;padding:12px;border-radius:6px;overflow:auto;font-size:13px;color:#333;margin:8px 0;font-family:'Courier New',monospace;}");
+            sb.Append(".step-title{margin:14px 0 8px 0;color:#495057;font-weight:600;font-size:14px;}");
+            sb.Append(".tip{margin-top:12px;padding:10px 14px;background:#e7f3ff;border-left:3px solid #2196f3;border-radius:4px;font-size:13px;color:#555;}");
+            sb.Append(".btn-sm{padding:5px 10px;font-size:13px;}");
+            sb.Append(".btn-ppd{background:#17a2b8;}");
+            sb.Append(".btn-ppd:hover{background:#138496;box-shadow:0 4px 8px rgba(23,162,184,0.4);}");
+            sb.Append(".btn-driver{background:#ff9800;}");
+            sb.Append(".btn-driver:hover{background:#e68900;box-shadow:0 4px 8px rgba(255,152,0,0.4);}");
+            sb.Append(".sb-idle{background:#d4edda;color:#155724;border:1px solid #c3e6cb;}");
+            sb.Append(".sb-busy{background:#fff3cd;color:#856404;border:1px solid #ffeeba;}");
+            sb.Append(".sb-error{background:#f8d7da;color:#721c24;border:1px solid #f5c6cb;}");
+            sb.Append(".faq-q{font-weight:600;color:#495057;margin:14px 0 6px 0;font-size:14px;}");
+            sb.Append(".faq-q:first-child{margin-top:0;}");
+            sb.Append(".faq-a{color:#666;font-size:14px;line-height:1.75;margin:0;}");
             sb.Append("footer{text-align:center;padding:20px;color:#6c757d;border-top:1px solid #e9ecef;margin-top:30px;}");
             sb.Append("@media (max-width:768px){.header{padding:20px;}.header h1{font-size:24px;}.admin-link{position:static;display:inline-block;margin-top:10px;}.content{padding:20px;}.address-list{flex-direction:column;}table{font-size:12px;}th,td{padding:8px;}}</style>");
             sb.Append("<script>function testPrint(queueName,printerName){var btn=event.target;var originalText=btn.textContent;btn.disabled=true;btn.textContent='测试中...';var msgDiv=document.getElementById('test-msg-'+queueName);if(msgDiv){msgDiv.style.display='none';}var url='/printers/'+encodeURIComponent(queueName)+'?test=1&format=json';fetch(url,{method:'GET',headers:{'Accept':'application/json'}}).then(function(response){return response.json();}).then(function(data){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg '+(data.success?'success':'error');msgDiv.textContent=data.message;msgDiv.style.display='block';}if(data.success){setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},5000);}}).catch(function(error){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='测试打印失败：'+error.message;msgDiv.style.display='block';}});}function copyUri(uri,queueName){var btn=event.target;var originalText=btn.textContent;btn.disabled=true;btn.textContent='复制中...';var msgDiv=document.getElementById('test-msg-'+queueName);if(msgDiv){msgDiv.style.display='none';}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(uri).then(function(){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg success';msgDiv.textContent='地址已复制到剪贴板';msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}).catch(function(err){fallbackCopy(uri,btn,originalText,msgDiv);});}else{fallbackCopy(uri,btn,originalText,msgDiv);}}function fallbackCopy(text,btn,originalText,msgDiv){var textArea=document.createElement('textarea');textArea.value=text;textArea.style.position='fixed';textArea.style.left='-999999px';textArea.style.top='-999999px';document.body.appendChild(textArea);textArea.focus();textArea.select();try{var successful=document.execCommand('copy');btn.disabled=false;btn.textContent=originalText;if(successful){if(msgDiv){msgDiv.className='test-msg success';msgDiv.textContent='地址已复制到剪贴板';msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}else{if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='复制失败，请手动复制地址';msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}}catch(err){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='复制失败：'+err.message;msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}document.body.removeChild(textArea);}</script>");
@@ -2518,6 +2516,27 @@ namespace IppServer.Host
             }
             sb.Append("</div>");
 
+            // 服务器信息部分
+            var serverVersion = Assembly.GetExecutingAssembly().GetName()?.Version;
+            var versionText = serverVersion == null ? "-" : $"{serverVersion.Major}.{serverVersion.Minor}.{serverVersion.Build}";
+            var uptime = DateTime.Now - _startedAt;
+            var uptimeText = uptime.TotalDays >= 1
+                ? $"{(int)uptime.TotalDays} 天 {uptime.Hours} 小时"
+                : (uptime.TotalHours >= 1
+                    ? $"{(int)uptime.TotalHours} 小时 {uptime.Minutes} 分钟"
+                    : $"{Math.Max(1, (int)uptime.TotalMinutes)} 分钟");
+
+            sb.Append("<div class=\"section\">");
+            sb.Append("<h2>服务器信息</h2>");
+            sb.Append("<table><tbody>");
+            sb.AppendFormat("<tr><td style=\"width:150px;\">服务版本</td><td>IPP Server v{0}</td></tr>", WebUtility.HtmlEncode(versionText));
+            sb.AppendFormat("<tr><td>主机名</td><td>{0}（{0}.local）</td></tr>", WebUtility.HtmlEncode(Environment.MachineName));
+            sb.AppendFormat("<tr><td>运行时长</td><td>{0}</td></tr>", WebUtility.HtmlEncode(uptimeText));
+            sb.AppendFormat("<tr><td>监听端口</td><td>{0}</td></tr>", port);
+            sb.AppendFormat("<tr><td>服务状态</td><td>{0}</td></tr>", ippRunning ? "运行中" : "已停止");
+            sb.Append("</tbody></table>");
+            sb.Append("</div>");
+
             // 已共享的打印机部分
             sb.Append("<div class=\"section\">");
             sb.Append("<h2>已共享的打印机</h2>");
@@ -2527,10 +2546,18 @@ namespace IppServer.Host
             }
             else
             {
-                sb.Append("<table><thead><tr><th>队列路径</th><th>目标打印机</th><th>客户端 URI 示例</th><th>操作</th></tr></thead><tbody>");
-                // 每个队列的 URI 显示策略：
-                // - 如果监听所有网卡且有多个 IP：为每个 IP 单独列一行队列 URI；
-                // - 否则（只监听一个前缀/单 IP 等）：每个队列只显示一条 URI 示例。
+                string driverUnsupportedReason;
+                var canExportDriver = Printing.DriverPackageExporter.IsSupported(out driverUnsupportedReason);
+
+                sb.Append("<table><thead><tr>");
+                sb.Append("<th style=\"width:110px;\">队列路径</th>");
+                sb.Append("<th style=\"width:120px;\">打印机</th>");
+                sb.Append("<th style=\"width:86px;\">状态</th>");
+                sb.Append("<th style=\"width:56px;\">排队</th>");
+                sb.Append("<th>客户端 URI 示例</th>");
+                sb.Append("<th style=\"width:340px;\">操作</th>");
+                sb.Append("</tr></thead><tbody>");
+
                 foreach (var kvp in _config.QueueToPrinter)
                 {
                     var queueRaw = kvp.Key;
@@ -2539,54 +2566,110 @@ namespace IppServer.Host
                     var printer = WebUtility.HtmlEncode(printerRaw);
                     var safeQueue = queueRaw.Replace("'", "\\'").Replace("\"", "&quot;");
                     var safePrinter = printerRaw.Replace("'", "\\'").Replace("\"", "&quot;");
-                    var statusClass = ippRunning ? "on" : "off";
-                    var statusText = ippRunning ? "已启动" : "未启动";
 
+                    // 打印机实时状态（缺纸/卡纸/脱机等异常直接显示给用户）
+                    var stateText = "空闲";
+                    var stateClass = "sb-idle";
+                    try
+                    {
+                        var stateSnapshot = Diagnostics.PrinterStatusProvider.Get(printerRaw);
+                        if (stateSnapshot.State == 4)
+                        {
+                            stateText = "打印中";
+                            stateClass = "sb-busy";
+                        }
+                        else if (stateSnapshot.State == 5)
+                        {
+                            stateText = "异常";
+                            stateClass = "sb-error";
+                        }
+                    }
+                    catch
+                    {
+                        // 查询失败按空闲展示
+                    }
+
+                    // 当前排队作业数
+                    var pendingCount = 0;
+                    try
+                    {
+                        if (_completedJobs.TryGetValue(queueRaw, out var queueJobs) && queueJobs != null)
+                        {
+                            lock (queueJobs)
+                            {
+                                pendingCount = queueJobs.Count(j => j.JobState >= 3 && j.JobState <= 6);
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // 忽略
+                    }
+
+                    // 下载入口（服务端已按队列名生成，客户端直接点击）
+                    var ppdUrl = $"{path}api/ppd/{queueRaw}";
+                    var driverUrl = $"{path}api/driver/{queueRaw}";
+                    var driverButton = canExportDriver
+                        ? $"<a class=\"btn btn-sm btn-driver\" href=\"{WebUtility.HtmlEncode(driverUrl)}\" title=\"下载驱动包（实验性功能，含一键安装脚本）\">驱动包</a>"
+                        : $"<button class=\"btn btn-sm\" disabled title=\"{WebUtility.HtmlEncode(driverUnsupportedReason ?? "当前系统不支持导出驱动包")}\">驱动包</button>";
+
+                    // 示例 URI：监听所有网卡且多 IP 时按 IP 展开
+                    var uriSamples = new List<string>();
                     if (isListenAll && localIps.Count > 1)
                     {
-                        // 监听所有网卡且有多个 IP：按 IP 展开多行
                         foreach (var ip in localIps)
                         {
-                            if (string.IsNullOrWhiteSpace(ip))
+                            if (!string.IsNullOrWhiteSpace(ip))
                             {
-                                continue;
+                                uriSamples.Add($"http://{ip}:{port}{path}{queueRaw}");
                             }
-
-                            var uri = $"http://{ip}:{port}{path}{queueRaw}";
-                            var uriDisplay = WebUtility.HtmlEncode(uri);
-                            var safeSample = uri.Replace("'", "\\'").Replace("\"", "&quot;");
-
-                            sb.AppendFormat(
-                                "<tr><td><code>{0}</code></td><td>{1}</td><td><code>{2}</code></td><td><div class=\"btn-group\"><span class=\"status-badge {3}\">{4}</span><button class=\"btn\" onclick=\"testPrint('{5}','{6}')\">测试打印</button><button class=\"btn btn-copy\" onclick=\"copyUri('{7}','{5}')\">复制地址</button></div><div id=\"test-msg-{8}\" class=\"test-msg\"></div></td></tr>",
-                                queue, printer, uriDisplay, statusClass, statusText, safeQueue, safePrinter, safeSample, queue);
                         }
                     }
                     else
                     {
-                        // 非“监听所有网卡”场景：每个队列只显示一条示例 URI
                         var sampleBase = GetDisplayBasePrefix();
                         if (string.IsNullOrWhiteSpace(sampleBase))
                         {
                             sampleBase = NormalizeBasePrefix(_config.BasePrefix ?? string.Empty);
                         }
+
                         if (!string.IsNullOrWhiteSpace(sampleBase) && sampleBase.EndsWith("/", StringComparison.Ordinal))
                         {
                             sampleBase = sampleBase.TrimEnd('/');
                         }
 
-                        var sample = string.IsNullOrWhiteSpace(sampleBase)
+                        uriSamples.Add(string.IsNullOrWhiteSpace(sampleBase)
                             ? BuildPrinterUri(queueRaw)
-                            : $"{sampleBase}/{WebUtility.HtmlEncode(queueRaw)}";
-                        var safeSample = sample.Replace("'", "\\'").Replace("\"", "&quot;");
+                            : $"{sampleBase}/{queueRaw}");
+                    }
+
+                    var rowIndex = 0;
+                    foreach (var uri in uriSamples)
+                    {
+                        var uriDisplay = WebUtility.HtmlEncode(uri);
+                        var safeSample = uri.Replace("'", "\\'").Replace("\"", "&quot;");
+                        var messageDiv = rowIndex == 0 ? $"<div id=\"test-msg-{queue}\" class=\"test-msg\"></div>" : string.Empty;
+
+                        var actions = "<div class=\"btn-group\" style=\"flex-wrap:wrap;\">"
+                            + $"<button class=\"btn btn-sm\" onclick=\"testPrint('{safeQueue}','{safePrinter}')\">测试打印</button>"
+                            + $"<button class=\"btn btn-copy btn-sm\" onclick=\"copyUri('{safeSample}','{safeQueue}')\">复制地址</button>"
+                            + $"<a class=\"btn btn-sm btn-ppd\" href=\"{WebUtility.HtmlEncode(ppdUrl)}\" title=\"下载 PPD（Linux / macOS 图形界面按 PPD 安装）\">下载 PPD</a>"
+                            + driverButton
+                            + "</div>"
+                            + messageDiv;
 
                         sb.AppendFormat(
-                            "<tr><td><code>{0}</code></td><td>{1}</td><td><code>{2}</code></td><td><div class=\"btn-group\"><span class=\"status-badge {3}\">{4}</span><button class=\"btn\" onclick=\"testPrint('{5}','{6}')\">测试打印</button><button class=\"btn btn-copy\" onclick=\"copyUri('{7}','{5}')\">复制地址</button></div><div id=\"test-msg-{8}\" class=\"test-msg\"></div></td></tr>",
-                            queue, printer, sample, statusClass, statusText, safeQueue, safePrinter, safeSample, queue);
+                            "<tr><td><code>{0}</code></td><td>{1}</td><td><span class=\"status-badge {2}\">{3}</span></td><td>{4}</td><td><code>{5}</code></td><td>{6}</td></tr>",
+                            queue, printer, stateClass, stateText, pendingCount, uriDisplay, actions);
+
+                        rowIndex++;
                     }
                 }
+
                 sb.Append("</tbody></table>");
             }
             sb.Append("</div>");
+
 
             // 本机已安装打印机部分
             sb.Append("<div class=\"section\">");
@@ -2607,33 +2690,94 @@ namespace IppServer.Host
             }
             sb.Append("</div>");
 
-            // 客户端连接提示部分
+            // 客户端连接指引（按操作系统分页）
+            var guideBase = GetDisplayBasePrefix();
+            if (string.IsNullOrWhiteSpace(guideBase))
+            {
+                guideBase = NormalizeBasePrefix(_config.BasePrefix ?? string.Empty);
+            }
+            if (string.IsNullOrWhiteSpace(guideBase))
+            {
+                var guideIp = localIps.FirstOrDefault(ip => !ip.StartsWith("169.254.", StringComparison.Ordinal)) ?? localIps.FirstOrDefault() ?? "服务器IP";
+                guideBase = $"http://{guideIp}:{port}{path}";
+            }
+            if (guideBase.EndsWith("/", StringComparison.Ordinal))
+            {
+                guideBase = guideBase.TrimEnd('/');
+            }
+
+            var guideHttp = WebUtility.HtmlEncode($"{guideBase}/队列名称");
+            var guideIpp = WebUtility.HtmlEncode($"{guideBase.Replace("http://", "ipp://").Replace("https://", "ipps://")}/队列名称");
+
             sb.Append("<div class=\"section\">");
-            sb.Append("<h2>客户端连接提示</h2>");
+            sb.Append("<h2>客户端连接指引</h2>");
+            sb.Append("<p style=\"color:#6c757d;margin-bottom:16px;\">客户端无需安装本程序。Windows 需安装打印机驱动；Linux（麒麟/UOS）与 macOS 可直接无驱动（IPP Everywhere）打印。</p>");
+
+            sb.Append("<div class=\"tabs\">");
+            sb.Append("<div class=\"tab active\" onclick=\"switchGuideTab('windows', this)\">🪟 Windows</div>");
+            sb.Append("<div class=\"tab\" onclick=\"switchGuideTab('linux', this)\">🐧 Linux（麒麟 / UOS）</div>");
+            sb.Append("<div class=\"tab\" onclick=\"switchGuideTab('macos', this)\">🍎 macOS</div>");
+            sb.Append("</div>");
+
+            // Windows
+            sb.Append("<div class=\"tab-pane active\" id=\"guide-windows\">");
             sb.Append("<ol>");
-            sb.Append("<li>在 Windows <strong>\"添加打印机\"</strong>向导中选择 <strong>\"我所需要的打印机未列出\"</strong>。</li>");
-            var exampleBase = GetDisplayBasePrefix();
-            if (string.IsNullOrWhiteSpace(exampleBase))
-            {
-                exampleBase = NormalizeBasePrefix(_config.BasePrefix ?? string.Empty);
-            }
-            if (string.IsNullOrWhiteSpace(exampleBase))
-            {
-                var exampleIp = localIps.FirstOrDefault(ip => !ip.StartsWith("169.254.", StringComparison.Ordinal)) ?? localIps.FirstOrDefault() ?? "服务器IP";
-                exampleBase = $"http://{exampleIp}:{port}{path}";
-            }
-            if (exampleBase.EndsWith("/", StringComparison.Ordinal))
-            {
-                exampleBase = exampleBase.TrimEnd('/');
-            }
-            var exampleUri = $"{exampleBase}/队列名称;";
-            sb.AppendFormat("<li>然后选择<strong>\"按名称选择共享打印机\"</strong>，在编辑框中输入 URI：<code>{0}</code>，点击下一步完成IPP打印机安装输入。</li>", WebUtility.HtmlEncode(exampleUri));
-            sb.Append("<li>客户端需安装对应打印机驱动，与服务端保持一致。</li>");
+            sb.Append("<li>在客户端安装与主机端<strong>一致的打印机驱动</strong>（GDI 打印机必须安装驱动才能输出）。</li>");
+            sb.Append("<li>打开「控制面板 → 设备和打印机 → 添加打印机」。</li>");
+            sb.Append("<li>选择「我需要的打印机不在列表中」→「按名称选择共享打印机」。</li>");
+            sb.AppendFormat("<li>输入 HTTP 地址：<code>{0}</code>（把「队列名称」换成上表中的队列）。</li>", guideHttp);
+            sb.Append("<li>选择已安装的驱动并完成添加，然后打印测试页。</li>");
             sb.Append("</ol>");
-            // 下载客户端辅助工具链接
-            sb.Append("<div style=\"margin-top:15px;padding:12px 16px;background:#e3f2fd;border-left:4px solid #2196f3;border-radius:6px;font-size:14px;color:#555;\">");
-            sb.Append("<strong>可选：</strong>也可以在客户端上安装并运行 <strong>客户端辅助工具</strong>，自动发现并添加打印机。");
-            sb.Append("<a href=\"clienttools/ipp-printer-install-helper.exe\" style=\"margin-left:10px;padding:6px 12px;background:#007bff;color:#fff;border-radius:4px;text-decoration:none;font-weight:500;\">下载客户端辅助工具</a>");
+            sb.Append("<p class=\"tip\">提示：Windows 自带的 IPP 客户端对第三方 IPP 服务支持有限，建议使用「HTTP 地址 + 已装驱动」的方式；也可直接用上表的「驱动包」一键安装。</p>");
+            sb.Append("</div>");
+
+            // Linux
+            sb.Append("<div class=\"tab-pane\" id=\"guide-linux\">");
+            sb.Append("<p class=\"step-title\">方式一：图形界面（推荐）</p>");
+            sb.Append("<ol>");
+            sb.Append("<li>打开「系统设置 → 打印机」，点击「添加」。</li>");
+            sb.Append("<li>在自动查找列表中选择本机广播出的打印机（依赖 mDNS 自动发现）。</li>");
+            sb.Append("<li>驱动选择「IPP Everywhere」或无驱动选项，不要选 PostScript / PCL 通用驱动。</li>");
+            sb.Append("<li>添加完成后打印测试页。</li>");
+            sb.Append("</ol>");
+            sb.Append("<p class=\"step-title\">方式二：命令行</p>");
+            sb.AppendFormat("<pre>sudo lpadmin -p 队列名称 -E -v {0} -m everywhere\nlp -d 队列名称 /usr/share/cups/data/testprint</pre>", guideIpp);
+            sb.Append("<p class=\"tip\">若图形界面只能「提供 PPD 文件」，可下载上表中的 PPD 再安装（服务端按 PDF 渲染，兼容性最好）。</p>");
+            sb.Append("</div>");
+
+            // macOS
+            sb.Append("<div class=\"tab-pane\" id=\"guide-macos\">");
+            sb.Append("<p class=\"step-title\">方式一：图形界面（推荐）</p>");
+            sb.Append("<ol>");
+            sb.Append("<li>打开「系统设置 → 打印机与扫描仪」，点击「+」。</li>");
+            sb.Append("<li>在「默认（Bonjour）」标签页中选择发现的打印机。</li>");
+            sb.Append("<li>「使用」选择「IPP Everywhere」（可能显示为「厂家 型号」），不要选通用 PostScript 驱动。</li>");
+            sb.Append("<li>添加完成后打印测试页。</li>");
+            sb.Append("</ol>");
+            sb.Append("<p class=\"step-title\">方式二：命令行</p>");
+            sb.AppendFormat("<pre>lpadmin -p 队列名称 -E -v {0} -m everywhere</pre>", guideIpp);
+            sb.Append("</div>");
+
+            sb.Append("<p class=\"tip\" style=\"margin-top:14px;\">若客户端无法自动发现：请确认与服务器在同一网段，并放行 UDP 5353（mDNS）与 TCP 631（IPP）。</p>");
+            sb.Append("</div>");
+
+            sb.Append("<script>function switchGuideTab(id, el){document.querySelectorAll('.tab-pane').forEach(function(p){p.classList.remove('active');});document.querySelectorAll('.tab').forEach(function(t){t.classList.remove('active');});var pane=document.getElementById('guide-'+id);if(pane){pane.classList.add('active');}if(el){el.classList.add('active');}}</script>");
+
+
+            // 常见问题（面向普通用户，减少重复询问）
+            sb.Append("<div class=\"section\">");
+            sb.Append("<h2>常见问题</h2>");
+            sb.Append("<div class=\"faq\">");
+            sb.Append("<p class=\"faq-q\">Q：提交打印后没有出纸，客户端一直显示「正在打印」？</p>");
+            sb.Append("<p class=\"faq-a\">先看上方「已共享的打印机」中该队列的状态：显示「异常」表示打印机缺纸、卡纸、脱机或门未关好，处理后再试；显示「空闲」但队列「排队」数不为 0，说明前面还有其他人的任务在等待。</p>");
+            sb.Append("<p class=\"faq-q\">Q：作业完成后为什么很快就从列表里消失了？</p>");
+            sb.Append("<p class=\"faq-a\">这是正常行为。作业完成后会保留约 2 分钟供客户端确认最终状态，随后自动清理，避免列表长期堆积。</p>");
+            sb.Append("<p class=\"faq-q\">Q：Linux / 麒麟 / UOS 上自动发现找不到这台打印机？</p>");
+            sb.Append("<p class=\"faq-a\">确认客户端与服务器在同一网段，并且防火墙放行 UDP 5353（mDNS）与 TCP 631（IPP）；也可以在添加打印机时直接填入上方表格中的 IPP 地址。</p>");
+            sb.Append("<p class=\"faq-q\">Q：Windows 客户端添加后打印没反应？</p>");
+            sb.Append("<p class=\"faq-a\">Windows 需要安装与主机端一致的打印机驱动。可直接点击上表中的「驱动包」按钮下载并运行其中的 install.cmd（需以管理员身份运行），它会同时完成驱动安装与打印机创建。</p>");
+            sb.Append("<p class=\"faq-q\">Q：同时有多个人打印会冲突吗？</p>");
+            sb.Append("<p class=\"faq-a\">不会。同一台打印机的作业会按提交顺序串行排队，「排队」列显示当前等待数量，`0` 表示没有等待。</p>");
             sb.Append("</div>");
             sb.Append("</div>");
 
@@ -2644,60 +2788,6 @@ namespace IppServer.Host
             sb.Append("</body></html>");
             return sb.ToString();
         }
-
-        private byte[] LoadClientToolBinary()
-        {
-            if (_clientToolBinary != null && _clientToolBinary.Length > 0)
-            {
-                return _clientToolBinary;
-            }
-
-            lock (_clientToolLock)
-            {
-                if (_clientToolBinary != null && _clientToolBinary.Length > 0)
-                {
-                    return _clientToolBinary;
-                }
-
-                try
-                {
-                    var assembly = Assembly.GetExecutingAssembly();
-                    // 资源命名可能包含命名空间路径，尝试根据后缀匹配
-                    var resourceName = assembly.GetManifestResourceNames()
-                        .FirstOrDefault(n => n.EndsWith("ClientTools.IppPrinterInstallHelper.exe", StringComparison.OrdinalIgnoreCase));
-
-                    if (resourceName == null)
-                    {
-                        Log("未找到嵌入的客户端辅助工具资源（ClientTools.IppPrinterInstallHelper.exe）。");
-                        return null;
-                    }
-
-                    using (var stream = assembly.GetManifestResourceStream(resourceName))
-                    {
-                        if (stream == null)
-                        {
-                            Log($"无法读取客户端辅助工具资源：{resourceName}");
-                            return null;
-                        }
-
-                        using (var ms = new MemoryStream())
-                        {
-                            stream.CopyTo(ms);
-                            _clientToolBinary = ms.ToArray();
-                        }
-                    }
-
-                    Log("客户端辅助工具资源已加载，可通过 WebUI 下载。");
-                    return _clientToolBinary;
-                }
-                catch (Exception ex)
-                {
-                    Log($"加载客户端辅助工具资源失败：{ex.Message}");
-                    return null;
-                }
-            }
-        }
-
         private static async Task WriteIppResponseAsync(HttpListenerResponse response, int requestId, ushort version, ushort statusCode)
         {
             var payload = statusCode == 0x0000
@@ -4031,4 +4121,3 @@ namespace IppServer.Host
         }
     }
 }
-

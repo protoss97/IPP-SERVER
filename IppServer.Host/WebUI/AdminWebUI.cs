@@ -3195,6 +3195,18 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
             }
         }
 
+        /// <summary>输出 ZIP 下载响应</summary>
+        private static async Task WriteZipResponseAsync(HttpListenerResponse response, string zipPath, string fileName)
+        {
+            var bytes = File.ReadAllBytes(zipPath);
+            response.StatusCode = 200;
+            response.ContentType = "application/zip";
+            response.AddHeader("Content-Disposition", $"attachment; filename=\"{fileName}\"");
+            response.ContentLength64 = bytes.Length;
+            await response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+            response.OutputStream.Close();
+        }
+
         /// <summary>驱动包导出能力状态（供前端决定按钮是否可用）</summary>
         private async Task HandleDriverStatusAsync(HttpListenerResponse response)
         {
@@ -3254,6 +3266,15 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                     "IppServer", "driver-packages");
                 Directory.CreateDirectory(workRoot);
 
+                // 1 小时内已导出过则直接复用（避免每次点击都调用 pnputil，导出需数秒）
+                var cachedZip = Path.Combine(workRoot, queueName + "-driver.zip");
+                if (File.Exists(cachedZip) && (DateTime.Now - File.GetLastWriteTime(cachedZip)).TotalHours < 1)
+                {
+                    Log($"复用已缓存的驱动包：{cachedZip}");
+                    await WriteZipResponseAsync(response, cachedZip, queueName + "-driver.zip").ConfigureAwait(false);
+                    return;
+                }
+
                 Log($"开始导出驱动包：队列 '{queueName}' → 打印机 '{printerName}'");
                 var result = await System.Threading.Tasks.Task.Run(
                     () => Printing.DriverPackageExporter.Export(printerName, queueUri, workRoot, queueName)).ConfigureAwait(false);
@@ -3267,14 +3288,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 }
 
                 Log("驱动包已生成：" + result.ZipPath);
-
-                var bytes = File.ReadAllBytes(result.ZipPath);
-                response.StatusCode = 200;
-                response.ContentType = "application/zip";
-                response.AddHeader("Content-Disposition", $"attachment; filename=\"{result.FileName}\"");
-                response.ContentLength64 = bytes.Length;
-                await response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
-                response.OutputStream.Close();
+                await WriteZipResponseAsync(response, result.ZipPath, result.FileName).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -3400,19 +3414,13 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 return;
             }
             
-            // PPD 下载：客户端安装时需要，不含敏感信息，故不要求登录
+            // PPD / 驱动包下载：客户端安装需要，不含敏感信息，故不要求登录
             if (path.StartsWith("api/ppd/"))
             {
                 await HandlePpdDownloadAsync(response, path.Substring("api/ppd/".Length)).ConfigureAwait(false);
                 return;
             }
 
-            // 其他API需要认证检查
-            if (!CheckAuthentication(request, response))
-            {
-                return; // CheckAuthentication已经发送了响应
-            }
-            
             if (path == "api/driver/status")
             {
                 await HandleDriverStatusAsync(response).ConfigureAwait(false);
@@ -3424,6 +3432,13 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 await HandleDriverExportAsync(response, path.Substring("api/driver/".Length)).ConfigureAwait(false);
                 return;
             }
+
+            // 其他API需要认证检查
+            if (!CheckAuthentication(request, response))
+            {
+                return; // CheckAuthentication已经发送了响应
+            }
+
 
             if (path == "api/jobs" || path.StartsWith("api/jobs/"))
             {
