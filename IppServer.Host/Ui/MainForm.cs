@@ -1040,10 +1040,13 @@ namespace IppServer.Host.Ui
                 {
                     if (File.Exists(candidate))
                     {
-                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(candidate)
+                        // 内置窗口渲染显示（不弹记事本、不跳浏览器）
+                        var markdown = File.ReadAllText(candidate);
+                        using (var viewer = new MarkdownViewerForm("IPP Server 使用说明", markdown, candidate))
                         {
-                            UseShellExecute = true
-                        });
+                            viewer.ShowDialog(this);
+                        }
+
                         return;
                     }
                 }
