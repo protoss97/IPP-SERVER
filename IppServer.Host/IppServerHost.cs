@@ -1022,8 +1022,13 @@ namespace IppServer.Host
 
                 // Web管理API（支持任意HTTP方法）
                 // 动态识别API路径：/{prefix}/api/... 或 /api/...
-                if (path.StartsWith("api/", StringComparison.OrdinalIgnoreCase) ||
-                    System.Text.RegularExpressions.Regex.IsMatch(path, @"^[^/]+/api/", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                // 注意：/api/upload/ 是网页上传打印入口，不需要登录，交给下面的处理器
+                var isUploadApi = System.Text.RegularExpressions.Regex.IsMatch(path,
+                    @"^(?:[^/]+/)?api/upload(?:/|$)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+                if (!isUploadApi &&
+                    (path.StartsWith("api/", StringComparison.OrdinalIgnoreCase) ||
+                     System.Text.RegularExpressions.Regex.IsMatch(path, @"^[^/]+/api/", System.Text.RegularExpressions.RegexOptions.IgnoreCase)))
                 {
                     await _adminWebUI.HandleApiRequestAsync(request, response, token).ConfigureAwait(false);
                     return;
@@ -1118,6 +1123,15 @@ namespace IppServer.Host
                     return;
                 }
 
+                // 网页上传打印（手机 / H5 场景）：POST {prefix}api/upload/{queue}
+                var uploadPath = path.TrimStart('/').ToLowerInvariant();
+                var uploadMatch = System.Text.RegularExpressions.Regex.Match(uploadPath, @"^(?:[^/]+/)?api/upload/([^/]+)/?$");
+                if (uploadMatch.Success && string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    var uploadQueue = Uri.UnescapeDataString(uploadMatch.Groups[1].Value);
+                    await HandleWebUploadAsync(request, response, uploadQueue, clientIp).ConfigureAwait(false);
+                    return;
+                }
                 if (!string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
                 {
                     await WritePlainResponse(response, HttpStatusCode.MethodNotAllowed, "仅支持 POST 请求。").ConfigureAwait(false);
@@ -2229,6 +2243,416 @@ namespace IppServer.Host
             await response.OutputStream.WriteAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
         }
 
+        private const long MaxWebUploadBytes = 50L * 1024 * 1024; // 网页上传单文件上限
+
+        private enum WebUploadKind
+        {
+            Unsupported = 0,
+            Pdf = 1,
+            Pwg = 2,
+            Urf = 3,
+            Image = 4,
+            Text = 5
+        }
+
+        /// <summary>
+        /// 网页上传打印（手机/平板浏览器直接上传文件打印）。
+        /// 支持 PDF、PWG Raster、Apple URF、图片（JPG/PNG/BMP/GIF/TIFF）与纯文本；
+        /// 图片与文本会先转成位图，再走与 PWG 相同的打印通道。
+        /// </summary>
+        private async Task HandleWebUploadAsync(HttpListenerRequest request, HttpListenerResponse response, string queueName, string clientIp)
+        {
+            try
+            {
+                if (!IsIppServiceEnabled)
+                {
+                    await WriteJsonResultAsync(response, HttpStatusCode.ServiceUnavailable, false, "IPP 服务已停止，暂时无法打印。", 0).ConfigureAwait(false);
+                    return;
+                }
+
+                ServerConfig cfg;
+                lock (_configLock)
+                {
+                    cfg = _config;
+                }
+
+                if (string.IsNullOrEmpty(queueName) || !cfg.QueueToPrinter.TryGetValue(queueName, out var printerName))
+                {
+                    var match = cfg.QueueToPrinter.FirstOrDefault(kv => string.Equals(kv.Key, queueName, StringComparison.OrdinalIgnoreCase));
+                    if (match.Key == null)
+                    {
+                        await WriteJsonResultAsync(response, HttpStatusCode.NotFound, false, $"未知的打印队列：{queueName}", 0).ConfigureAwait(false);
+                        return;
+                    }
+
+                    queueName = match.Key;
+                    printerName = match.Value;
+                }
+
+                var fileName = request.Headers["X-File-Name"] ?? string.Empty;
+                try
+                {
+                    fileName = Uri.UnescapeDataString(fileName);
+                }
+                catch
+                {
+                    // 忽略解码失败
+                }
+
+                fileName = Path.GetFileName(fileName ?? string.Empty);
+                if (string.IsNullOrWhiteSpace(fileName))
+                {
+                    fileName = "网页上传-" + DateTime.Now.ToString("HHmmss");
+                }
+
+                byte[] data;
+                try
+                {
+                    data = await ReadBodyLimitedAsync(request.InputStream, MaxWebUploadBytes).ConfigureAwait(false);
+                }
+                catch (InvalidOperationException)
+                {
+                    await WriteJsonResultAsync(response, (HttpStatusCode)413, false,
+                        $"文件过大，单次上传上限 {FormatFileSize(MaxWebUploadBytes)}", 0).ConfigureAwait(false);
+                    return;
+                }
+
+                if (data == null || data.Length == 0)
+                {
+                    await WriteJsonResultAsync(response, HttpStatusCode.BadRequest, false, "文件内容为空", 0).ConfigureAwait(false);
+                    return;
+                }
+
+                var kind = ClassifyUpload(data, fileName, out var rejectReason);
+                if (kind == WebUploadKind.Unsupported)
+                {
+                    await WriteJsonResultAsync(response, HttpStatusCode.BadRequest, false, rejectReason, 0).ConfigureAwait(false);
+                    return;
+                }
+
+                var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                var job = new CompletedJob
+                {
+                    JobId = Interlocked.Increment(ref _nextJobId),
+                    JobState = 3,
+                    JobName = fileName,
+                    PrinterName = printerName,
+                    QueueName = queueName,
+                    UserName = "网页上传",
+                    ClientIp = clientIp,
+                    DocumentFormat = kind.ToString(),
+                    DocumentSizeBytes = data.Length,
+                    CreatedTime = DateTime.Now,
+                    CanReplay = true
+                };
+
+                lock (jobList)
+                {
+                    jobList.Add(job);
+                }
+
+                Log($"[{clientIp}] 收到网页上传：job-id={job.JobId}，文件 '{fileName}'（{FormatFileSize(data.Length)}，类型 {kind}）→ 队列 '{queueName}'");
+
+                var capturedJob = job;
+                var capturedData = data;
+                var capturedKind = kind;
+                var capturedPrinter = printerName;
+                var capturedName = fileName;
+                var capturedQueue = queueName;
+                _ = Task.Run(() => PrintWebUploadAsync(capturedJob, capturedData, capturedKind, capturedPrinter, capturedName, capturedQueue, clientIp));
+
+                await WriteJsonResultAsync(response, HttpStatusCode.OK, true,
+                    $"已提交打印：{fileName}（{FormatFileSize(data.Length)}），作业号 {job.JobId}", job.JobId).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"[{clientIp}] 网页上传处理失败：{ex.Message}");
+                try
+                {
+                    await WriteJsonResultAsync(response, HttpStatusCode.InternalServerError, false, ex.Message, 0).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 响应已发出
+                }
+            }
+        }
+
+        /// <summary>后台执行网页上传的打印任务（与 IPP 作业共用打印机队列锁）</summary>
+        private async Task PrintWebUploadAsync(CompletedJob job, byte[] data, WebUploadKind kind, string printerName, string docName, string queueName, string clientIp)
+        {
+            var queueLock = GetPrinterLock(printerName);
+            var acquired = false;
+
+            try
+            {
+                acquired = await queueLock.WaitAsync(QueueWaitTimeout).ConfigureAwait(false);
+                if (!acquired)
+                {
+                    throw new TimeoutException($"打印机 '{printerName}' 队列繁忙（等待超过 {QueueWaitTimeout.TotalSeconds:F0} 秒）");
+                }
+
+                job.JobState = 5;
+
+                int pages;
+                switch (kind)
+                {
+                    case WebUploadKind.Pdf:
+                        pages = Printing.PdfRenderer.PrintPdf(data, printerName, docName, 300);
+                        break;
+                    case WebUploadKind.Urf:
+                        pages = Printing.UrfRasterRenderer.PrintUrf(data, printerName, docName);
+                        break;
+                    case WebUploadKind.Pwg:
+                        pages = Printing.PwgRasterRenderer.PrintPwg(data, printerName, docName);
+                        break;
+                    case WebUploadKind.Image:
+                        pages = Printing.PwgRasterRenderer.PrintBitmaps(LoadImagePages(data), printerName, docName);
+                        break;
+                    case WebUploadKind.Text:
+                        pages = Printing.PwgRasterRenderer.PrintBitmaps(RenderTextPages(DecodeText(data)), printerName, docName);
+                        break;
+                    default:
+                        throw new NotSupportedException("不支持的文件类型");
+                }
+
+                job.PageCount = pages;
+                job.JobState = 9;
+                job.CompletedTime = DateTime.Now;
+                Log($"[{clientIp}] 网页上传打印完成：job-id={job.JobId}，{docName}，{pages} 页 → 已提交打印机");
+            }
+            catch (Exception ex)
+            {
+                job.JobState = 8;
+                job.CompletedTime = DateTime.Now;
+                job.ErrorMessage = ex.Message;
+                Log($"[{clientIp}] 网页上传打印失败：job-id={job.JobId}，{ex.Message}");
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    try { queueLock.Release(); } catch { }
+                }
+            }
+        }
+
+        /// <summary>按内容特征 + 扩展名判断上传文件类型</summary>
+        private WebUploadKind ClassifyUpload(byte[] data, string fileName, out string rejectReason)
+        {
+            rejectReason = null;
+            var extension = (Path.GetExtension(fileName) ?? string.Empty).ToLowerInvariant();
+
+            if (IsPdfPayload(data))
+            {
+                return WebUploadKind.Pdf;
+            }
+
+            if (Printing.UrfRasterRenderer.IsUrf(data))
+            {
+                return WebUploadKind.Urf;
+            }
+
+            if (IsPwgRasterPayload(data))
+            {
+                return WebUploadKind.Pwg;
+            }
+
+            switch (extension)
+            {
+                case ".pdf":
+                    return WebUploadKind.Pdf;
+                case ".urf":
+                    return WebUploadKind.Urf;
+                case ".pwg":
+                case ".prn":
+                    return WebUploadKind.Pwg;
+                case ".jpg":
+                case ".jpeg":
+                case ".png":
+                case ".bmp":
+                case ".gif":
+                case ".tif":
+                case ".tiff":
+                    return WebUploadKind.Image;
+                case ".txt":
+                case ".log":
+                case ".csv":
+                case ".md":
+                case ".json":
+                case ".xml":
+                case ".ini":
+                case ".yml":
+                case ".yaml":
+                case ".cs":
+                case ".java":
+                case ".py":
+                case ".js":
+                case ".html":
+                case ".css":
+                    return WebUploadKind.Text;
+            }
+
+            // 无扩展名时尝试按图片解码
+            if (string.IsNullOrEmpty(extension))
+            {
+                try
+                {
+                    using (var ms = new MemoryStream(data))
+                    using (var image = System.Drawing.Image.FromStream(ms))
+                    {
+                        return WebUploadKind.Image;
+                    }
+                }
+                catch
+                {
+                    // 不是图片
+                }
+            }
+
+            rejectReason = "不支持的文件类型。支持：PDF、图片（JPG/PNG/BMP/GIF/TIFF）、PWG Raster、Apple URF、纯文本；Office 文档请先另存为 PDF。";
+            return WebUploadKind.Unsupported;
+        }
+
+        /// <summary>把图片字节解码成位图（支持多页 TIFF）</summary>
+        private static List<System.Drawing.Bitmap> LoadImagePages(byte[] data)
+        {
+            using (var ms = new MemoryStream(data))
+            using (var image = System.Drawing.Image.FromStream(ms))
+            {
+                var pages = new List<System.Drawing.Bitmap>();
+                var frameCount = image.GetFrameCount(System.Drawing.Imaging.FrameDimension.Page);
+
+                if (frameCount <= 1)
+                {
+                    pages.Add(new System.Drawing.Bitmap(image));
+                }
+                else
+                {
+                    for (var i = 0; i < frameCount; i++)
+                    {
+                        image.SelectActiveFrame(System.Drawing.Imaging.FrameDimension.Page, i);
+                        pages.Add(new System.Drawing.Bitmap(image));
+                    }
+                }
+
+                return pages;
+            }
+        }
+
+        /// <summary>把纯文本排版成 A4 位图页面（无需 PDF 生成库）</summary>
+        private static List<System.Drawing.Bitmap> RenderTextPages(string text)
+        {
+            const int pageWidth = 826;    // A4 @ 96dpi
+            const int pageHeight = 1169;
+            const int margin = 60;
+            const int lineHeight = 22;
+            var linesPerPage = (pageHeight - margin * 2) / lineHeight;
+
+            var lines = (text ?? string.Empty).Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            if (lines.Length == 0)
+            {
+                lines = new[] { string.Empty };
+            }
+
+            var pages = new List<System.Drawing.Bitmap>();
+            using (var font = new System.Drawing.Font("Microsoft YaHei", 11F, System.Drawing.FontStyle.Regular, System.Drawing.GraphicsUnit.Pixel))
+            {
+                for (var offset = 0; offset < lines.Length; offset += linesPerPage)
+                {
+                    var page = new System.Drawing.Bitmap(pageWidth, pageHeight);
+                    using (var graphics = System.Drawing.Graphics.FromImage(page))
+                    {
+                        graphics.Clear(System.Drawing.Color.White);
+                        graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+                        var y = (float)margin;
+                        for (var i = offset; i < Math.Min(lines.Length, offset + linesPerPage); i++)
+                        {
+                            var line = lines[i].Replace("\t", "    ");
+                            graphics.DrawString(line, font, System.Drawing.Brushes.Black,
+                                new System.Drawing.RectangleF(margin, y, pageWidth - margin * 2, lineHeight));
+                            y += lineHeight;
+                        }
+                    }
+
+                    pages.Add(page);
+                }
+            }
+
+            return pages;
+        }
+
+        /// <summary>按 BOM / UTF-8 严格模式解码文本，失败则退回系统 ANSI</summary>
+        private static string DecodeText(byte[] data)
+        {
+            if (data.Length >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
+            {
+                return Encoding.UTF8.GetString(data, 3, data.Length - 3);
+            }
+
+            if (data.Length >= 2 && data[0] == 0xFF && data[1] == 0xFE)
+            {
+                return Encoding.Unicode.GetString(data, 2, data.Length - 2);
+            }
+
+            try
+            {
+                return new UTF8Encoding(false, true).GetString(data);
+            }
+            catch
+            {
+                return Encoding.Default.GetString(data);
+            }
+        }
+
+        /// <summary>读取请求体，超过上限立即抛异常（避免把大文件读进内存）</summary>
+        private static async Task<byte[]> ReadBodyLimitedAsync(Stream input, long maxBytes)
+        {
+            using (var buffer = new MemoryStream())
+            {
+                var chunk = new byte[81920];
+                int read;
+                while ((read = await input.ReadAsync(chunk, 0, chunk.Length).ConfigureAwait(false)) > 0)
+                {
+                    if (buffer.Length + read > maxBytes)
+                    {
+                        throw new InvalidOperationException("请求体超过上限");
+                    }
+
+                    buffer.Write(chunk, 0, read);
+                }
+
+                return buffer.ToArray();
+            }
+        }
+
+        /// <summary>统一的 JSON 结果响应</summary>
+        private static async Task WriteJsonResultAsync(HttpListenerResponse response, HttpStatusCode status, bool success, string message, int jobId)
+        {
+            var payload = new Dictionary<string, object>
+            {
+                ["success"] = success,
+                ["message"] = message ?? string.Empty,
+                ["jobId"] = jobId
+            };
+
+            byte[] bytes;
+            // UseSimpleDictionaryFormat=true 才会输出 {"success":true,...} 而不是键值数组
+            var serializer = new DataContractJsonSerializer(typeof(Dictionary<string, object>),
+                new DataContractJsonSerializerSettings { UseSimpleDictionaryFormat = true });
+            using (var ms = new MemoryStream())
+            {
+                serializer.WriteObject(ms, payload);
+                bytes = ms.ToArray();
+            }
+
+            response.StatusCode = (int)status;
+            response.ContentType = "application/json; charset=utf-8";
+            response.ContentLength64 = bytes.Length;
+            await response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+            response.OutputStream.Close();
+        }
         private async Task HandleWebTestPrintAsync(HttpListenerRequest request, HttpListenerResponse response, string printerName, string queueName, CancellationToken token)
         {
             try
@@ -2480,6 +2904,42 @@ namespace IppServer.Host
             sb.Append(".faq-q{font-weight:600;color:#495057;margin:14px 0 6px 0;font-size:14px;}");
             sb.Append(".faq-q:first-child{margin-top:0;}");
             sb.Append(".faq-a{color:#666;font-size:14px;line-height:1.75;margin:0;}");
+            sb.Append(".btn-upload{background:#007bff;}");
+            sb.Append(".btn-upload:hover{background:#0069d9;box-shadow:0 4px 8px rgba(0,123,255,0.4);}");
+            sb.Append(".btn-cancel{background:#6c757d;}");
+            sb.Append(".btn-cancel:hover{background:#5a6268;}");
+            sb.Append(".modal{display:none;position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:1000;align-items:center;justify-content:center;padding:16px;}");
+            sb.Append(".modal.show{display:flex;}");
+            sb.Append(".modal-box{background:#fff;border-radius:12px;padding:22px;max-width:460px;width:100%;box-shadow:0 20px 60px rgba(0,0,0,0.3);}");
+            sb.Append(".modal-box h3{margin-bottom:6px;font-size:18px;color:#333;}");
+            sb.Append(".modal-sub{color:#6c757d;font-size:13px;margin-bottom:14px;}");
+            sb.Append(".modal-box input[type=file]{width:100%;padding:10px;border:1px dashed #cbd5e1;border-radius:8px;font-size:13px;margin-bottom:8px;background:#f8fafc;}");
+            sb.Append(".modal-hint{color:#888;font-size:12px;line-height:1.6;margin-bottom:10px;}");
+            sb.Append(".modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:10px;}");
+            sb.Append("@media (max-width:820px){");
+            sb.Append("body{padding:10px;}");
+            sb.Append(".container{border-radius:10px;}");
+            sb.Append(".header{padding:18px 16px;}");
+            sb.Append(".header h1{font-size:20px;margin-bottom:6px;}");
+            sb.Append(".admin-link{position:static;display:inline-block;margin-top:10px;padding:8px 14px;font-size:13px;}");
+            sb.Append(".content{padding:14px;}");
+            sb.Append(".section{padding:14px;margin-bottom:18px;}");
+            sb.Append(".section h2{font-size:17px;}");
+            sb.Append("table thead{display:none;}");
+            sb.Append("table,tbody,tr,td{display:block;width:100%;}");
+            sb.Append("table{box-shadow:none;background:transparent;}");
+            sb.Append("tr{background:#fff;border:1px solid #e9ecef;border-radius:10px;margin-bottom:12px;padding:12px;}");
+            sb.Append("td{border:none;padding:5px 0;font-size:14px;}");
+            sb.Append("td::before{content:attr(data-label);display:block;color:#94a3b8;font-size:12px;margin-bottom:2px;}");
+            sb.Append(".btn-group{flex-wrap:wrap;gap:8px;}");
+            sb.Append(".btn{font-size:13px;padding:9px 14px;}");
+            sb.Append(".tabs{gap:4px;}");
+            sb.Append(".tab{padding:8px 12px;font-size:13px;}");
+            sb.Append(".tab-pane{padding:12px;}");
+            sb.Append(".tab-pane pre{font-size:12px;}");
+            sb.Append(".faq-q,.faq-a{font-size:13px;}");
+            sb.Append("table.info-table .info-label{display:none;}");
+            sb.Append("}");
             sb.Append("footer{text-align:center;padding:20px;color:#6c757d;border-top:1px solid #e9ecef;margin-top:30px;}");
             sb.Append("@media (max-width:768px){.header{padding:20px;}.header h1{font-size:24px;}.admin-link{position:static;display:inline-block;margin-top:10px;}.content{padding:20px;}.address-list{flex-direction:column;}table{font-size:12px;}th,td{padding:8px;}}</style>");
             sb.Append("<script>function testPrint(queueName,printerName){var btn=event.target;var originalText=btn.textContent;btn.disabled=true;btn.textContent='测试中...';var msgDiv=document.getElementById('test-msg-'+queueName);if(msgDiv){msgDiv.style.display='none';}var url='/printers/'+encodeURIComponent(queueName)+'?test=1&format=json';fetch(url,{method:'GET',headers:{'Accept':'application/json'}}).then(function(response){return response.json();}).then(function(data){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg '+(data.success?'success':'error');msgDiv.textContent=data.message;msgDiv.style.display='block';}if(data.success){setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},5000);}}).catch(function(error){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='测试打印失败：'+error.message;msgDiv.style.display='block';}});}function copyUri(uri,queueName){var btn=event.target;var originalText=btn.textContent;btn.disabled=true;btn.textContent='复制中...';var msgDiv=document.getElementById('test-msg-'+queueName);if(msgDiv){msgDiv.style.display='none';}if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(uri).then(function(){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg success';msgDiv.textContent='地址已复制到剪贴板';msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}).catch(function(err){fallbackCopy(uri,btn,originalText,msgDiv);});}else{fallbackCopy(uri,btn,originalText,msgDiv);}}function fallbackCopy(text,btn,originalText,msgDiv){var textArea=document.createElement('textarea');textArea.value=text;textArea.style.position='fixed';textArea.style.left='-999999px';textArea.style.top='-999999px';document.body.appendChild(textArea);textArea.focus();textArea.select();try{var successful=document.execCommand('copy');btn.disabled=false;btn.textContent=originalText;if(successful){if(msgDiv){msgDiv.className='test-msg success';msgDiv.textContent='地址已复制到剪贴板';msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}else{if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='复制失败，请手动复制地址';msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}}catch(err){btn.disabled=false;btn.textContent=originalText;if(msgDiv){msgDiv.className='test-msg error';msgDiv.textContent='复制失败：'+err.message;msgDiv.style.display='block';setTimeout(function(){if(msgDiv){msgDiv.style.display='none';}},3000);}}document.body.removeChild(textArea);}</script>");
@@ -2528,12 +2988,12 @@ namespace IppServer.Host
 
             sb.Append("<div class=\"section\">");
             sb.Append("<h2>服务器信息</h2>");
-            sb.Append("<table><tbody>");
-            sb.AppendFormat("<tr><td style=\"width:150px;\">服务版本</td><td>IPP Server v{0}</td></tr>", WebUtility.HtmlEncode(versionText));
-            sb.AppendFormat("<tr><td>主机名</td><td>{0}（{0}.local）</td></tr>", WebUtility.HtmlEncode(Environment.MachineName));
-            sb.AppendFormat("<tr><td>运行时长</td><td>{0}</td></tr>", WebUtility.HtmlEncode(uptimeText));
-            sb.AppendFormat("<tr><td>监听端口</td><td>{0}</td></tr>", port);
-            sb.AppendFormat("<tr><td>服务状态</td><td>{0}</td></tr>", ippRunning ? "运行中" : "已停止");
+            sb.Append("<table class=\"info-table\"><tbody>");
+            sb.AppendFormat("<tr><td class=\"info-label\">服务版本</td><td data-label=\"服务版本\">IPP Server v{0}</td></tr>", WebUtility.HtmlEncode(versionText));
+            sb.AppendFormat("<tr><td class=\"info-label\">主机名</td><td data-label=\"主机名\">{0}（{0}.local）</td></tr>", WebUtility.HtmlEncode(Environment.MachineName));
+            sb.AppendFormat("<tr><td class=\"info-label\">运行时长</td><td data-label=\"运行时长\">{0}</td></tr>", WebUtility.HtmlEncode(uptimeText));
+            sb.AppendFormat("<tr><td class=\"info-label\">监听端口</td><td data-label=\"监听端口\">{0}</td></tr>", port);
+            sb.AppendFormat("<tr><td class=\"info-label\">服务状态</td><td data-label=\"服务状态\">{0}</td></tr>", ippRunning ? "运行中" : "已停止");
             sb.Append("</tbody></table>");
             sb.Append("</div>");
 
@@ -2652,6 +3112,7 @@ namespace IppServer.Host
 
                         var actions = "<div class=\"btn-group\" style=\"flex-wrap:wrap;\">"
                             + $"<button class=\"btn btn-sm\" onclick=\"testPrint('{safeQueue}','{safePrinter}')\">测试打印</button>"
+                            + $"<button class=\"btn btn-upload btn-sm\" onclick=\"openUpload('{safeQueue}','{safePrinter}')\">上传打印</button>"
                             + $"<button class=\"btn btn-copy btn-sm\" onclick=\"copyUri('{safeSample}','{safeQueue}')\">复制地址</button>"
                             + $"<a class=\"btn btn-sm btn-ppd\" href=\"{WebUtility.HtmlEncode(ppdUrl)}\" title=\"下载 PPD（Linux / macOS 图形界面按 PPD 安装）\">下载 PPD</a>"
                             + driverButton
@@ -2659,7 +3120,7 @@ namespace IppServer.Host
                             + messageDiv;
 
                         sb.AppendFormat(
-                            "<tr><td><code>{0}</code></td><td>{1}</td><td><span class=\"status-badge {2}\">{3}</span></td><td>{4}</td><td><code>{5}</code></td><td>{6}</td></tr>",
+                            "<tr><td data-label=\"队列路径\"><code>{0}</code></td><td data-label=\"打印机\">{1}</td><td data-label=\"状态\"><span class=\"status-badge {2}\">{3}</span></td><td data-label=\"排队作业\">{4}</td><td data-label=\"客户端 URI\"><code>{5}</code></td><td data-label=\"操作\">{6}</td></tr>",
                             queue, printer, stateClass, stateText, pendingCount, uriDisplay, actions);
 
                         rowIndex++;
@@ -2781,6 +3242,26 @@ namespace IppServer.Host
             sb.Append("</div>");
             sb.Append("</div>");
 
+            // 上传打印模态框
+            sb.Append("<div class=\"modal\" id=\"uploadModal\">");
+            sb.Append("<div class=\"modal-box\">");
+            sb.Append("<h3>上传并打印</h3>");
+            sb.Append("<p class=\"modal-sub\" id=\"uploadTarget\"></p>");
+            sb.Append("<input type=\"file\" id=\"uploadFile\" accept=\".pdf,.pwg,.urf,.prn,.txt,.md,.csv,.log,.png,.jpg,.jpeg,.bmp,.gif,.tif,.tiff\">");
+            sb.Append("<div class=\"modal-hint\">支持 PDF、图片（JPG/PNG/BMP/GIF/TIFF）、PWG Raster、Apple URF、纯文本。Office 文档请先另存为 PDF。单文件上限 50 MB。</div>");
+            sb.Append("<div id=\"uploadResult\" class=\"test-msg\"></div>");
+            sb.Append("<div class=\"modal-actions\">");
+            sb.Append("<button class=\"btn btn-cancel\" onclick=\"closeUpload()\">取消</button>");
+            sb.Append("<button class=\"btn\" id=\"uploadSubmit\" onclick=\"submitUpload()\">开始上传</button>");
+            sb.Append("</div></div></div>");
+
+            sb.Append("<script>");
+            sb.Append("var uploadQueue='',uploadPrinter='';");
+            sb.Append("function openUpload(q,p){uploadQueue=q;uploadPrinter=p;document.getElementById('uploadTarget').textContent='目标：'+p+'（队列 '+q+'）';var r=document.getElementById('uploadResult');r.style.display='none';r.textContent='';document.getElementById('uploadFile').value='';document.getElementById('uploadModal').classList.add('show');}");
+            sb.Append("function closeUpload(){document.getElementById('uploadModal').classList.remove('show');}");
+            sb.Append("function submitUpload(){var input=document.getElementById('uploadFile');if(!input.files||!input.files.length){alert('请先选择要打印的文件');return;}var file=input.files[0];var btn=document.getElementById('uploadSubmit');var res=document.getElementById('uploadResult');btn.disabled=true;btn.textContent='上传中…';res.className='test-msg';res.style.display='none';fetch('api/upload/'+encodeURIComponent(uploadQueue),{method:'POST',headers:{'Content-Type':file.type||'application/octet-stream','X-File-Name':encodeURIComponent(file.name)},body:file}).then(function(r){return r.json();}).then(function(d){btn.disabled=false;btn.textContent='开始上传';res.className='test-msg '+(d.success?'success':'error');res.textContent=d.message||(d.success?'已提交打印':'上传失败');res.style.display='block';if(d.success){setTimeout(function(){closeUpload();location.reload();},2500);}}).catch(function(e){btn.disabled=false;btn.textContent='开始上传';res.className='test-msg error';res.textContent='上传失败：'+e.message;res.style.display='block';});}");
+            sb.Append("document.getElementById('uploadModal').addEventListener('click',function(e){if(e.target===this){closeUpload();}});");
+            sb.Append("</script>");
             sb.Append("<footer><small>IPP Server &copy; ")
               .Append(DateTime.Now.Year)
               .Append("</small></footer>");
