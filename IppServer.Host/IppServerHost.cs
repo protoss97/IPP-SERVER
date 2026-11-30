@@ -2893,7 +2893,9 @@ namespace IppServer.Host
             sb.Append(".tab-pane pre{background:#f5f5f5;border:1px solid #e0e0e0;padding:12px;border-radius:6px;overflow:auto;font-size:13px;color:#333;margin:8px 0;font-family:'Courier New',monospace;}");
             sb.Append(".step-title{margin:14px 0 8px 0;color:#495057;font-weight:600;font-size:14px;}");
             sb.Append(".tip{margin-top:12px;padding:10px 14px;background:#e7f3ff;border-left:3px solid #2196f3;border-radius:4px;font-size:13px;color:#555;}");
-            sb.Append(".btn-sm{padding:5px 10px;font-size:13px;}");
+            sb.Append(".btn-sm{padding:4px 9px;font-size:12px;}");
+            sb.Append(".actions-cell{display:flex;flex-wrap:nowrap;gap:5px;align-items:center;white-space:nowrap;}");
+            sb.Append("td:nth-child(6){white-space:nowrap;}");
             sb.Append(".btn-ppd{background:#17a2b8;}");
             sb.Append(".btn-ppd:hover{background:#138496;box-shadow:0 4px 8px rgba(23,162,184,0.4);}");
             sb.Append(".btn-driver{background:#ff9800;}");
@@ -3010,12 +3012,12 @@ namespace IppServer.Host
                 var canExportDriver = Printing.DriverPackageExporter.IsSupported(out driverUnsupportedReason);
 
                 sb.Append("<table><thead><tr>");
-                sb.Append("<th style=\"width:110px;\">队列路径</th>");
-                sb.Append("<th style=\"width:120px;\">打印机</th>");
-                sb.Append("<th style=\"width:86px;\">状态</th>");
-                sb.Append("<th style=\"width:56px;\">排队</th>");
+                sb.Append("<th style=\"width:88px;\">队列</th>");
+                sb.Append("<th style=\"width:96px;\">打印机</th>");
+                sb.Append("<th style=\"width:68px;\">状态</th>");
+                sb.Append("<th style=\"width:44px;\">排队</th>");
                 sb.Append("<th>客户端 URI 示例</th>");
-                sb.Append("<th style=\"width:340px;\">操作</th>");
+                sb.Append("<th style=\"white-space:nowrap;\">操作</th>");
                 sb.Append("</tr></thead><tbody>");
 
                 foreach (var kvp in _config.QueueToPrinter)
@@ -3070,8 +3072,8 @@ namespace IppServer.Host
                     var ppdUrl = $"{path}api/ppd/{queueRaw}";
                     var driverUrl = $"{path}api/driver/{queueRaw}";
                     var driverButton = canExportDriver
-                        ? $"<a class=\"btn btn-sm btn-driver\" href=\"{WebUtility.HtmlEncode(driverUrl)}\" title=\"下载驱动包（实验性功能，含一键安装脚本）\">驱动包</a>"
-                        : $"<button class=\"btn btn-sm\" disabled title=\"{WebUtility.HtmlEncode(driverUnsupportedReason ?? "当前系统不支持导出驱动包")}\">驱动包</button>";
+                        ? $"<a class=\"btn btn-sm btn-driver\" href=\"{WebUtility.HtmlEncode(driverUrl)}\" title=\"下载驱动包（实验性功能，含一键安装脚本）\">驱动</a>"
+                        : $"<button class=\"btn btn-sm\" disabled title=\"{WebUtility.HtmlEncode(driverUnsupportedReason ?? "当前系统不支持导出驱动包")}\">驱动</button>";
 
                     // 示例 URI：监听所有网卡且多 IP 时按 IP 展开
                     var uriSamples = new List<string>();
@@ -3110,11 +3112,11 @@ namespace IppServer.Host
                         var safeSample = uri.Replace("'", "\\'").Replace("\"", "&quot;");
                         var messageDiv = rowIndex == 0 ? $"<div id=\"test-msg-{queue}\" class=\"test-msg\"></div>" : string.Empty;
 
-                        var actions = "<div class=\"btn-group\" style=\"flex-wrap:wrap;\">"
-                            + $"<button class=\"btn btn-sm\" onclick=\"testPrint('{safeQueue}','{safePrinter}')\">测试打印</button>"
-                            + $"<button class=\"btn btn-upload btn-sm\" onclick=\"openUpload('{safeQueue}','{safePrinter}')\">上传打印</button>"
-                            + $"<button class=\"btn btn-copy btn-sm\" onclick=\"copyUri('{safeSample}','{safeQueue}')\">复制地址</button>"
-                            + $"<a class=\"btn btn-sm btn-ppd\" href=\"{WebUtility.HtmlEncode(ppdUrl)}\" title=\"下载 PPD（Linux / macOS 图形界面按 PPD 安装）\">下载 PPD</a>"
+                        var actions = "<div class=\"btn-group actions-cell\">"
+                            + $"<button class=\"btn btn-sm\" onclick=\"testPrint('{safeQueue}','{safePrinter}')\" title=\"打印一张系统测试页\">测试</button>"
+                            + $"<button class=\"btn btn-upload btn-sm\" onclick=\"openUpload('{safeQueue}','{safePrinter}')\" title=\"上传文件直接打印\">上传</button>"
+                            + $"<button class=\"btn btn-copy btn-sm\" onclick=\"copyUri('{safeSample}','{safeQueue}')\" title=\"复制该队列的客户端地址\">复制</button>"
+                            + $"<a class=\"btn btn-sm btn-ppd\" href=\"{WebUtility.HtmlEncode(ppdUrl)}\" title=\"下载 PPD（Linux / macOS 图形界面按 PPD 安装）\">PPD</a>"
                             + driverButton
                             + "</div>"
                             + messageDiv;
