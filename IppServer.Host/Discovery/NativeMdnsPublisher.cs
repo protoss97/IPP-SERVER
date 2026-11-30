@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -89,6 +90,52 @@ namespace IppServer.Host.Discovery
         /// <summary>本机 mDNS 主机名，如 "win-pc.local"</summary>
         public string HostName => _hostName;
 
+        /// <summary>挑选用于组播的局域网 IPv4 地址（排除回环、169.254、虚拟网卡）</summary>
+        private static IPAddress PickMulticastInterface()
+        {
+            try
+            {
+                var candidates = NetworkInterface.GetAllNetworkInterfaces()
+                    .Where(n => n.OperationalStatus == OperationalStatus.Up
+                                && n.NetworkInterfaceType != NetworkInterfaceType.Loopback
+                                && n.NetworkInterfaceType != NetworkInterfaceType.Tunnel)
+                    .Where(n =>
+                    {
+                        var name = (n.Name + " " + n.Description).ToLowerInvariant();
+                        return !name.Contains("vmware")
+                               && !name.Contains("virtualbox")
+                               && !name.Contains("vethernet")
+                               && !name.Contains("tap")
+                               && !name.Contains("vpn")
+                               && !name.Contains("loopback")
+                               && !name.Contains("bluetooth")
+                               && !name.Contains("蓝牙");
+                    })
+                    .SelectMany(n => n.GetIPProperties().UnicastAddresses
+                        .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork)
+                        .Select(a => new { Address = a.Address, Interface = n }))
+                    .Where(x => !IPAddress.IsLoopback(x.Address)
+                                && !x.Address.ToString().StartsWith("169.254.", StringComparison.Ordinal))
+                    .ToList();
+
+                if (candidates.Count == 0)
+                {
+                    return null;
+                }
+
+                // 优先选择承载默认网关的网卡
+                var withGateway = candidates
+                    .Where(x => x.Interface.GetIPProperties().GatewayAddresses
+                        .Any(g => g.Address != null && g.Address.AddressFamily == AddressFamily.InterNetwork))
+                    .ToList();
+
+                return (withGateway.Count > 0 ? withGateway[0] : candidates[0]).Address;
+            }
+            catch
+            {
+                return null;
+            }
+        }
         public bool Start()
         {
             if (_running)
@@ -102,8 +149,22 @@ namespace IppServer.Host.Discovery
                 _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
                 _udp.ExclusiveAddressUse = false;
                 _udp.Client.Bind(new IPEndPoint(IPAddress.Any, MdnsPort));
-                _udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
-                    new MulticastOption(MdnsMulticastAddress));
+                // 显式指定组播出口网卡：多网卡（VMware/VPN/蓝牙）环境下，
+                // 不指定会让 Windows 选到虚拟网卡，导致局域网客户端收不到应答。
+                var multicastInterface = PickMulticastInterface();
+                if (multicastInterface != null)
+                {
+                    _udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
+                        new MulticastOption(MdnsMulticastAddress, multicastInterface));
+                    _udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastInterface,
+                        multicastInterface.GetAddressBytes());
+                    _log?.Invoke($"[mDNS] 使用网卡 {multicastInterface} 发送组播");
+                }
+                else
+                {
+                    _udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.AddMembership,
+                        new MulticastOption(MdnsMulticastAddress));
+                }
                 _udp.Client.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.MulticastTimeToLive, 255);
                 _udp.MulticastLoopback = true;
 
@@ -234,7 +295,18 @@ namespace IppServer.Host.Discovery
 
             if (answers.Count > 0)
             {
+                // 标准应答：组播
                 SendAnswers(answers, MdnsEndpoint);
+
+                // 额外单播回查询方：
+                // 多网卡机器上组播可能从错误的接口发出，或路由器丢弃组播；
+                // 单播回源地址是最可靠的方式（安卓打印服务依赖这一条）。
+                if (sender != null
+                    && !sender.Address.Equals(IPAddress.Any)
+                    && !sender.Address.Equals(IPAddress.Loopback))
+                {
+                    SendAnswers(answers, sender);
+                }
             }
         }
 
