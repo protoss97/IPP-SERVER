@@ -1139,6 +1139,16 @@ namespace IppServer.Host
                 }
 
                 var queueName = ExtractQueueName(request.Url);
+
+                // IPP Everywhere 标准路径 ipp://host:631/ipp/print
+                // 手机端"按 IP 地址添加打印机"（华为/荣耀打印服务、Mopria）在拿不到 mDNS 的 rp 时，
+                // 会直接猜这个路径；这里把它映射到默认（第一个）队列。
+                var requestPathTrimmed = request.Url.AbsolutePath.TrimEnd('/');
+                if (string.Equals(requestPathTrimmed, "/ipp/print", StringComparison.OrdinalIgnoreCase)
+                    || requestPathTrimmed.EndsWith("/ipp/print", StringComparison.OrdinalIgnoreCase))
+                {
+                    queueName = "print";
+                }
                 
                 // IP/MAC限制验证已在前面统一处理，这里不再重复验证
                 
@@ -1153,6 +1163,18 @@ namespace IppServer.Host
                     currentConfig = _config;
                 }
                 
+                // /ipp/print 统一映射到默认队列（第一个）
+                if (string.Equals(queueName, "print", StringComparison.OrdinalIgnoreCase)
+                    && !currentConfig.QueueToPrinter.ContainsKey(queueName))
+                {
+                    var defaultQueue = currentConfig.QueueToPrinter.Keys.FirstOrDefault();
+                    if (!string.IsNullOrEmpty(defaultQueue))
+                    {
+                        Log($"[{clientIp}] 收到 /ipp/print 请求，映射到默认队列 '{defaultQueue}'");
+                        queueName = defaultQueue;
+                    }
+                }
+
                 if (!currentConfig.QueueToPrinter.TryGetValue(queueName, out var printerName))
                 {
                     // 记录详细信息：IPP操作类型、完整URL、当前配置的队列列表

@@ -645,7 +645,27 @@ namespace IppServer.Host.Ipp
                 if (shouldInclude("printer-device-id"))
                 {
                     // Windows 可能需要的设备 ID
-                    WriteStringAttribute(stream, 0x41, "printer-device-id", $"MFG:Generic;MDL:{printerName};CMD:RAW;");
+                    // 安卓打印服务（华为/小米默认打印服务、Mopria、HP 插件）会读取该属性判断设备与支持的格式，
+                // 只写 CMD:RAW 会被判为"不支持"，因此按实际能力声明 PDF / PWG / URF。
+                var deviceManufacturer = "Generic";
+                try
+                {
+                    var driverName = IppServer.Host.Printing.PrintDriverInfo.GetDriverName(printerName);
+                    if (!string.IsNullOrWhiteSpace(driverName))
+                    {
+                        var firstToken = driverName.Trim().Split(' ')[0];
+                        if (!string.IsNullOrWhiteSpace(firstToken))
+                        {
+                            deviceManufacturer = firstToken;
+                        }
+                    }
+                }
+                catch
+                {
+                    // 取不到就用 Generic
+                }
+
+                WriteStringAttribute(stream, 0x41, "printer-device-id", $"MFG:{deviceManufacturer};MDL:{printerName};CMD:PDF,PWGRaster,URF;");
                 }
 
                 if (shouldInclude("mopria-certified") || shouldInclude("mopria_certified"))
@@ -805,7 +825,16 @@ namespace IppServer.Host.Ipp
                 // ---- PWG Raster 能力（CUPS 的 driverless 工具生成 PPD 时必需）----
                 // 只声明 image/pwg-raster 而不提供这些属性，driverless 会报
                 // "Could not poll sufficient capability info"，图形界面添加失败。
-                if (shouldInclude("pwg-raster-document-resolution-supported"))
+                if (shouldInclude("urf-supported"))
+            {
+                // AirPrint / 安卓打印服务会检查该属性；必须与 mDNS TXT 的 URF= 值一致
+                var urfValues = new[] { "W8", "SRGB24", "CP1", "IS1", "MT1-3-4-5-8", "OB10", "PQ3-4-5", "RS300", "V1.4" };
+                for (var i = 0; i < urfValues.Length; i++)
+                {
+                    WriteStringAttribute(stream, 0x44, i == 0 ? "urf-supported" : null, urfValues[i]);
+                }
+            }
+            if (shouldInclude("pwg-raster-document-resolution-supported"))
                 {
                     WriteResolutionAttribute(stream, "pwg-raster-document-resolution-supported", 600, 600);
                     WriteResolutionAttribute(stream, null, 300, 300);
