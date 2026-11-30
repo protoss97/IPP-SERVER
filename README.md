@@ -90,13 +90,13 @@ Windows ──┤              │
 | 项目 | 要求 |
 |---|---|
 | 操作系统 | Windows 7 SP1 / 8 / 8.1 / 10 / 11（推荐 64 位） |
-| 运行库 | **.NET Framework 4.6.2** 或更高 |
+| 运行库 | **.NET Framework 4.7** 或更高（Win10 1709+ / Win11 自带） |
 | 权限 | **管理员**（需要监听端口、管理防火墙） |
 | 打印机 | 已在 Windows「设备和打印机」中安装并可正常打印 |
 | 网络 | 客户端与服务端在同一局域网；放行 TCP 631、UDP 5353 |
 
 > 检查 .NET 版本：`reg query "HKLM\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full" /v Release`
-> 值 ≥ 394802 表示已安装 4.6.2。
+> 值 ≥ 460798 表示已安装 4.7（4.6.2 为 394802）。
 
 ---
 
@@ -112,10 +112,10 @@ Windows ──┤              │
 目录里应包含：
 
 ```
-IppServer.Host.exe         主程序
-IppServer.Host.exe.config  运行时配置（勿删）
+IppServer.Host.exe         主程序（约 1.75 MB）
+IppServer.Host.exe.config  框架声明（1.7 KB，勿删）
 PdfiumViewer.dll           PDF 渲染组件
-x64\pdfium.dll             PDF 渲染引擎
+x64\pdfium.dll             PDF 渲染引擎（15 MB）
 README.md                  本文档
 ```
 
