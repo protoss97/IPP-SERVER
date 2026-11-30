@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -211,6 +212,9 @@ namespace IppServer.Host.Discovery
 
                 var unicast = (qClass & 0x8000) != 0;
 
+                // 诊断日志：记录收到的查询（同名 60 秒内只记一次，避免刷屏）
+                LogQueryOnce($"{name.TrimEnd('.')}|{qType}|{sender?.Address}", sender?.Address?.ToString());
+
                 foreach (var record in BuildAnswersFor(name, qType, sender))
                 {
                     var key = record.Item1;
@@ -234,6 +238,27 @@ namespace IppServer.Host.Discovery
             }
         }
 
+        private readonly ConcurrentDictionary<string, DateTime> _queryLogTimes = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>查询日志：同一 key 60 秒内只记录一次</summary>
+        private void LogQueryOnce(string key, string fromAddress)
+        {
+            try
+            {
+                var now = DateTime.Now;
+                if (_queryLogTimes.TryGetValue(key, out var last) && (now - last).TotalSeconds < 60)
+                {
+                    return;
+                }
+
+                _queryLogTimes[key] = now;
+                _log?.Invoke($"[mDNS] 收到查询：{key}（来源 {fromAddress ?? "?"}）");
+            }
+            catch
+            {
+                // 日志失败不影响应答
+            }
+        }
         /// <summary>根据查询名字与类型，返回可回答的资源记录（去重键 + 报文片段）</summary>
         private IEnumerable<Tuple<string, byte[]>> BuildAnswersFor(string name, ushort qType, IPEndPoint sender)
         {
@@ -248,6 +273,23 @@ namespace IppServer.Host.Discovery
             if (isServiceType && (wantsAny || qType == TypePtr))
             {
                 results.Add(Tuple.Create("ptr:" + FullServiceName, BuildPtrRecord()));
+
+                // 同一条应答里附带 SRV / TXT / A：
+                // Bonjour 客户端会自动再查询，但安卓（华为/小米默认打印服务、Mopria）
+                // 的解析器要求"一条应答给全"，否则可能列不出打印机。
+                results.Add(Tuple.Create("srv:" + FullServiceName, BuildSrvRecord()));
+                results.Add(Tuple.Create("txt:" + FullServiceName, BuildTxtRecord()));
+
+                var addressIndex = 0;
+                foreach (var answerIp in GetAnswerAddresses(sender))
+                {
+                    results.Add(Tuple.Create("a:" + answerIp, BuildARecord(answerIp, HostTtl)));
+                    addressIndex++;
+                    if (addressIndex > 8)
+                    {
+                        break;
+                    }
+                }
             }
 
             // AirPrint 子类型查询（macOS/iOS 会主动查这个）
@@ -255,6 +297,19 @@ namespace IppServer.Host.Discovery
                 && (wantsAny || qType == TypePtr))
             {
                 results.Add(Tuple.Create("ptr:sub:" + FullServiceName, BuildPtrRecord(PtrTtl, _subServiceType)));
+                results.Add(Tuple.Create("srv:" + FullServiceName, BuildSrvRecord()));
+                results.Add(Tuple.Create("txt:" + FullServiceName, BuildTxtRecord()));
+
+                var subAddressIndex = 0;
+                foreach (var answerIp in GetAnswerAddresses(sender))
+                {
+                    results.Add(Tuple.Create("a:" + answerIp, BuildARecord(answerIp, HostTtl)));
+                    subAddressIndex++;
+                    if (subAddressIndex > 8)
+                    {
+                        break;
+                    }
+                }
             }
 
             if (isInstance && (wantsAny || qType == TypeSrv))
