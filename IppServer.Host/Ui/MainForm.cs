@@ -3664,6 +3664,9 @@ namespace IppServer.Host.Ui
                 {
                     // 端口未改变：只确保当前端口规则存在
                     FirewallManager.EnsureFirewallRule(currentPort, AppendLog);
+
+            // 清理历史遗留的失效端口规则（端口改过之后旧规则会残留）
+            FirewallManager.CleanupStalePortRules(new[] { currentPort }, AppendLog);
                 }
             }
             catch (Exception ex)

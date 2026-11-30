@@ -323,6 +323,85 @@ namespace IppServer.Host.Configuration
         /// <param name="port">端口号</param>
         /// <param name="logCallback">日志回调</param>
         /// <returns>是否成功或已存在</returns>
+        /// <summary>
+        /// 清理不再使用的端口规则。
+        /// 场景：监听端口改动后旧的 "IPP Server - Port N" 会残留；端口被误设（例如曾误设成 1）时也会留下垃圾规则。
+        /// 规则名是固定 ASCII，可从 netsh 输出中解析，不受系统语言影响。
+        /// </summary>
+        public static void CleanupStalePortRules(IEnumerable<int> keepPorts, Action<string> logCallback = null)
+        {
+            try
+            {
+                if (!IsRunningAsAdministrator())
+                {
+                    return;
+                }
+
+                var keep = new HashSet<int>(keepPorts ?? Enumerable.Empty<int>());
+
+                var output = RunNetshCapture("advfirewall firewall show rule name=all dir=in");
+                if (string.IsNullOrWhiteSpace(output))
+                {
+                    return;
+                }
+
+                var regex = new System.Text.RegularExpressions.Regex(@"IPP Server - Port (\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                var stale = new HashSet<int>();
+                foreach (System.Text.RegularExpressions.Match match in regex.Matches(output))
+                {
+                    if (int.TryParse(match.Groups[1].Value, out var port) && !keep.Contains(port))
+                    {
+                        stale.Add(port);
+                    }
+                }
+
+                foreach (var port in stale)
+                {
+                    var ruleName = GetRuleName(port);
+                    if (ExecuteNetshCommand($"advfirewall firewall delete rule name=\"{ruleName}\""))
+                    {
+                        logCallback?.Invoke($"已清理不再使用的防火墙规则：'{ruleName}'（端口 {port} 已不再监听）");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                logCallback?.Invoke($"清理过期防火墙规则时发生错误：{ex.Message}");
+            }
+        }
+
+        /// <summary>执行 netsh 并返回标准输出（用于解析）</summary>
+        private static string RunNetshCapture(string arguments)
+        {
+            try
+            {
+                var processInfo = new ProcessStartInfo
+                {
+                    FileName = "netsh",
+                    Arguments = arguments,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+
+                using (var process = Process.Start(processInfo))
+                {
+                    if (process == null)
+                    {
+                        return string.Empty;
+                    }
+
+                    var output = process.StandardOutput.ReadToEnd();
+                    process.WaitForExit(8000);
+                    return output;
+                }
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
         public static bool EnsureFirewallRule(int port, Action<string> logCallback = null)
         {
             if (port < 1 || port > 65535)

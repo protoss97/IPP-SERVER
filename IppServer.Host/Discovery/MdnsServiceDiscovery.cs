@@ -229,11 +229,10 @@ namespace IppServer.Host.Discovery
                     return;
                 }
 
-                if (RuleExists())
-                {
-                    return;
-                }
-
+                // 先删后加：netsh 的 delete 会删除所有同名规则，
+                // 这样既能清理历史遗留的重复规则（曾因语言判断 bug 累积了 200+ 条），
+                // 又能保证永远只有一条，且不依赖 netsh 输出的本地化文案。
+                RunNetsh($"advfirewall firewall delete rule name=\"{FirewallRuleName}\"");
                 RunNetsh($"advfirewall firewall add rule name=\"{FirewallRuleName}\" dir=in action=allow protocol=UDP localport={MdnsPort}");
             }
             catch
@@ -242,6 +241,12 @@ namespace IppServer.Host.Discovery
             }
         }
 
+        /// <summary>
+        /// 旧的"规则是否存在"判断。
+        /// 注意：它依赖英文 "Rule Name"，在中文系统上永远返回 false，
+        /// 曾导致每次启动都重复添加 mDNS 规则（累积 200+ 条）。已改为"先删后加"，此方法不再使用。
+        /// </summary>
+        [Obsolete("改用先删后加，避免本地化文案导致的重复添加")]
         private static bool RuleExists()
         {
             var output = RunNetsh($"advfirewall firewall show rule name=\"{FirewallRuleName}\"");
