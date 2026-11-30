@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
 using System.Drawing.Printing;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -874,7 +875,7 @@ namespace IppServer.Host.Ui
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 4,
+                RowCount = 5,
                 Padding = new Padding(20),
                 BackColor = Color.White
             };
@@ -882,6 +883,7 @@ namespace IppServer.Host.Ui
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 60));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
 
             var logoPanel = new TableLayoutPanel
             {
@@ -995,11 +997,68 @@ namespace IppServer.Host.Ui
             infoGroup.Controls.Add(infoLayout);
             layout.Controls.Add(infoGroup, 0, 3);
 
+            // 使用说明入口：README.md 与程序放在同一目录即可打开
+            var guidePanel = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                FlowDirection = FlowDirection.LeftToRight,
+                Padding = new Padding(0, 8, 0, 0)
+            };
+            var openGuideButton = new Button
+            {
+                Text = "📖 打开使用说明",
+                AutoSize = true,
+                Padding = new Padding(8, 4, 8, 4)
+            };
+            openGuideButton.Click += (_, _) => OpenUserGuide();
+            guidePanel.Controls.Add(openGuideButton);
+            layout.Controls.Add(guidePanel, 0, 4);
+
             _aboutTab.Padding = new Padding(3);
             _aboutTab.Controls.Add(layout);
             _tabControl.TabPages.Add(_aboutTab);
         }
 
+        /// <summary>
+        /// 打开随程序发布的使用说明（README.md）。
+        /// 打包时会把 README.md 放到 exe 同目录。
+        /// </summary>
+        private void OpenUserGuide()
+        {
+            try
+            {
+                var baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+                var candidates = new[]
+                {
+                    Path.Combine(baseDirectory, "README.md"),
+                    Path.Combine(baseDirectory, "使用说明.md"),
+                    Path.Combine(baseDirectory, "docs", "README.md"),
+                    Path.GetFullPath(Path.Combine(baseDirectory, "..", "README.md"))
+                };
+
+                foreach (var candidate in candidates)
+                {
+                    if (File.Exists(candidate))
+                    {
+                        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(candidate)
+                        {
+                            UseShellExecute = true
+                        });
+                        return;
+                    }
+                }
+
+                MessageBox.Show(
+                    "未找到使用说明文档（README.md）。\r\n\r\n请确认 README.md 与本程序放在同一目录，或前往项目主页查看在线文档。",
+                    "使用说明",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("打开使用说明失败：" + ex.Message, "使用说明", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
         private Image LoadAboutLogoImage()
         {
             try
@@ -2289,9 +2348,63 @@ namespace IppServer.Host.Ui
             }
             catch (Exception ex)
             {
-                AppendLog($"启动 Web 服务失败：{ex}");
+                AppendLog($"启动 Web 服务失败：{ex.Message}");
+                ShowStartupFailure(ex);
                 return false;
             }
+        }
+
+        /// <summary>
+        /// 启动失败时给出可操作的中文提示（最常见的是端口被占用），而不是只往日志里写一行。
+        /// </summary>
+        private void ShowStartupFailure(Exception ex)
+        {
+            var port = 631;
+            try
+            {
+                var match = System.Text.RegularExpressions.Regex.Match(_settings?.BasePrefix ?? string.Empty, @":(\d+)/");
+                if (match.Success && int.TryParse(match.Groups[1].Value, out var parsedPort))
+                {
+                    port = parsedPort;
+                }
+            }
+            catch
+            {
+                // 解析失败就用默认端口
+            }
+
+            var listenerException = ex as System.Net.HttpListenerException;
+            var errorCode = listenerException?.ErrorCode ?? 0;
+
+            string message;
+            if (errorCode == 183 || errorCode == 32)
+            {
+                message =
+                    $"无法启动打印服务：端口 {port} 已被其他程序占用。\r\n\r\n"
+                    + "可能原因：\r\n"
+                    + "  1) 本程序已经运行了另一个实例（请检查任务栏和右下角托盘）\r\n"
+                    + "  2) 其他软件占用了该端口（例如另一个 IPP 打印服务、IIS、某些下载工具）\r\n\r\n"
+                    + "解决方法：\r\n"
+                    + $"  · 在命令行执行 netstat -ano | findstr :{port} 查看占用的进程 PID\r\n"
+                    + "  · 关闭占用端口的程序后重试\r\n"
+                    + $"  · 或者在下方把「端口」改成其他值（如 {port + 9000}）后重新启动";
+            }
+            else if (errorCode == 5)
+            {
+                message =
+                    $"无法启动打印服务：没有权限在端口 {port} 上监听。\r\n\r\n"
+                    + "解决方法：\r\n"
+                    + "  · 右键本程序 → 以管理员身份运行\r\n"
+                    + "  · 若已以管理员运行仍失败，可能是系统 URL 保留项被占用，请联系管理员处理";
+            }
+            else
+            {
+                message =
+                    $"无法启动打印服务：{ex.Message}\r\n\r\n"
+                    + "请检查上方「监听地址」与「端口」设置是否正确，或查看「运行日志」了解详细原因。";
+            }
+
+            MessageBox.Show(message, "IPP Server - 启动失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         private void StopServer()

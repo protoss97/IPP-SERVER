@@ -3,12 +3,16 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace IppServer.Host
 {
     internal static class Program
     {
+        /// <summary>单实例互斥量名称（Global\ 可跨会话生效，避免不同用户会话各跑一个）</summary>
+        private const string SingleInstanceMutexName = @"Global\IppServerHost.SingleInstance.6F2B1C4A";
+
         [STAThread]
         private static void Main(string[] args)
         {
@@ -69,7 +73,70 @@ namespace IppServer.Host
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var launchedFromAutorun = args?.Any(a => string.Equals(a, "--autorun", StringComparison.OrdinalIgnoreCase)) == true;
-            Application.Run(new Ui.MainForm(launchedFromAutorun));
+            // 单实例保护：避免用户重复双击导致两个进程抢同一个端口
+            // 说明：诊断模式（--ipp-selftest / --export-driver 等）在上面已 return，不受此限制
+            Mutex singleInstanceMutex = null;
+            try
+            {
+                bool createdNew;
+                singleInstanceMutex = new Mutex(true, SingleInstanceMutexName, out createdNew);
+
+                if (!createdNew)
+                {
+                    MessageBox.Show(
+                        "IPP Server 已经在运行。\n\n"
+                        + "请检查任务栏或屏幕右下角系统托盘中的程序窗口。\n\n"
+                        + "如果确认程序已异常退出（例如被强制关闭），请稍等几秒后重试。",
+                        "IPP Server",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    return;
+                }
+            }
+            catch (UnauthorizedAccessException)
+            {
+                // Global\ 前缀在受限账户下可能无权限，退回 Local\ 再试一次
+                try
+                {
+                    bool createdNewLocal;
+                    singleInstanceMutex = new Mutex(true, SingleInstanceMutexName.Replace(@"Global\", @"Local\"), out createdNewLocal);
+                    if (!createdNewLocal)
+                    {
+                        MessageBox.Show("IPP Server 已经在运行。", "IPP Server", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+                }
+                catch
+                {
+                    // 拿不到互斥量时放行，避免因为保护机制本身导致程序无法启动
+                    singleInstanceMutex = null;
+                }
+            }
+            catch
+            {
+                // 同上：保护失败不阻塞启动
+                singleInstanceMutex = null;
+            }
+
+            try
+            {
+                Application.Run(new Ui.MainForm(launchedFromAutorun));
+            }
+            finally
+            {
+                try
+                {
+                    if (singleInstanceMutex != null)
+                    {
+                        singleInstanceMutex.ReleaseMutex();
+                        singleInstanceMutex.Dispose();
+                    }
+                }
+                catch
+                {
+                    // 释放失败不影响退出
+                }
+            }
         }
 
         /// <summary>
