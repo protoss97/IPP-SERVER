@@ -102,6 +102,17 @@ Windows ──┤              │
 
 ## 4. 安装与启动
 
+### 4.0 安装包（推荐）
+
+双击 `IppServerSetup-2.0.0.exe`：
+
+1. 安装程序会自动选择安装位置：**D 盘存在且剩余空间 ≥ 300 MB 时装到 `D:\Program Files\IPP Server`，否则装到 `C:\Program Files\IPP Server`**（安装界面可手动修改）
+2. 自动创建开始菜单和桌面快捷方式，名称为 **「打印机共享」**
+3. 安装前会检测 .NET Framework 4.7；若未安装会给出提示和下载地址
+4. 卸载：控制面板 → 程序和功能 → 「打印机共享」，或开始菜单里的「卸载 打印机共享」
+
+> 卸载不会删除 `C:\ProgramData\IppServer`（配置、日志、作业历史），便于重装后继续使用。
+
 ### 4.1 便携版
 
 1. 解压到一个固定目录（例如 `D:\IppServer\`），**不要放在临时目录**
@@ -514,6 +525,25 @@ IPP Server - mDNS (UDP 5353)
 6. 建议定期查看日志中的异常客户端
 
 ---
+
+## 14.1 自己构建安装包
+
+```powershell
+# 一键构建（编译 + 安装包 + 绿色版）
+powershell -ExecutionPolicy Bypass -File build-installer.ps1
+
+# 跳过编译，只重新打包
+powershell -ExecutionPolicy Bypass -File build-installer.ps1 -SkipBuild
+```
+
+产物在 `dist\`：
+
+| 文件 | 说明 |
+|---|---|
+| `IppServerSetup-2.0.0.exe` | 安装包（约 5.9 MB） |
+| `IppServer-2.0.0-portable.zip` | 绿色版（解压即用，约 7.1 MB） |
+
+需要 Inno Setup 5/6（脚本兼容两者），默认会自动查找常见安装路径，也可用 `-IsccPath` 指定。
 
 ## 15. 版本历史
 

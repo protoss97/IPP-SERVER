@@ -1,0 +1,139 @@
+﻿# ============================================================
+#  IPP Server 打包脚本
+#  用法：
+#     powershell -ExecutionPolicy Bypass -File build-installer.ps1
+#     powershell -ExecutionPolicy Bypass -File build-installer.ps1 -SkipBuild
+#
+#  产出（dist 目录）：
+#     IppServerSetup-<版本>.exe      安装包（桌面/开始菜单快捷方式、卸载）
+#     IppServer-<版本>-portable.zip  绿色版（解压即用）
+# ============================================================
+
+param(
+    [switch]$SkipBuild,
+    [string]$IsccPath = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path (Join-Path $root "IPPServer.sln"))) {
+    $root = $PSScriptRoot
+}
+$project = Join-Path $root "IppServer.Host"
+$output = Join-Path $project "bin\Release\net47"
+$dist = Join-Path $root "dist"
+$version = "2.0.0"
+
+function Write-Step($text) {
+    Write-Host ""
+    Write-Host "=== $text ===" -ForegroundColor Cyan
+}
+
+# ---------- 1. 编译 ----------
+if (-not $SkipBuild) {
+    Write-Step "编译解决方案（Release / net47）"
+    & dotnet build (Join-Path $root "IPPServer.sln") -c Release -t:Rebuild -v q -nologo
+if ($isccExitCode -ne 0) {
+        throw "编译失败"
+    }
+}
+
+$required = @(
+    "IppServer.Host.exe",
+    "IppServer.Host.exe.config",
+    "PdfiumViewer.dll",
+    "x64\pdfium.dll"
+)
+
+foreach ($file in $required) {
+    if (-not (Test-Path (Join-Path $output $file))) {
+        throw "缺少编译产物：$file（先执行不带 -SkipBuild 的完整构建）"
+    }
+}
+
+# ---------- 2. 查找 ISCC ----------
+Write-Step "查找 Inno Setup 编译器"
+
+$candidates = @(
+    $IsccPath,
+    "D:\Program Files (x86)\Inno Setup 5\ISCC.exe",
+    "C:\Program Files (x86)\Inno Setup 5\ISCC.exe",
+    "C:\Program Files\Inno Setup 5\ISCC.exe",
+    "D:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+    "C:\Program Files\Inno Setup 6\ISCC.exe"
+) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+
+$iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $iscc) {
+    throw "未找到 ISCC.exe（Inno Setup 编译器）。请用 -IsccPath 指定，例如：-IsccPath 'D:\Program Files (x86)\Inno Setup 5\ISCC.exe'"
+}
+Write-Host "  使用：$iscc"
+
+# ---------- 3. 生成安装包 ----------
+Write-Step "生成安装包"
+if (-not (Test-Path $dist)) {
+    New-Item -ItemType Directory -Path $dist | Out-Null
+}
+
+Get-ChildItem $dist -Filter "*.tmp" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+
+$issPath = Join-Path $PSScriptRoot "installer\installer.iss"
+if (-not (Test-Path $issPath)) { throw "找不到安装脚本：$issPath" }
+Write-Host "  脚本：$issPath"
+
+# ISCC 会向 stderr 输出提示信息，临时放宽错误策略避免被 Stop 误判
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+& $iscc $issPath
+$isccExitCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+if ($isccExitCode -ne 0) {
+    throw "Inno Setup 编译失败"
+}
+
+$setup = Join-Path $dist "IppServerSetup-$version.exe"
+if (-not (Test-Path $setup)) {
+    throw "未生成安装包：$setup"
+}
+
+# ---------- 4. 生成绿色版 ----------
+Write-Step "生成绿色版 ZIP"
+
+$portableDir = Join-Path $dist "portable\IppServer"
+if (Test-Path (Join-Path $dist "portable")) {
+    Remove-Item (Join-Path $dist "portable") -Recurse -Force
+}
+New-Item -ItemType Directory -Path (Join-Path $portableDir "x64") -Force | Out-Null
+
+Copy-Item (Join-Path $output "IppServer.Host.exe") $portableDir -Force
+Copy-Item (Join-Path $output "IppServer.Host.exe.config") $portableDir -Force
+Copy-Item (Join-Path $output "PdfiumViewer.dll") $portableDir -Force
+Copy-Item (Join-Path $output "x64\pdfium.dll") (Join-Path $portableDir "x64") -Force
+Copy-Item (Join-Path $root "README.md") $portableDir -Force
+
+$zip = Join-Path $dist "IppServer-$version-portable.zip"
+if (Test-Path $zip) {
+    Remove-Item $zip -Force
+}
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    (Join-Path $dist "portable"),
+    $zip,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false)
+
+# ---------- 5. 汇总 ----------
+Write-Step "打包完成"
+
+Get-ChildItem $dist -File | Where-Object { $_.Extension -in @(".exe", ".zip") } | ForEach-Object {
+    Write-Host ("  {0,-34} {1,10:N2} MB" -f $_.Name, ($_.Length / 1MB))
+}
+
+Write-Host ""
+Write-Host "  安装包：$setup"
+Write-Host "  绿色版：$zip"
+Write-Host ""
+Write-Host "  提示：安装包未签名，首次运行可能出现 SmartScreen 提示，选择「仍要运行」即可。" -ForegroundColor Yellow

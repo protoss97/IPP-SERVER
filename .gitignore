@@ -23,3 +23,6 @@ new*.txt
 
 # Misc
 appsettings.json
+
+dist/
+
