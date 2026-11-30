@@ -273,8 +273,15 @@ namespace IppServer.Host.Discovery
 
                 var unicast = (qClass & 0x8000) != 0;
 
-                // 诊断日志：记录收到的查询（同名 60 秒内只记一次，避免刷屏）
-                LogQueryOnce($"{name.TrimEnd('.')}|{qType}|{sender?.Address}", sender?.Address?.ToString());
+                // 诊断日志：只记录与打印发现相关的查询，避免被局域网其他 mDNS 流量刷屏
+                var queryName = name.TrimEnd('.');
+                var isPrintRelated = queryName.IndexOf("_ipp", StringComparison.OrdinalIgnoreCase) >= 0
+                                     || queryName.IndexOf("_printer", StringComparison.OrdinalIgnoreCase) >= 0
+                                     || queryName.IndexOf("_pdl-datastream", StringComparison.OrdinalIgnoreCase) >= 0
+                                     || queryName.IndexOf("_universal", StringComparison.OrdinalIgnoreCase) >= 0
+                                     || string.Equals(queryName, FullServiceName, StringComparison.OrdinalIgnoreCase)
+                                     || string.Equals(queryName, _hostName, StringComparison.OrdinalIgnoreCase);
+                LogQueryOnce($"{queryName}|{qType}", sender?.Address?.ToString(), isPrintRelated);
 
                 foreach (var record in BuildAnswersFor(name, qType, sender))
                 {
@@ -312,13 +319,14 @@ namespace IppServer.Host.Discovery
 
         private readonly ConcurrentDictionary<string, DateTime> _queryLogTimes = new ConcurrentDictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
 
-        /// <summary>查询日志：同一 key 60 秒内只记录一次</summary>
-        private void LogQueryOnce(string key, string fromAddress)
+        /// <summary>查询日志：打印相关查询 60 秒去重；其他 mDNS 流量 10 分钟去重</summary>
+        private void LogQueryOnce(string key, string fromAddress, bool isPrintRelated)
         {
             try
             {
                 var now = DateTime.Now;
-                if (_queryLogTimes.TryGetValue(key, out var last) && (now - last).TotalSeconds < 60)
+                var windowSeconds = isPrintRelated ? 60 : 600;
+                if (_queryLogTimes.TryGetValue(key, out var last) && (now - last).TotalSeconds < windowSeconds)
                 {
                     return;
                 }
