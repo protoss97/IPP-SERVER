@@ -1034,6 +1034,17 @@ namespace IppServer.Host
                     return;
                 }
 
+                // 使用说明：把 README.md 渲染成 HTML 页面（公开页与管理页都链接到这里）
+                if (string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
+                {
+                    var helpPath = absolutePath.TrimEnd('/');
+                    if (string.Equals(helpPath, "/help", StringComparison.OrdinalIgnoreCase)
+                        || helpPath.EndsWith("/help", StringComparison.OrdinalIgnoreCase))
+                    {
+                        await WriteUserGuideAsync(response).ConfigureAwait(false);
+                        return;
+                    }
+                }
                 if (string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
                 {
                     var normalizedPath = path.TrimStart('/').ToLower();
@@ -2758,6 +2769,63 @@ namespace IppServer.Host
             }
         }
 
+        /// <summary>查找随程序发布的使用说明文档</summary>
+        private static string FindUserGuidePath()
+        {
+            try
+            {
+                var baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+                var candidates = new[]
+                {
+                    Path.Combine(baseDirectory, "README.md"),
+                    Path.Combine(baseDirectory, "使用说明.md"),
+                    Path.Combine(baseDirectory, "docs", "README.md"),
+                    Path.GetFullPath(Path.Combine(baseDirectory, "..", "README.md"))
+                };
+
+                return candidates.FirstOrDefault(File.Exists);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>把 README.md 渲染成 HTML 页面返回（网页版使用说明）</summary>
+        private async Task WriteUserGuideAsync(HttpListenerResponse response)
+        {
+            string html;
+            try
+            {
+                var guidePath = FindUserGuidePath();
+                if (guidePath == null)
+                {
+                    html = "<!DOCTYPE html><html lang=\"zh-cn\"><head><meta charset=\"utf-8\"/><title>使用说明</title></head>"
+                         + "<body style=\"font-family:'Microsoft YaHei',Arial;padding:40px;color:#333;\">"
+                         + "<h2>未找到使用说明文档</h2>"
+                         + "<p>请确认 <code>README.md</code> 与本程序（IppServer.Host.exe）放在同一目录。</p>"
+                         + "<p><a href=\"../\">返回状态页</a></p></body></html>";
+                }
+                else
+                {
+                    var markdown = File.ReadAllText(guidePath);
+                    html = Ui.MarkdownRenderer.ToHtml(markdown);
+                }
+            }
+            catch (Exception ex)
+            {
+                html = "<!DOCTYPE html><html lang=\"zh-cn\"><head><meta charset=\"utf-8\"/></head>"
+                     + "<body style=\"font-family:'Microsoft YaHei',Arial;padding:40px;\">"
+                     + "<h2>渲染使用说明失败</h2><p>" + WebUtility.HtmlEncode(ex.Message) + "</p></body></html>";
+            }
+
+            var bytes = Encoding.UTF8.GetBytes(html);
+            response.StatusCode = (int)HttpStatusCode.OK;
+            response.ContentType = "text/html; charset=utf-8";
+            response.ContentLength64 = bytes.Length;
+            await response.OutputStream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+            response.OutputStream.Close();
+        }
         private async Task WriteStatusPageAsync(HttpListenerResponse response)
         {
             var html = BuildStatusHtml();
@@ -2875,6 +2943,8 @@ namespace IppServer.Host
             sb.Append(".header h1{font-size:28px;font-weight:600;margin-bottom:10px;}");
             sb.Append(".admin-link{position:absolute;top:30px;right:30px;background:rgba(255,255,255,0.2);color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:500;transition:all 0.3s;border:1px solid rgba(255,255,255,0.3);}");
             sb.Append(".admin-link:hover{background:rgba(255,255,255,0.3);transform:translateY(-2px);box-shadow:0 4px 12px rgba(0,0,0,0.2);}");
+            sb.Append(".header-links{position:absolute;top:30px;right:30px;display:flex;gap:10px;align-items:center;}");
+            sb.Append(".header-links .admin-link{position:static;}");
             sb.Append(".content{padding:30px;}");
             sb.Append(".section{margin-bottom:30px;background:#f8f9fa;border-radius:8px;padding:20px;border:1px solid #e9ecef;}");
             sb.Append(".section h2{font-size:20px;color:#495057;margin-bottom:15px;padding-bottom:10px;border-bottom:2px solid #dee2e6;}");
@@ -2972,7 +3042,11 @@ namespace IppServer.Host
             sb.Append("<div class=\"header\">");
             sb.Append("<h1>IPP Server 状态</h1>");
             var adminPath = path.TrimEnd('/') + "/admin";
+            var guidePath = path.TrimEnd('/') + "/help";
+            sb.Append("<div class=\"header-links\">");
+            sb.AppendFormat("<a href=\"{0}\" class=\"admin-link\" title=\"查看使用说明\">📖 使用说明</a>", WebUtility.HtmlEncode(guidePath));
             sb.AppendFormat("<a href=\"{0}\" class=\"admin-link\">进入管理界面 →</a>", WebUtility.HtmlEncode(adminPath));
+            sb.Append("</div>");
             sb.Append("</div>");
             sb.Append("<div class=\"content\">");
             

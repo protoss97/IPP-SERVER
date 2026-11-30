@@ -569,7 +569,10 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
 <div class=""header"">
     <div style=""display: flex; justify-content: space-between; align-items: center;"">
         <h1 style=""margin: 0;"">🖨️ IPP Server 管理界面</h1>
-        <button id=""btnLogout"" class=""btn-logout"" onclick=""logout()"" title=""退出登录"">🚪 退出登录</button>
+        <div style=""display: flex; align-items: center; gap: 10px;"">
+            <a href=""help"" target=""_blank"" class=""btn-logout"" style=""text-decoration: none; display: inline-block;"" title=""查看使用说明"">📖 使用说明</a>
+            <button id=""btnLogout"" class=""btn-logout"" onclick=""logout()"" title=""退出登录"">🚪 退出登录</button>
+        </div>
     </div>
 </div>
 <div class=""container"">
