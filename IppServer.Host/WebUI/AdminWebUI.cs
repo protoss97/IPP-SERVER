@@ -238,7 +238,22 @@ namespace IppServer.Host.WebUI
         /// </summary>
         private string BuildLoginHtml()
         {
-            return @"<!DOCTYPE html>
+            // 首次运行使用默认密码时，在登录页明确提示，避免用户不知道密码
+            var usingDefault = false;
+            try
+            {
+                usingDefault = Configuration.AppSettingsStore.Load().IsDefaultPassword;
+            }
+            catch
+            {
+                // 读取失败按非默认处理
+            }
+
+            var loginHint = usingDefault
+                ? "当前使用<strong>默认密码 123456</strong>，登录后请立即修改。"
+                : "请输入管理员密码。";
+
+            return (@"<!DOCTYPE html>
 <html lang=""zh-CN"">
 <head>
     <meta charset=""utf-8"">
@@ -348,7 +363,7 @@ namespace IppServer.Host.WebUI
         </div>
         <div class=""error-message"" id=""errorMessage""></div>
         <div class=""info-message"" id=""infoMessage"">
-            <strong>提示：</strong>首次登录时，如果未设置密码，可以输入任意密码进行登录并设置新密码。
+            <strong>提示：</strong>__LOGIN_HINT__
         </div>
         <form id=""loginForm"">
             <div class=""form-group"">
@@ -403,7 +418,7 @@ namespace IppServer.Host.WebUI
         });
     </script>
 </body>
-</html>";
+</html>").Replace("__LOGIN_HINT__", loginHint);
         }
 
         private string BuildAdminHtml()
@@ -554,6 +569,17 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
 
         private string BuildAdminBody()
         {
+            // 仍在使用默认密码时，在管理界面顶部给出醒目提醒
+            var usingDefaultPassword = false;
+            try
+            {
+                usingDefaultPassword = Configuration.AppSettingsStore.Load().IsDefaultPassword;
+            }
+            catch
+            {
+                // 读取失败不显示提醒
+            }
+
             // 线程安全地获取当前配置
             ServerConfig currentConfig;
             lock (_configLock)
@@ -575,6 +601,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         </div>
     </div>
 </div>
+{(usingDefaultPassword ? "<div style=\"background:#fff3cd;color:#856404;padding:10px 30px;border-bottom:1px solid #ffeeba;font-size:14px;\">⚠️ 当前使用<strong>默认密码 123456</strong>，请尽快在「系统管理 → 系统参数」中修改为自定义密码。</div>" : string.Empty)}
 <div class=""container"">
     <div class=""sidebar"">
         <div class=""sidebar-item active"" data-section=""overview"">

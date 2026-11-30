@@ -55,6 +55,10 @@ namespace IppServer.Host.Configuration
         [DataMember(Order = 12, EmitDefaultValue = true)]
         public int LogRetentionDays { get; set; } = 2;
 
+        /// <summary>是否仍在使用默认管理员密码（首次运行时自动设为 123456，修改后置 false）</summary>
+        [DataMember(Order = 13, EmitDefaultValue = true)]
+        public bool IsDefaultPassword { get; set; }
+
         public static AppSettings CreateDefault()
         {
             return new AppSettings();

@@ -24,6 +24,9 @@ namespace IppServer.Host.Ui
 {
     internal sealed class MainForm : Form
     {
+        /// <summary>首次运行时的默认管理员密码</summary>
+        internal const string DefaultAdminPassword = "123456";
+
         private readonly BindingList<string> _installedPrinters = new BindingList<string>();
 
         /// <summary>TCP 任务表格的打印机选项（首位是空项，表示"尚未选择"，避免组合框抛"值无效"）</summary>
@@ -135,14 +138,16 @@ namespace IppServer.Host.Ui
             // 清理历史遗留的无效 TCP 9100 任务（旧版本允许把主机型/GDI 打印机加进来）
             PurgeInvalidTcpTasks();
             
-            // 如果未设置管理员密码，创建初始化令牌（允许GUI首次设置密码）
+            // 首次运行：自动设置默认管理员密码 123456，避免 Web 管理界面无法登录
             if (string.IsNullOrEmpty(_settings.AdminPasswordHash))
             {
-                if (!Configuration.AdminPasswordInitializer.IsInitialized())
-                {
-                    Configuration.AdminPasswordInitializer.CreateInitToken();
-                    AppendLog("提示：未设置管理员密码，Web管理界面已锁定。请在GUI中设置管理员密码。");
-                }
+                _settings.AdminPasswordHash = WebUI.AuthManager.HashPassword(DefaultAdminPassword);
+                _settings.IsDefaultPassword = true;
+                Configuration.AppSettingsStore.Save(_settings);
+                Configuration.AdminPasswordInitializer.RemoveInitToken();
+
+                AppendLog($"提示：已设置默认管理员密码 {DefaultAdminPassword}（首次运行自动生成）");
+                AppendLog("      请尽快在「系统管理 → 系统参数」中修改为自定义密码。");
             }
 
             LoadApplicationIcon();
@@ -2591,6 +2596,7 @@ namespace IppServer.Host.Ui
                     
                     // 设置密码
                     settings.AdminPasswordHash = WebUI.AuthManager.HashPassword(password);
+                    settings.IsDefaultPassword = string.Equals(password, DefaultAdminPassword, StringComparison.Ordinal);
                     Configuration.AppSettingsStore.Save(settings);
                     
                     // 如果之前有初始化令牌，删除它（密码已设置）
