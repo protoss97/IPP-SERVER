@@ -73,6 +73,9 @@ namespace IppServer.Host
 
         /// <summary>自动重启定时器</summary>
         private System.Threading.Timer _autoRestartTimer;
+
+        /// <summary>软重启进行中标记（1=进行中），避免定时器与手动重启叠加重入</summary>
+        private int _softRestarting;
         private readonly object _serviceStateLock = new object();
         private readonly object _jobHistoryLock = new object();
         // Web管理界面
@@ -439,8 +442,8 @@ namespace IppServer.Host
                     }
                 }
 
-                _startedAt = DateTime.Now;
-                RestartSelf(minutes);
+                Log($"自动重启：服务已运行 {minutes} 分钟，开始重启服务（仅重启监听与发现服务，进程保持运行）");
+                _ = Task.Run(() => SoftRestartAsync(minutes));
             }
             catch (Exception ex)
             {
@@ -448,32 +451,128 @@ namespace IppServer.Host
             }
         }
 
-        /// <summary>重启自身进程：先让 cmd 等待 2 秒，再以相同参数启动新实例</summary>
-        private void RestartSelf(int minutes)
+        /// <summary>
+        /// 服务软重启：只重启 HTTP 监听、mDNS 发现与相关缓存，**进程保持运行**。
+        ///
+        /// 早期实现是"退出进程再拉起新进程"，一旦新进程因单实例互斥量/权限/启动时序失败，
+        /// 程序就彻底停了。软重启不会杀掉进程，失败也可以继续服务。
+        /// </summary>
+        private async Task SoftRestartAsync(int minutes)
         {
-            try
+            if (Interlocked.Exchange(ref _softRestarting, 1) == 1)
             {
-                Log($"自动重启：服务已运行 {minutes} 分钟，正在重启以释放缓存...");
-
-                var exePath = Process.GetCurrentProcess().MainModule.FileName;
-                // 不带参数启动即可：程序启动时会按 appsettings.json 的 AutoStart 自动开服
-                var arguments = $"/c timeout /t 2 /nobreak >nul & start \"\" \"{exePath}\"";
-                var startInfo = new ProcessStartInfo("cmd.exe", arguments)
-                {
-                    CreateNoWindow = true,
-                    UseShellExecute = false
-                };
-
-                Process.Start(startInfo);
-            }
-            catch (Exception ex)
-            {
-                Log("自动重启启动失败：" + ex.Message);
+                Log("自动重启：上一次重启尚未完成，跳过本次");
                 return;
             }
 
-            // 立即退出，释放端口；新实例 2 秒后接管
-            Environment.Exit(0);
+            try
+            {
+                var stopwatch = Stopwatch.StartNew();
+
+                // 1) 停掉 mDNS 广播（会依次停止子服务）
+                try
+                {
+                    _mdnsDiscovery?.Stop();
+                    _mdnsDiscovery?.Dispose();
+                    _mdnsDiscovery = null;
+                }
+                catch (Exception ex)
+                {
+                    Log("自动重启：停止 mDNS 时出错（忽略）：" + ex.Message);
+                }
+
+                // 2) 重启 HTTP 监听（Web 管理 / IPP / 状态页）
+                await RestartListenerAsync().ConfigureAwait(false);
+
+                // 3) 重新启动 mDNS 广播
+                if (_enableMdnsDiscovery)
+                {
+                    try
+                    {
+                        var localIps = GetLocalIpAddresses();
+                        var port = ExtractPortFromPrefix(_config.BasePrefix);
+                        var path = ExtractPathFromPrefix(_config.BasePrefix);
+                        StartMdnsDiscovery(localIps, port, path);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("自动重启：重新启动 mDNS 时出错（忽略）：" + ex.Message);
+                    }
+                }
+
+                // 4) 清理缓存：过期作业缓存文件 + 已完成作业列表裁剪
+                try
+                {
+                    CleanupJobCacheDirectory();
+                    TrimCompletedJobsForRestart();
+                }
+                catch (Exception ex)
+                {
+                    Log("自动重启：清理缓存时出错（忽略）：" + ex.Message);
+                }
+
+                // 5) 回收内存（Pdfium 位图等非托管资源）
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+
+                _startedAt = DateTime.Now;
+                stopwatch.Stop();
+
+                Log($"自动重启：服务重启完成，耗时 {stopwatch.Elapsed.TotalSeconds:F1} 秒（进程未退出，PID {Process.GetCurrentProcess().Id}）");
+            }
+            catch (Exception ex)
+            {
+                // 软重启失败不影响进程继续运行；重置计时避免每分钟重试
+                _startedAt = DateTime.Now;
+                Log("自动重启失败（服务仍在运行）：" + ex.Message);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _softRestarting, 0);
+            }
+        }
+
+        /// <summary>软重启时裁剪已完成作业，避免列表无限增长占内存</summary>
+        private void TrimCompletedJobsForRestart()
+        {
+            var removed = 0;
+            foreach (var kvp in _completedJobs)
+            {
+                var list = kvp.Value;
+                if (list == null)
+                {
+                    continue;
+                }
+
+                lock (list)
+                {
+                    // 只保留最近 50 条终态作业（pending/processing 一律保留）
+                    var active = list.Where(j => j.JobState == 3 || j.JobState == 4 || j.JobState == 5 || j.JobState == 6).ToList();
+                    var finished = list.Where(j => j.JobState != 3 && j.JobState != 4 && j.JobState != 5 && j.JobState != 6)
+                                       .OrderByDescending(j => j.CompletedTime != DateTime.MaxValue ? j.CompletedTime : j.CreatedTime)
+                                       .Take(50)
+                                       .ToList();
+
+                    removed += list.Count - active.Count - finished.Count;
+                    list.Clear();
+                    list.AddRange(active);
+                    list.AddRange(finished);
+                }
+            }
+
+            if (removed > 0)
+            {
+                Log($"自动重启：已清理 {removed} 条过期作业记录");
+                try
+                {
+                    PersistJobHistory();
+                }
+                catch
+                {
+                    // 忽略持久化失败
+                }
+            }
         }
         public (bool Success, string Message) StartIppService()
         {
@@ -521,13 +620,21 @@ namespace IppServer.Host
 
             Task.Run(async () =>
             {
-                await Task.Delay(1000).ConfigureAwait(false);
-                lock (_serviceStateLock)
+                try
                 {
-                    _ippServiceEnabled = true;
+                    // 真正重启监听与发现服务（不退出进程）
+                    await SoftRestartAsync(0).ConfigureAwait(false);
                 }
-                Log("IPP 服务已重启。");
-                NotifyIppServiceStateChanged(true);
+                finally
+                {
+                    lock (_serviceStateLock)
+                    {
+                        _ippServiceEnabled = true;
+                    }
+
+                    Log("IPP 服务已重启。");
+                    NotifyIppServiceStateChanged(true);
+                }
             });
 
             return (true, wasRunning ? "IPP 服务正在重启。" : "IPP 服务已启动。");

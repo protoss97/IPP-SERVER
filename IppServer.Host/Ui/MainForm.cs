@@ -773,7 +773,7 @@ namespace IppServer.Host.Ui
 
             panel.Controls.Add(new Label
             {
-                Text = "分钟重启服务（0=禁用）：服务运行超过该时长后，会在空闲时自动重启以释放缓存、恢复监听",
+                Text = "分钟重启服务（0=禁用）：运行超过该时长后，在空闲时重启打印服务以释放缓存、恢复监听（不退出程序）",
                 AutoSize = true,
                 Margin = new Padding(0, 6, 0, 0)
             });

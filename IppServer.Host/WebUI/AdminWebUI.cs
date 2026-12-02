@@ -1686,7 +1686,7 @@ function renderSystemSettings(data, container) {
     html += '<div class=""form-group"" style=""margin-top: 12px;"">';
     html += '<label for=""setting-restart-minutes"">自动重启间隔（分钟，0 = 禁用）</label>';
     html += '<input type=""number"" id=""setting-restart-minutes"" min=""0"" max=""1440"" value=""' + (data.restartMinutes === undefined || data.restartMinutes === null ? 60 : data.restartMinutes) + '"" style=""max-width: 160px;"">';
-    html += '<div style=""color: #666; font-size: 12px; margin-top: 5px;"">服务运行超过该时长后，会在空闲时自动重启以释放缓存、恢复监听（默认 60 分钟）</div>';
+    html += '<div style=""color: #666; font-size: 12px; margin-top: 5px;"">运行超过该时长后，在空闲时重启打印服务（监听 + 发现服务 + 缓存），程序本身不退出（默认 60 分钟）</div>';
     html += '</div>';
     html += '<div class=""form-group"" style=""margin-top: 12px;"">';
     html += '<label for=""setting-log-size"">日志单文件上限（KB）</label>';
