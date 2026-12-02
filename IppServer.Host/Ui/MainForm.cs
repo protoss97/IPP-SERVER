@@ -64,6 +64,7 @@ namespace IppServer.Host.Ui
         private readonly Button _stopButton = new Button();
         private readonly Button _saveButton = new Button();
         private readonly Button _installServiceButton = new Button();
+        private readonly Button _restartSpoolerButton = new Button();
         private readonly CheckBox _autoStartCheckBox = new CheckBox();
         private readonly CheckBox _runOnBootCheckBox = new CheckBox();
         private readonly CheckBox _enableMdnsCheckBox = new CheckBox();
@@ -730,7 +731,10 @@ namespace IppServer.Host.Ui
             _saveButton.Text = "保存配置";
             _installServiceButton.Text = "设置管理员密码";
 
+            _restartSpoolerButton.Text = "重启打印后台";
+
             buttonsPanel.Controls.Add(_installServiceButton);
+            buttonsPanel.Controls.Add(_restartSpoolerButton);
             buttonsPanel.Controls.Add(_saveButton);
             buttonsPanel.Controls.Add(_stopButton);
             buttonsPanel.Controls.Add(_startButton);
@@ -1379,6 +1383,7 @@ namespace IppServer.Host.Ui
             _stopButton.Click += (_, _) => StopIppServiceFromUi();
             _saveButton.Click += (_, _) => SaveSettings();
             _installServiceButton.Click += (_, _) => SetAdminPassword();
+            _restartSpoolerButton.Click += (_, _) => RestartPrintSpooler();
             _installedPrintersListBox.SelectedIndexChanged += (_, _) => SuggestQueueNameFromSelection(force: true);
             _installedPrintersListBox.MouseDoubleClick += (_, _) =>
             {
@@ -2450,6 +2455,124 @@ namespace IppServer.Host.Ui
             UpdateTrayMenuState();
         }
 
+        /// <summary>
+        /// 重启打印后台处理程序（Spooler）。需要输入 WEB 管理员密码二次确认，
+        /// 因为该操作会中断本机所有正在打印的任务。
+        /// </summary>
+        private void RestartPrintSpooler()
+        {
+            var password = PromptForPassword(
+                "重启打印后台处理程序",
+                "重启打印后台会中断本机所有正在进行的打印任务（包括其他程序的打印）。\r\n\r\n请输入 WEB 管理员密码以确认：");
+
+            if (password == null)
+            {
+                return;   // 用户取消
+            }
+
+            string error;
+            if (!Printing.SpoolerController.VerifyAdminPassword(password, out error))
+            {
+                MessageBox.Show(error, "重启打印后台", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var confirm = MessageBox.Show(
+                "确定要重启打印后台处理程序（Print Spooler）吗？\r\n\r\n" +
+                "· 所有正在打印的任务会被中断\r\n" +
+                "· 卡住的打印任务会被清除\r\n" +
+                "· 过程中约 3~10 秒无法打印\r\n\r\n" +
+                "该操作通常用于解决打印机脱机、任务卡死、驱动异常等问题。",
+                "确认重启打印后台",
+                MessageBoxButtons.OKCancel,
+                MessageBoxIcon.Question);
+
+            if (confirm != DialogResult.OK)
+            {
+                return;
+            }
+
+            Cursor = Cursors.WaitCursor;
+            _restartSpoolerButton.Enabled = false;
+            try
+            {
+                AppendLog("正在重启打印后台处理程序（用户手动触发）...");
+                var result = Printing.SpoolerController.Restart();
+                AppendLog(result.Success ? ("打印后台处理程序已重启：" + result.Message) : ("重启打印后台失败：" + result.Message));
+
+                MessageBox.Show(
+                    result.Message,
+                    "重启打印后台",
+                    MessageBoxButtons.OK,
+                    result.Success ? MessageBoxIcon.Information : MessageBoxIcon.Error);
+            }
+            finally
+            {
+                _restartSpoolerButton.Enabled = true;
+                Cursor = Cursors.Default;
+            }
+        }
+
+        /// <summary>弹出密码输入框；取消时返回 null</summary>
+        private string PromptForPassword(string title, string prompt)
+        {
+            using (var form = new Form())
+            {
+                form.Text = title;
+                form.FormBorderStyle = FormBorderStyle.FixedDialog;
+                form.StartPosition = FormStartPosition.CenterParent;
+                form.MaximizeBox = false;
+                form.MinimizeBox = false;
+                form.ClientSize = new Size(430, 190);
+                form.ShowInTaskbar = false;
+
+                var promptLabel = new Label
+                {
+                    Text = prompt,
+                    Left = 16,
+                    Top = 14,
+                    Width = 398,
+                    Height = 62
+                };
+
+                var passwordBox = new TextBox
+                {
+                    Left = 16,
+                    Top = 86,
+                    Width = 398,
+                    UseSystemPasswordChar = true
+                };
+
+                var okButton = new Button
+                {
+                    Text = "确定",
+                    DialogResult = DialogResult.OK,
+                    Left = 246,
+                    Top = 128,
+                    Width = 80
+                };
+
+                var cancelButton = new Button
+                {
+                    Text = "取消",
+                    DialogResult = DialogResult.Cancel,
+                    Left = 334,
+                    Top = 128,
+                    Width = 80
+                };
+
+                form.Controls.Add(promptLabel);
+                form.Controls.Add(passwordBox);
+                form.Controls.Add(okButton);
+                form.Controls.Add(cancelButton);
+
+                form.AcceptButton = okButton;
+                form.CancelButton = cancelButton;
+                form.ActiveControl = passwordBox;
+
+                return form.ShowDialog(this) == DialogResult.OK ? passwordBox.Text : null;
+            }
+        }
         private void SetAdminPassword()
         {
             var settings = Configuration.AppSettingsStore.Load();

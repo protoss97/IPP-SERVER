@@ -1004,6 +1004,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
         <button id=""btnStartService"" class=""btn btn-primary"" onclick=""controlService('start')"" {(isRunning ? "disabled" : "")}>启动服务</button>
         <button id=""btnStopService"" class=""btn btn-danger"" onclick=""controlService('stop')"" {(!isRunning ? "disabled" : "")}>停止服务</button>
         <button id=""btnRestartService"" class=""btn btn-warning"" onclick=""controlService('restart')"" {(!isRunning ? "disabled" : "")}>重启服务</button>
+        <button id=""btnRestartSpooler"" class=""btn btn-warning"" onclick=""restartSpooler()"" title=""重启 Windows 打印后台处理程序（会中断本机所有打印任务）"">重启打印后台</button>
     </div>
     <div class=""form-group"" style=""margin-top: 30px;"">
         <label>TCP/IP打印服务状态</label>
@@ -3095,6 +3096,34 @@ function removeTcpTask(index, printerName) {
         });
 }
 
+// 重启打印后台处理程序：需输入 WEB 管理员密码二次确认
+function restartSpooler() {
+    var password = prompt('重启打印后台会中断本机所有正在进行的打印任务（包括其他程序的打印）。\n\n请输入 WEB 管理员密码以确认：');
+    if (password === null) { return; }
+    if (!password) { alert('请输入管理员密码'); return; }
+
+    var btn = document.getElementById('btnRestartSpooler');
+    if (btn) { btn.disabled = true; btn.textContent = '重启中…'; }
+
+    fetch(getSystemApiBase() + '/spooler/restart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: password })
+    })
+    .then(function (response) {
+        return response.json().then(function (data) { return { ok: response.ok, data: data }; });
+    })
+    .then(function (result) {
+        if (btn) { btn.disabled = false; btn.textContent = '重启打印后台'; }
+        alert(result.data.message || (result.ok ? '已重启' : '重启失败'));
+        if (result.ok) { setTimeout(function () { location.reload(); }, 1500); }
+    })
+    .catch(function (error) {
+        if (btn) { btn.disabled = false; btn.textContent = '重启打印后台'; }
+        alert('重启失败：' + error.message);
+    });
+}
+
 function controlService(action) {
     if (!action) {
         return;
@@ -3854,6 +3883,15 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                 }
             }
             
+            if (remainingPath == "spooler/restart")
+            {
+                if (string.Equals(request.HttpMethod, "POST", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleRestartSpoolerAsync(request, response).ConfigureAwait(false);
+                    return;
+                }
+            }
+
             if (remainingPath == "logs")
             {
                 if (string.Equals(request.HttpMethod, "GET", StringComparison.OrdinalIgnoreCase))
@@ -4321,6 +4359,63 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
             return result;
         }
 
+        /// <summary>
+        /// 重启打印后台处理程序（Spooler）。需要 POST {"password":"..."} 校验管理员密码，
+        /// 因为该操作会中断本机所有打印任务。
+        /// </summary>
+        private async Task HandleRestartSpoolerAsync(HttpListenerRequest request, HttpListenerResponse response)
+        {
+            try
+            {
+                var bodyBytes = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
+                var bodyText = Encoding.UTF8.GetString(bodyBytes ?? Array.Empty<byte>());
+                var data = ParseJsonToDictionary(bodyText);
+                var password = data != null && data.ContainsKey("password") ? data["password"]?.ToString() : null;
+
+                string error;
+                if (!Printing.SpoolerController.VerifyAdminPassword(password, out error))
+                {
+                    Log("重启打印后台被拒绝：" + error);
+                    await WriteJsonResponse(response, HttpStatusCode.Forbidden, new Dictionary<string, object>
+                    {
+                        ["success"] = false,
+                        ["message"] = error
+                    }).ConfigureAwait(false);
+                    return;
+                }
+
+                Log("正在重启打印后台处理程序（Web 管理界面触发）...");
+                var result = await Task.Run(() => Printing.SpoolerController.Restart()).ConfigureAwait(false);
+
+                Log(result.Success
+                    ? "打印后台处理程序已重启：" + result.Message
+                    : "重启打印后台失败：" + result.Message);
+
+                await WriteJsonResponse(response,
+                    result.Success ? HttpStatusCode.OK : HttpStatusCode.InternalServerError,
+                    new Dictionary<string, object>
+                    {
+                        ["success"] = result.Success,
+                        ["message"] = result.Message
+                    }).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log("重启打印后台异常：" + ex.Message);
+                try
+                {
+                    await WriteJsonResponse(response, HttpStatusCode.InternalServerError, new Dictionary<string, object>
+                    {
+                        ["success"] = false,
+                        ["message"] = ex.Message
+                    }).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 响应已发出
+                }
+            }
+        }
         private async Task HandleGetSystemLogsAsync(HttpListenerResponse response)
         {
             try

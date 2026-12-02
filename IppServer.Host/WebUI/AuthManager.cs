@@ -154,7 +154,7 @@ namespace IppServer.Host.WebUI
         /// <summary>
         /// 验证密码
         /// </summary>
-        private static bool VerifyPassword(string password, string passwordHash)
+        public static bool VerifyPassword(string password, string passwordHash)
         {
             if (string.IsNullOrEmpty(password) || string.IsNullOrEmpty(passwordHash))
             {
