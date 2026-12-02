@@ -733,6 +733,16 @@ namespace IppServer.Host.Ui
 
             _restartSpoolerButton.Text = "重启打印后台";
 
+            // 按钮随文字自适应宽度：避免"重启打印后台"这类较长文字被截断
+            foreach (var bottomButton in new[] { _startButton, _stopButton, _saveButton, _installServiceButton, _restartSpoolerButton })
+            {
+                bottomButton.AutoSize = true;
+                bottomButton.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                bottomButton.MinimumSize = new Size(96, 27);
+                bottomButton.Margin = new Padding(4, 2, 4, 2);
+                bottomButton.Padding = new Padding(8, 0, 8, 0);
+            }
+
             buttonsPanel.Controls.Add(_installServiceButton);
             buttonsPanel.Controls.Add(_restartSpoolerButton);
             buttonsPanel.Controls.Add(_saveButton);
