@@ -37,7 +37,7 @@ namespace IppServer.Host.WebUI
             get
             {
                 var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-                return version == null ? "2.0.0" : $"{version.Major}.{version.Minor}.{version.Build}";
+                return version == null ? "2.1.0" : $"{version.Major}.{version.Minor}.{version.Build}";
             }
         }
         private readonly Func<List<IppServerHost.LogEntry>> _getLogsCallback; // 获取日志回调
@@ -3397,7 +3397,7 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
             sb.AppendLine($"*Manufacturer: \"{vendor}\"");
             sb.AppendLine($"*ModelName: \"{model}\"");
             sb.AppendLine($"*ShortNickName: \"{model} (IPP Server)\"");
-            sb.AppendLine($"*NickName: \"{model} (IPP Server, 服务端渲染) v2.0.0\"");
+            sb.AppendLine($"*NickName: \"{model} (IPP Server, 服务端渲染) v{VersionText}\"");
             sb.AppendLine("*PSVersion: \"(3010.000) 0\"");
             sb.AppendLine("*LanguageLevel: \"3\"");
             sb.AppendLine("*ColorDevice: True");
