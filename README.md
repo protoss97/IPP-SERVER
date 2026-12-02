@@ -75,7 +75,7 @@ Windows ──┤              │
 - IP / MAC 访问控制（白名单 / 黑名单）
 - 日志：记录客户端 IP / MAC / 主机名 / 操作系统
 - 日志自动轮转（默认单文件 1 MB、每天 2 个、保留 2 天），可在界面调整
-- 空闲时**自动重启服务**（只重启监听与发现服务，程序不退出），避免长时间运行后服务失联
+- 空闲时**自动重启全部服务**（HTTP/IPP、mDNS、私有发现、TCP 9100），程序不退出，避免长时间运行后服务失联
 
 ### 给用户的便利
 - **公开状态页**：普通用户无需登录即可查看队列、测试打印、复制地址
@@ -419,7 +419,7 @@ IppServer.Host.exe --export-driver "HP1018" "http://192.168.1.250:631/printers/h
   "EnableTcp9100Service": false,            // TCP 9100 服务
   "TcpPrinterTasks": [],                    // 9100 任务（打印机 + 端口）
   "IpMacRestriction": { },                  // IP/MAC 访问控制
-  "ServiceRestartMinutes": 60,              // 空闲时重启服务的间隔（0=禁用；只重启服务，不退出程序）
+  "ServiceRestartMinutes": 60,              // 空闲时重启全部服务的间隔（0=禁用；程序不退出）
   "LogMaxSizeKB": 1024,                     // 日志单文件上限
   "LogRetentionDays": 2                     // 日志保留天数
 }
@@ -556,7 +556,7 @@ powershell -ExecutionPolicy Bypass -File build-installer.ps1 -SkipBuild
 - Web：客户端接入页、PPD 下载、驱动包导出（实验性）、日志问题过滤
 - 公开状态页：手机自适应、上传打印、服务器信息、常见问题
 - 原生 mDNS（不再依赖 Bonjour），修复多网卡组播发送问题
-- 日志轮转与作业缓存清理、空闲时**服务软重启**（进程不退出）
+- 日志轮转与作业缓存清理、空闲时**全部服务软重启**（HTTP/IPP + mDNS + 私有发现 + TCP 9100，进程不退出）
 - 防火墙规则自动管理（按端口增删、清理失效规则）
 - 单实例保护、端口占用友好提示
 - 新增 IPP 规范一致性自检工具

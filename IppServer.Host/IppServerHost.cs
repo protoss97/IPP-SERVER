@@ -442,7 +442,7 @@ namespace IppServer.Host
                     }
                 }
 
-                Log($"自动重启：服务已运行 {minutes} 分钟，开始重启服务（仅重启监听与发现服务，进程保持运行）");
+                Log($"自动重启：服务已运行 {minutes} 分钟，开始重启全部服务（HTTP/IPP + mDNS + 私有发现 + TCP 9100），进程不退出");
                 _ = Task.Run(() => SoftRestartAsync(minutes));
             }
             catch (Exception ex)
@@ -469,7 +469,45 @@ namespace IppServer.Host
             {
                 var stopwatch = Stopwatch.StartNew();
 
-                // 1) 停掉 mDNS 广播（会依次停止子服务）
+                // 记录 TCP 9100 之前是否在运行，重启后按原状态恢复
+                var tcpWasRunning = false;
+                try
+                {
+                    tcpWasRunning = _getTcpServiceStateCallback?.Invoke() ?? false;
+                }
+                catch
+                {
+                    tcpWasRunning = false;
+                }
+
+                // 1) 停止 TCP 9100（如有）
+                if (tcpWasRunning)
+                {
+                    try
+                    {
+                        var stopResult = _stopTcpServiceCallback?.Invoke();
+                        if (stopResult.HasValue && !stopResult.Value.Success)
+                        {
+                            Log("自动重启：停止 TCP 9100 失败（忽略）：" + stopResult.Value.Message);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log("自动重启：停止 TCP 9100 异常（忽略）：" + ex.Message);
+                    }
+                }
+
+                // 2) 停止私有 UDP 发现服务
+                try
+                {
+                    _privateDiscovery?.Stop();
+                }
+                catch (Exception ex)
+                {
+                    Log("自动重启：停止私有发现服务时出错（忽略）：" + ex.Message);
+                }
+
+                // 3) 停掉 mDNS 广播（会依次停止子服务）
                 try
                 {
                     _mdnsDiscovery?.Stop();
@@ -481,10 +519,10 @@ namespace IppServer.Host
                     Log("自动重启：停止 mDNS 时出错（忽略）：" + ex.Message);
                 }
 
-                // 2) 重启 HTTP 监听（Web 管理 / IPP / 状态页）
+                // 4) 重启 HTTP 监听（Web 管理 / IPP / 状态页 / 80 端口跳转）
                 await RestartListenerAsync().ConfigureAwait(false);
 
-                // 3) 重新启动 mDNS 广播
+                // 5) 重新启动 mDNS 广播
                 if (_enableMdnsDiscovery)
                 {
                     try
@@ -500,7 +538,19 @@ namespace IppServer.Host
                     }
                 }
 
-                // 4) 清理缓存：过期作业缓存文件 + 已完成作业列表裁剪
+                // 6) 重新启动私有 UDP 发现服务（端口可能尚未完全释放，失败重试一次）
+                if (!TryRestartPrivateDiscovery())
+                {
+                    Log("自动重启：私有发现服务重启失败，已放弃（不影响 HTTP / IPP 主链路）");
+                }
+
+                // 7) 重新启动 TCP 9100（端口可能尚未完全释放，失败重试一次）
+                if (tcpWasRunning && !TryRestartTcp9100())
+                {
+                    Log("自动重启：TCP 9100 重启失败，已放弃（可在界面手动启动）");
+                }
+
+                // 8) 清理缓存：过期作业缓存文件 + 已完成作业列表裁剪
                 try
                 {
                     CleanupJobCacheDirectory();
@@ -511,7 +561,7 @@ namespace IppServer.Host
                     Log("自动重启：清理缓存时出错（忽略）：" + ex.Message);
                 }
 
-                // 5) 回收内存（Pdfium 位图等非托管资源）
+                // 9) 回收内存（Pdfium 位图等非托管资源）
                 GC.Collect();
                 GC.WaitForPendingFinalizers();
                 GC.Collect();
@@ -519,7 +569,7 @@ namespace IppServer.Host
                 _startedAt = DateTime.Now;
                 stopwatch.Stop();
 
-                Log($"自动重启：服务重启完成，耗时 {stopwatch.Elapsed.TotalSeconds:F1} 秒（进程未退出，PID {Process.GetCurrentProcess().Id}）");
+                Log($"自动重启：服务重启完成，耗时 {stopwatch.Elapsed.TotalSeconds:F1} 秒（HTTP/IPP + mDNS + 私有发现{(tcpWasRunning ? " + TCP 9100" : string.Empty)}，进程未退出，PID {Process.GetCurrentProcess().Id}）");
             }
             catch (Exception ex)
             {
@@ -533,6 +583,65 @@ namespace IppServer.Host
             }
         }
 
+        /// <summary>重启私有 UDP 发现服务（端口可能未立即释放，最多重试 3 次）</summary>
+        private bool TryRestartPrivateDiscovery()
+        {
+            if (_privateDiscovery == null)
+            {
+                return false;
+            }
+
+            for (var attempt = 1; attempt <= 3; attempt++)
+            {
+                try
+                {
+                    _privateDiscovery.UpdateConfig(_config.BasePrefix, _config.QueueToPrinter, GetTcpTasks());
+                    _privateDiscovery.Start();
+                    Log("自动重启：私有发现服务已重启");
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    Log($"自动重启：私有发现服务第 {attempt} 次重启失败：{ex.Message}");
+                    Thread.Sleep(500);
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>重启 TCP 9100 服务（端口可能未立即释放，最多重试 3 次）</summary>
+        private bool TryRestartTcp9100()
+        {
+            var startTcp = _startTcpServiceCallback;
+            if (startTcp == null)
+            {
+                return false;
+            }
+
+            for (var attempt = 1; attempt <= 3; attempt++)
+            {
+                try
+                {
+                    var result = startTcp();
+                    if (result.Success)
+                    {
+                        Log("自动重启：TCP 9100 服务已重启");
+                        return true;
+                    }
+
+                    Log($"自动重启：TCP 9100 第 {attempt} 次重启失败：{result.Message}");
+                }
+                catch (Exception ex)
+                {
+                    Log($"自动重启：TCP 9100 第 {attempt} 次重启异常：{ex.Message}");
+                }
+
+                Thread.Sleep(700);
+            }
+
+            return false;
+        }
         /// <summary>软重启时裁剪已完成作业，避免列表无限增长占内存</summary>
         private void TrimCompletedJobsForRestart()
         {
