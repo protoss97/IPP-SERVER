@@ -696,8 +696,9 @@ namespace IppServer.Host.Ui
                 RowCount = 1,
                 Padding = new Padding(0, 8, 0, 0)
             };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            // 复选框约占 44%，按钮区占 56%：五个按钮（含较长的"重启打印后台"）才能排在一行
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 44));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 56));
 
             var optionsPanel = new FlowLayoutPanel
             {
@@ -735,6 +736,12 @@ namespace IppServer.Host.Ui
 
             // 只把新增按钮加宽到能完整显示 6 个汉字，其余按钮保持原尺寸避免换行
             _restartSpoolerButton.Width = 92;
+
+            // 收紧按钮间距，给单行留出余量
+            foreach (var bottomButton in new[] { _startButton, _stopButton, _saveButton, _installServiceButton, _restartSpoolerButton })
+            {
+                bottomButton.Margin = new Padding(2, 2, 2, 2);
+            }
 
             buttonsPanel.Controls.Add(_installServiceButton);
             buttonsPanel.Controls.Add(_restartSpoolerButton);
