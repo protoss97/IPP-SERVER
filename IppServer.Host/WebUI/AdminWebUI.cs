@@ -242,7 +242,7 @@ namespace IppServer.Host.WebUI
             var usingDefault = false;
             try
             {
-                usingDefault = Configuration.AppSettingsStore.Load().IsDefaultPassword;
+                usingDefault = AuthManager.IsDefaultPasswordHash(Configuration.AppSettingsStore.Load().AdminPasswordHash);
             }
             catch
             {
@@ -573,7 +573,7 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Ya
             var usingDefaultPassword = false;
             try
             {
-                usingDefaultPassword = Configuration.AppSettingsStore.Load().IsDefaultPassword;
+                usingDefaultPassword = AuthManager.IsDefaultPasswordHash(Configuration.AppSettingsStore.Load().AdminPasswordHash);
             }
             catch
             {
@@ -4163,12 +4163,14 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
                         }
                         // 有初始化令牌，允许设置密码，设置后删除令牌
                         settings.AdminPasswordHash = AuthManager.HashPassword(newPassword);
+                        settings.IsDefaultPassword = AuthManager.IsDefaultPasswordHash(settings.AdminPasswordHash);
                         Configuration.AdminPasswordInitializer.RemoveInitToken();
                     }
                     else
                     {
                         // 修改已有密码
                         settings.AdminPasswordHash = AuthManager.HashPassword(newPassword);
+                        settings.IsDefaultPassword = AuthManager.IsDefaultPasswordHash(settings.AdminPasswordHash);
                     }
                 }
                 

@@ -25,7 +25,7 @@ namespace IppServer.Host.Ui
     internal sealed class MainForm : Form
     {
         /// <summary>首次运行时的默认管理员密码</summary>
-        internal const string DefaultAdminPassword = "123456";
+        internal const string DefaultAdminPassword = WebUI.AuthManager.DefaultPassword;
 
         private readonly BindingList<string> _installedPrinters = new BindingList<string>();
 

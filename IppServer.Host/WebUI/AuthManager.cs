@@ -133,6 +133,24 @@ namespace IppServer.Host.WebUI
             return null;
         }
 
+        /// <summary>首次运行自动设置的默认密码</summary>
+        public const string DefaultPassword = "123456";
+
+        /// <summary>
+        /// 判断当前密码哈希是否仍是默认密码。
+        /// 由哈希直接推导（不依赖配置里的标记位），改完密码后立刻生效、不会出现状态不同步。
+        /// </summary>
+        public static bool IsDefaultPasswordHash(string passwordHash)
+        {
+            if (string.IsNullOrEmpty(passwordHash))
+            {
+                return false;
+            }
+
+            return VerifyPassword(DefaultPassword, passwordHash);
+        }
+
+
         /// <summary>
         /// 生成密码哈希（SHA256）
         /// </summary>
