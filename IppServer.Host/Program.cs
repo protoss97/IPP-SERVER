@@ -5,6 +5,7 @@ using System.Linq;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+using System.Runtime.InteropServices;
 
 namespace IppServer.Host
 {
@@ -16,6 +17,15 @@ namespace IppServer.Host
         [STAThread]
         private static void Main(string[] args)
         {
+            // 诊断模式需要控制台输出：本程序是 GUI 子系统（WinExe），
+            // 从 cmd / PowerShell 直接运行时不会自动附加父控制台，Console 输出会丢失。
+            if (args != null && args.Length >= 1
+                && args[0].StartsWith("--", StringComparison.Ordinal)
+                && !string.Equals(args[0], "--autorun", StringComparison.OrdinalIgnoreCase))
+            {
+                EnsureDiagnosticConsole();
+            }
+
             // 诊断模式：导出打印机驱动包（实验性，需要 Win8+）
             //   IppServer.Host.exe --export-driver <打印机名> <队列URI> [输出目录]
             if (args != null && args.Length >= 3
@@ -696,6 +706,61 @@ namespace IppServer.Host
             }
         }
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AttachConsole(int dwProcessId);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool AllocConsole();
+
+        private const int AttachParentProcess = -1;
+
+        /// <summary>诊断模式是否有可用的控制台输出（附加成功 / 新建成功 / 已重定向到文件）</summary>
+        private static bool _diagnosticConsoleReady;
+
+        /// <summary>诊断模式是否自己新建了控制台（从资源管理器双击启动时才会发生）</summary>
+        private static bool _diagnosticConsoleAllocated;
+
+        /// <summary>
+        /// 让诊断命令的输出可见：附加到父控制台；若没有父控制台则新建一个。
+        /// 输出已重定向到文件时保持原样（重定向本身就能正确捕获）。
+        /// </summary>
+        private static void EnsureDiagnosticConsole()
+        {
+            try
+            {
+                // 已重定向（>& file、管道）时不要动控制台，否则会抢走重定向句柄
+                if (Console.IsOutputRedirected)
+                {
+                    _diagnosticConsoleReady = true;
+                    return;
+                }
+
+                var attached = AttachConsole(AttachParentProcess);
+                var allocated = false;
+
+                if (!attached)
+                {
+                    allocated = AllocConsole();
+                }
+
+                if (attached || allocated)
+                {
+                    _diagnosticConsoleReady = true;
+                    _diagnosticConsoleAllocated = allocated;
+
+                    var stdout = new StreamWriter(Console.OpenStandardOutput()) { AutoFlush = true };
+                    Console.SetOut(stdout);
+
+                    var stderr = new StreamWriter(Console.OpenStandardError()) { AutoFlush = true };
+                    Console.SetError(stderr);
+                }
+            }
+            catch
+            {
+                // 控制台不可用时忽略，后续会回退到文件 + 弹窗
+            }
+        }
+
         /// <summary>
         /// 打印机类型与能力诊断：输出驱动、打印处理器、数据类型、v4 判定、彩色能力与最终结论。
         /// 用于现场排查"为什么提示是 GDI 打印机"、"为什么打不出彩色"。
@@ -766,6 +831,36 @@ namespace IppServer.Host
             foreach (var line in lines)
             {
                 Console.WriteLine(line);
+            }
+
+            // 同时落盘一份：控制台窗口一闪而过（或从资源管理器启动）时也能看到结果
+            try
+            {
+                var reportPath = Path.Combine(Path.GetTempPath(), "ipp-printer-kind.txt");
+                File.WriteAllLines(reportPath, lines, Encoding.UTF8);
+                Console.WriteLine("报告已保存：" + reportPath);
+            }
+            catch
+            {
+                // 写文件失败不影响控制台输出
+            }
+
+            // 完全没有可用控制台（例如从资源管理器启动且新建控制台也失败）时，用弹窗展示
+            if (!_diagnosticConsoleReady && Environment.UserInteractive)
+            {
+                MessageBox.Show(
+                    string.Join(Environment.NewLine, lines),
+                    "打印机类型诊断",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+
+            // 新分配了控制台（从资源管理器启动）时，等一下再关闭，否则窗口会一闪而过
+            if (_diagnosticConsoleAllocated && Environment.UserInteractive)
+            {
+                Console.WriteLine();
+                Console.WriteLine("按任意键关闭...");
+                try { Console.ReadKey(true); } catch { }
             }
         }
 

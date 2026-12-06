@@ -398,7 +398,8 @@ IppServer.Host.exe --ipp-selftest ipp://192.168.1.250:631/printers/hp1018 "D:\ip
 IppServer.Host.exe --export-driver "HP1018" "http://192.168.1.250:631/printers/hp1018" "D:\driver-out"
 
 :: 7) 打印机类型诊断（排查"为什么提示 GDI 不能用 9100"、"为什么打不出彩色"）
-::    不填打印机名则列出全部；建议把输出发给开发者
+::    不填打印机名则列出全部；结果同时保存到 %TEMP%\ipp-printer-kind.txt
+::    建议以管理员身份运行（程序清单要求提升权限）
 IppServer.Host.exe --printer-kind
 IppServer.Host.exe --printer-kind "HP Color LaserJet Pro 3388"
 ```
