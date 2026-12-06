@@ -3224,6 +3224,24 @@ namespace IppServer.Host.Ui
                 }
 
                 var driverName = GetDriverName(printerName);
+            // 与 PrinterKindDetector 保持一致：驱动/型号表明支持 PCL/PS，或为 v4 驱动时，不算主机型
+            if (Diagnostics.PrinterKindDetector.HasStandardPdlMarker(printerName, driverName))
+            {
+                return false;
+            }
+
+            try
+            {
+                if (Printing.PrintDriverInfo.IsV4Driver(printerName))
+                {
+                    return false;
+                }
+            }
+            catch
+            {
+                // 查询失败时继续按原有信号判断
+            }
+
 
                 // 强信号 1：打印处理器不是 winprint —— 厂商私有处理器（如 HP1020PrintProc）几乎等于主机型
                 var printProcessor = GetPrinterField(printerName, "PrintProcessor");

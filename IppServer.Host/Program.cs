@@ -70,6 +70,15 @@ namespace IppServer.Host
                 return;
             }
 
+            // 诊断模式：打印机类型与能力诊断（判断能否 9100 直通、是否支持彩色）
+            //   IppServer.Host.exe --printer-kind [打印机名]     不填则列出全部
+            if (args != null && args.Length >= 1
+                && string.Equals(args[0], "--printer-kind", StringComparison.OrdinalIgnoreCase))
+            {
+                RunPrinterKindDiagnostic(args.Length >= 2 ? args[1] : null);
+                return;
+            }
+
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             var launchedFromAutorun = args?.Any(a => string.Equals(a, "--autorun", StringComparison.OrdinalIgnoreCase)) == true;
@@ -684,6 +693,79 @@ namespace IppServer.Host
                 }
                 catch { }
                 Environment.ExitCode = 1;
+            }
+        }
+
+        /// <summary>
+        /// 打印机类型与能力诊断：输出驱动、打印处理器、数据类型、v4 判定、彩色能力与最终结论。
+        /// 用于现场排查"为什么提示是 GDI 打印机"、"为什么打不出彩色"。
+        /// </summary>
+        private static void RunPrinterKindDiagnostic(string printerName)
+        {
+            var lines = new List<string>();
+            lines.Add("打印机类型诊断  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            lines.Add(new string('-', 96));
+
+            List<string> names;
+            if (!string.IsNullOrWhiteSpace(printerName))
+            {
+                names = new List<string> { printerName.Trim() };
+            }
+            else
+            {
+                names = new List<string>();
+                foreach (var installed in System.Drawing.Printing.PrinterSettings.InstalledPrinters)
+                {
+                    var installedName = installed == null ? null : installed.ToString();
+                    if (!string.IsNullOrWhiteSpace(installedName))
+                    {
+                        names.Add(installedName);
+                    }
+                }
+            }
+
+            foreach (var name in names)
+            {
+                var kind = Diagnostics.PrinterKindDetector.Detect(name);
+
+                var v4 = false;
+                try
+                {
+                    v4 = Printing.PrintDriverInfo.IsV4Driver(name);
+                }
+                catch
+                {
+                    v4 = false;
+                }
+
+                var supportsColor = false;
+                try
+                {
+                    supportsColor = Diagnostics.PrinterCapabilityProvider.Get(name).SupportsColor;
+                }
+                catch
+                {
+                    supportsColor = false;
+                }
+
+                var pdlMarker = Diagnostics.PrinterKindDetector.HasStandardPdlMarker(name, kind.DriverName);
+
+                lines.Add("打印机：" + name);
+                lines.Add("  驱动名      ：" + (string.IsNullOrEmpty(kind.DriverName) ? "(未知)" : kind.DriverName));
+                lines.Add("  端口        ：" + (string.IsNullOrEmpty(kind.PortName) ? "(未知)" : kind.PortName));
+                lines.Add("  打印处理器  ：" + (string.IsNullOrEmpty(kind.PrintProcessor) ? "(未知)" : kind.PrintProcessor));
+                lines.Add("  数据类型    ：" + (string.IsNullOrEmpty(kind.Datatype) ? "(未知)" : kind.Datatype));
+                lines.Add("  v4 类驱动   ：" + (v4 ? "是" : "否"));
+                lines.Add("  PCL/PS 标记 ：" + (pdlMarker ? "有" : "无"));
+                lines.Add("  支持彩色    ：" + (supportsColor ? "是" : "否"));
+                lines.Add("  判定结果    ：" + (kind.IsHostBased ? "主机型(GDI)，不建议 TCP 9100" : "标准打印语言，可用 TCP 9100"));
+                lines.Add("  判定依据    ：" + kind.Reason);
+                lines.Add("");
+            }
+
+            foreach (var line in lines)
+            {
+                Console.WriteLine(line);
             }
         }
 

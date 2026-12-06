@@ -37,7 +37,7 @@ namespace IppServer.Host.WebUI
             get
             {
                 var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version;
-                return version == null ? "2.1.0" : $"{version.Major}.{version.Minor}.{version.Build}";
+                return version == null ? "2.1.1" : $"{version.Major}.{version.Minor}.{version.Build}";
             }
         }
         private readonly Func<List<IppServerHost.LogEntry>> _getLogsCallback; // 获取日志回调
@@ -3400,8 +3400,19 @@ setInterval(loadPrinters, 10000); // 每10秒刷新一次
             sb.AppendLine($"*NickName: \"{model} (IPP Server, 服务端渲染) v{VersionText}\"");
             sb.AppendLine("*PSVersion: \"(3010.000) 0\"");
             sb.AppendLine("*LanguageLevel: \"3\"");
-            sb.AppendLine("*ColorDevice: True");
-            sb.AppendLine("*DefaultColorSpace: Gray");
+        // 彩色能力按驱动真实能力声明：黑白机写 True/Gray 会让 CUPS 端出现无法使用的彩色选项
+        var ppdSupportsColor = false;
+        try
+        {
+            ppdSupportsColor = Diagnostics.PrinterCapabilityProvider.Get(printerName).SupportsColor;
+        }
+        catch
+        {
+            ppdSupportsColor = false;
+        }
+
+            sb.AppendLine($"*ColorDevice: {(ppdSupportsColor ? "True" : "False")}");
+            sb.AppendLine($"*DefaultColorSpace: {(ppdSupportsColor ? "RGB" : "Gray")}");
             sb.AppendLine("*FileSystem: False");
             sb.AppendLine("*Throughput: \"1\"");
             sb.AppendLine("*LandscapeOrientation: Plus90");

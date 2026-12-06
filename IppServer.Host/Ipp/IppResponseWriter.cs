@@ -618,10 +618,15 @@ namespace IppServer.Host.Ipp
                     }
                 }
 
+                // 彩色支持必须与打印机真实能力一致（DC_COLORDEVICE）：
+                // 黑白机只声明 monochrome，避免客户端出现"选了彩色却打不出"的假选项。
                 if (shouldInclude("print-color-mode-supported") || requestedAttributes == null)
                 {
                     WriteStringAttribute(stream, 0x44, "print-color-mode-supported", "monochrome");
-                    WriteStringAttribute(stream, 0x44, null, "color");
+                    if (capabilities != null && capabilities.SupportsColor)
+                    {
+                        WriteStringAttribute(stream, 0x44, null, "color");
+                    }
                 }
 
                 if (shouldInclude("sides-supported") || requestedAttributes == null)
@@ -747,10 +752,13 @@ namespace IppServer.Host.Ipp
                     WriteIntAttribute(stream, 0x23, null, 5); // draft
                 }
 
-                // 颜色模式默认值
+                // 颜色模式默认值：必须与真实能力一致。
+                // 旧实现写死 monochrome，导致遵守 IPP 的驱动（如 HP UPD PCL6）创建打印机时
+                // 把 DEVMODE 默认成灰度，彩色打印机也只能打出黑白。
                 if (shouldInclude("print-color-mode-default"))
                 {
-                    WriteStringAttribute(stream, 0x44, "print-color-mode-default", "monochrome");
+                    var defaultColorMode = (capabilities != null && capabilities.SupportsColor) ? "color" : "monochrome";
+                    WriteStringAttribute(stream, 0x44, "print-color-mode-default", defaultColorMode);
                 }
 
                 // 多文档处理

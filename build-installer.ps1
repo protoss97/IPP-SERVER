@@ -23,7 +23,7 @@ if (-not (Test-Path (Join-Path $root "IPPServer.sln"))) {
 $project = Join-Path $root "IppServer.Host"
 $output = Join-Path $project "bin\Release\net47"
 $dist = Join-Path $root "dist"
-$version = "2.1.0"
+$version = "2.1.1"
 
 function Write-Step($text) {
     Write-Host ""

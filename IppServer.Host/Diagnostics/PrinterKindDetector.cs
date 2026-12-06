@@ -48,6 +48,32 @@ namespace IppServer.Host.Diagnostics
         private static readonly ConcurrentDictionary<string, Result> Cache =
             new ConcurrentDictionary<string, Result>(StringComparer.OrdinalIgnoreCase);
 
+        /// <summary>
+        /// 标准打印语言标记：驱动名/型号中出现这些词，说明设备支持 PCL/PS 等设备级语言，
+        /// 客户端用同款驱动即可走 RAW 9100，不应按主机型(GDI)拦截。
+        /// 注意：只匹配 "PCL6/PCL 6/PCL5/PCL-XL/PCL3/PostScript" 这类明确写法，避免误伤。
+        /// </summary>
+        private static readonly string[] StandardPdlMarkers =
+        {
+            "pcl6", "pcl 6", "pcl5", "pcl 5", "pcl-xl", "pclxl", "pcl3",
+            "postscript", "ps level", "ps3"
+        };
+
+        /// <summary>驱动名/型号是否表明支持标准打印语言（PCL/PS）</summary>
+        internal static bool HasStandardPdlMarker(string printerName, string driverName)
+        {
+            var text = ((driverName ?? string.Empty) + " " + (printerName ?? string.Empty)).ToLowerInvariant();
+            foreach (var marker in StandardPdlMarkers)
+            {
+                if (text.IndexOf(marker, StringComparison.Ordinal) >= 0)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
         public static Result DetectCached(string printerName)
         {
             if (string.IsNullOrWhiteSpace(printerName))
@@ -97,6 +123,30 @@ namespace IppServer.Host.Diagnostics
                 // 因此这里明确标记为无法判定，由调用方决定策略。
                 result.Reason = "无法读取打印机信息";
                 return result;
+            }
+
+            // 信号 0（最强，压过其余信号）：驱动名/型号表明是标准打印语言（PCL/PS）
+            // 修复：HP UPD PCL6 这类驱动自带厂商打印处理器，旧逻辑会误判为主机型并禁用 9100。
+            if (HasStandardPdlMarker(printerName, result.DriverName))
+            {
+                result.IsHostBased = false;
+                result.Reason = "驱动/型号表明支持标准打印语言（" + (string.IsNullOrEmpty(result.DriverName) ? printerName : result.DriverName) + "）";
+                return result;
+            }
+
+            // 信号 0b：v4 类驱动（客户端发 XPS，本服务走 XPS_PASS 直通）同样不属于主机型
+            try
+            {
+                if (Printing.PrintDriverInfo.IsV4Driver(printerName))
+                {
+                    result.IsHostBased = false;
+                    result.Reason = "驱动为 v4 类驱动（支持 XPS 直通）";
+                    return result;
+                }
+            }
+            catch
+            {
+                // 查询失败时继续按后续信号判断
             }
 
             // 信号 1：打印处理器不是 winprint

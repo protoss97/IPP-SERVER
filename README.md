@@ -4,7 +4,7 @@
 
 支持 **Windows / Linux（麒麟、UOS）/ macOS / iOS / 部分 Android**，支持**手机浏览器直接上传打印**，无需在每台电脑上折腾共享设置。
 
-当前版本：**2.1.0**
+当前版本：**2.1.1**
 
 ---
 
@@ -104,7 +104,7 @@ Windows ──┤              │
 
 ### 4.0 安装包（推荐）
 
-双击 `IppServerSetup-2.1.0.exe`：
+双击 `IppServerSetup-2.1.1.exe`：
 
 1. 安装程序会自动选择安装位置：**D 盘存在且剩余空间 ≥ 300 MB 时装到 `D:\Program Files\IPP Server`，否则装到 `C:\Program Files\IPP Server`**（安装界面可手动修改）
 2. 自动创建开始菜单和桌面快捷方式，名称为 **「打印机共享」**
@@ -396,6 +396,11 @@ IppServer.Host.exe --ipp-selftest ipp://192.168.1.250:631/printers/hp1018 "D:\ip
 
 :: 6) 驱动包导出（实验性，Win8+）
 IppServer.Host.exe --export-driver "HP1018" "http://192.168.1.250:631/printers/hp1018" "D:\driver-out"
+
+:: 7) 打印机类型诊断（排查"为什么提示 GDI 不能用 9100"、"为什么打不出彩色"）
+::    不填打印机名则列出全部；建议把输出发给开发者
+IppServer.Host.exe --printer-kind
+IppServer.Host.exe --printer-kind "HP Color LaserJet Pro 3388"
 ```
 
 > `--ipp-selftest` 会校验：版本号、状态码、属性类型与长度、集合结构、dateTime 格式、
@@ -545,12 +550,18 @@ powershell -ExecutionPolicy Bypass -File build-installer.ps1 -SkipBuild
 
 | 文件 | 说明 |
 |---|---|
-| `IppServerSetup-2.1.0.exe` | 安装包（约 5.9 MB） |
-| `IppServer-2.1.0-portable.zip` | 绿色版（解压即用，约 7.1 MB） |
+| `IppServerSetup-2.1.1.exe` | 安装包（约 5.9 MB） |
+| `IppServer-2.1.1-portable.zip` | 绿色版（解压即用，约 7.1 MB） |
 
 需要 Inno Setup 5/6（脚本兼容两者），默认会自动查找常见安装路径，也可用 `-IsccPath` 指定。
 
 ## 15. 版本历史
+
+### v2.1.1
+- **修复彩色打印变黑白**：`print-color-mode-default` 之前写死 `monochrome`，遵守 IPP 的驱动（如 HP UPD PCL6）据此把 DEVMODE 默认成灰度，彩色打印机只能打出黑白。现按 `DC_COLORDEVICE` 真实能力给默认值
+- **彩色声明收紧**：黑白机不再声明 `print-color-mode-supported=color`；生成的 PPD 按真实能力写 `*ColorDevice` / `*DefaultColorSpace`
+- **修复新机型被误判 GDI**：9100 判定新增"标准打印语言"证据（驱动名/型号含 PCL6/PCL5/PCL-XL/PostScript）与 v4 类驱动判断，优先级高于打印处理器；此前 HP UPD PCL6 因厂商打印处理器被误判为主机型而无法启用 9100
+- **新增诊断命令** `--printer-kind [打印机名]`：输出驱动、打印处理器、数据类型、v4/PCL 判定、彩色能力与最终结论，便于现场排查
 
 ### v2.1.0
 - **修复自动重启**：由"重启进程"改为**服务软重启**（HTTP/IPP + mDNS + 私有发现 + TCP 9100），进程不再退出；此前与单实例保护冲突会导致程序彻底停摆
