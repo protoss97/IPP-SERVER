@@ -2306,17 +2306,17 @@ namespace IppServer.Host
                     // 与 Print-Job 保持一致：PDF 走服务端渲染（CUPS 常用 Create-Job + Send-Document 提交）
                     if (IsPdfPayload(ippRequest.DocumentData))
                     {
-                        var pages = Printing.PdfRenderer.PrintPdf(ippRequest.DocumentData, printerName, docName, 300);
+                        var pages = Printing.PdfRenderer.PrintPdf(ippRequest.DocumentData, printerName, docName, 300, Log);
                         Log($"[{clientIp}] PDF 服务端渲染完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
                     else if (Printing.UrfRasterRenderer.IsUrf(ippRequest.DocumentData))
                     {
-                        var pages = Printing.UrfRasterRenderer.PrintUrf(ippRequest.DocumentData, printerName, docName);
+                        var pages = Printing.UrfRasterRenderer.PrintUrf(ippRequest.DocumentData, printerName, docName, Log);
                         Log($"[{clientIp}] URF（Apple Raster）解码打印完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
                     else if (IsPwgRasterPayload(ippRequest.DocumentData))
                     {
-                        var pages = Printing.PwgRasterRenderer.PrintPwg(ippRequest.DocumentData, printerName, docName);
+                        var pages = Printing.PwgRasterRenderer.PrintPwg(ippRequest.DocumentData, printerName, docName, Log);
                         Log($"[{clientIp}] PWG Raster 解码打印完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
                     else
@@ -2647,19 +2647,21 @@ namespace IppServer.Host
                 switch (kind)
                 {
                     case WebUploadKind.Pdf:
-                        pages = Printing.PdfRenderer.PrintPdf(data, printerName, docName, 300);
+                        pages = Printing.PdfRenderer.PrintPdf(data, printerName, docName, 300, Log);
                         break;
                     case WebUploadKind.Urf:
-                        pages = Printing.UrfRasterRenderer.PrintUrf(data, printerName, docName);
+                        pages = Printing.UrfRasterRenderer.PrintUrf(data, printerName, docName, Log);
                         break;
                     case WebUploadKind.Pwg:
-                        pages = Printing.PwgRasterRenderer.PrintPwg(data, printerName, docName);
+                        pages = Printing.PwgRasterRenderer.PrintPwg(data, printerName, docName, Log);
                         break;
                     case WebUploadKind.Image:
-                        pages = Printing.PwgRasterRenderer.PrintBitmaps(LoadImagePages(data), printerName, docName);
+                        // 图片沿用“适应纸张并居中”，与照片打印程序观感一致
+                        pages = Printing.PwgRasterRenderer.PrintBitmaps(LoadImagePages(data), printerName, docName, Printing.BitmapSizing.FitToPaper, Log);
                         break;
                     case WebUploadKind.Text:
-                        pages = Printing.PwgRasterRenderer.PrintBitmaps(RenderTextPages(DecodeText(data)), printerName, docName);
+                        // 文本页本身按 A4 @100dpi 生成（826x1169px），按实际大小输出即 A4 满页
+                        pages = Printing.PwgRasterRenderer.PrintBitmaps(RenderTextPages(DecodeText(data)), printerName, docName, Printing.BitmapSizing.Physical, Log);
                         break;
                     default:
                         throw new NotSupportedException("不支持的文件类型");
@@ -2792,7 +2794,9 @@ namespace IppServer.Host
         /// <summary>把纯文本排版成 A4 位图页面（无需 PDF 生成库）</summary>
         private static List<System.Drawing.Bitmap> RenderTextPages(string text)
         {
-            const int pageWidth = 826;    // A4 @ 96dpi
+            // 826x1169px ÷ 100dpi = 8.26x11.69 英寸 = A4，配合 BitmapSizing.Physical 正好满页 A4
+            const int pageDpi = 100;
+            const int pageWidth = 826;
             const int pageHeight = 1169;
             const int margin = 60;
             const int lineHeight = 22;
@@ -2810,6 +2814,7 @@ namespace IppServer.Host
                 for (var offset = 0; offset < lines.Length; offset += linesPerPage)
                 {
                     var page = new System.Drawing.Bitmap(pageWidth, pageHeight);
+                    page.SetResolution(pageDpi, pageDpi);
                     using (var graphics = System.Drawing.Graphics.FromImage(page))
                     {
                         graphics.Clear(System.Drawing.Color.White);
@@ -3938,19 +3943,19 @@ namespace IppServer.Host
                         // PDF：服务端渲染后用本机驱动打印（客户端无需安装驱动）
                         if (IsPdfPayload(documentData))
                         {
-                            var pages = Printing.PdfRenderer.PrintPdf(documentData, printerName, docName, 300);
+                            var pages = Printing.PdfRenderer.PrintPdf(documentData, printerName, docName, 300, Log);
                             spoolerJobId = 0;
                             Log($"[{clientIp}] PDF 服务端渲染完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
                         }
                         else if (Printing.UrfRasterRenderer.IsUrf(documentData))
                         {
-                            var pages = Printing.UrfRasterRenderer.PrintUrf(documentData, printerName, docName);
+                            var pages = Printing.UrfRasterRenderer.PrintUrf(documentData, printerName, docName, Log);
                             spoolerJobId = 0;
                             Log($"[{clientIp}] URF（Apple Raster）解码打印完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
                         }
                         else if (IsPwgRasterPayload(documentData))
                         {
-                            var pages = Printing.PwgRasterRenderer.PrintPwg(documentData, printerName, docName);
+                            var pages = Printing.PwgRasterRenderer.PrintPwg(documentData, printerName, docName, Log);
                             spoolerJobId = 0;
                             Log($"[{clientIp}] PWG Raster 解码打印完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
                         }

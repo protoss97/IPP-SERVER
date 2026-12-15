@@ -40,7 +40,12 @@ AppMutex=Global\IppServerHost.SingleInstance.6F2B1C4A
 ShowLanguageDialog=no
 
 [Languages]
+; 简体中文语言包为 Inno Setup 非官方翻译，官方安装包不含。
+; 下载 ChineseSimplified.isl 并复制为 <Inno Setup>\Languages\ChineseSimp.isl 即可启用。
+; 缺失时，build-installer.ps1 会传入 /DChineseISL 关闭该语言，安装界面回退英文。
+#ifdef ChineseISL
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimp.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
@@ -69,10 +74,18 @@ Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows
 
 [Code]
 
+// Inno Setup 6 移除了 PChar，改用 String + ...W 系列 API；5.x 保持原写法，两边都能编译。
+#if VER >= EncodeVer(6,0,0)
+function GetDiskFreeSpaceW(lpRootPathName: String;
+  var lpSectorsPerCluster, lpBytesPerSector,
+      lpNumberOfFreeClusters, lpTotalNumberOfClusters: DWORD): BOOL;
+  external 'GetDiskFreeSpaceW@kernel32.dll stdcall';
+#else
 function GetDiskFreeSpaceA(lpRootPathName: PChar;
   var lpSectorsPerCluster, lpBytesPerSector,
       lpNumberOfFreeClusters, lpTotalNumberOfClusters: DWORD): BOOL;
   external 'GetDiskFreeSpaceA@kernel32.dll stdcall';
+#endif
 
 function DriveHasEnoughSpace(const Root: String; const MinMB: Integer): Boolean;
 var
@@ -80,7 +93,11 @@ var
   FreeMB: Double;
 begin
   Result := False;
+#if VER >= EncodeVer(6,0,0)
+  if GetDiskFreeSpaceW(Root, SectorsPerCluster, BytesPerSector, FreeClusters, TotalClusters) then
+#else
   if GetDiskFreeSpaceA(PChar(Root), SectorsPerCluster, BytesPerSector, FreeClusters, TotalClusters) then
+#endif
   begin
     FreeMB := Double(SectorsPerCluster) * Double(BytesPerSector) * Double(FreeClusters) / 1024 / 1024;
     Result := FreeMB >= MinMB;

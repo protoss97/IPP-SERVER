@@ -33,9 +33,14 @@ function Write-Step($text) {
 # ---------- 1. 编译 ----------
 if (-not $SkipBuild) {
     Write-Step "编译解决方案（Release / net47）"
+    # dotnet 可能向 stderr 输出提示信息，临时放宽错误策略，改由退出码判断
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     & dotnet build (Join-Path $root "IPPServer.sln") -c Release -t:Rebuild -v q -nologo
-if ($isccExitCode -ne 0) {
-        throw "编译失败"
+    $buildExitCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($buildExitCode -ne 0) {
+        throw "编译失败（dotnet build 退出码 $buildExitCode）"
     }
 }
 
@@ -71,6 +76,19 @@ if (-not $iscc) {
 }
 Write-Host "  使用：$iscc"
 
+# 简体中文是 Inno Setup 的非官方语言包，官方安装包不带。
+# 有 ChineseSimp.isl 就编译中文版界面，没有就用 /DChineseISL 关掉中文，回退英文。
+$chineseIsl = Join-Path (Split-Path $iscc) "Languages\ChineseSimp.isl"
+$isccArgs = @()
+if (Test-Path $chineseIsl) {
+    $isccArgs += "/DChineseISL=1"
+    Write-Host "  语言：简体中文 + 英文"
+} else {
+    Write-Host "  语言：英文（未找到 $chineseIsl）" -ForegroundColor Yellow
+    Write-Host "        需要中文安装界面时，下载 Inno Setup 非官方简体中文语言包 ChineseSimplified.isl，" -ForegroundColor Yellow
+    Write-Host "        复制为上面这个路径后重新打包即可" -ForegroundColor Yellow
+}
+
 # ---------- 3. 生成安装包 ----------
 Write-Step "生成安装包"
 if (-not (Test-Path $dist)) {
@@ -86,7 +104,7 @@ Write-Host "  脚本：$issPath"
 # ISCC 会向 stderr 输出提示信息，临时放宽错误策略避免被 Stop 误判
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-& $iscc $issPath
+& $iscc @isccArgs $issPath
 $isccExitCode = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
 if ($isccExitCode -ne 0) {

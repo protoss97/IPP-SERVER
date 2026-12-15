@@ -46,15 +46,18 @@ namespace IppServer.Host.Printing
 
         /// <summary>
         /// 把 PDF 打印到指定打印机（逐页渲染、逐页打印，避免大文档占用过多内存）。
+        ///
+        /// 输出语义：按 PDF 页面的真实物理尺寸 1:1 打印，纸比页面大时贴左上角，
+        /// 页面比纸大时才缩小，绝不放大（与 IPP 声明的 pdf-fit-to-page-default=false 一致）。
         /// </summary>
-        public static int PrintPdf(byte[] pdf, string printerName, string documentName, int dpi = 300)
+        public static int PrintPdf(byte[] pdf, string printerName, string documentName, int dpi = 300, Action<string> log = null)
         {
             // 重要：GDI+ 的 PrintDocument.Print() 在多数打印机驱动上要求 STA 线程。
             // 从线程池（MTA，例如 HttpListener 回调 / Task.Run）直接调用会出现
             // "调用成功返回、但打印机毫无反应"的静默失败（实测踩坑）。
             if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA)
             {
-                return PrintPdfCore(pdf, printerName, documentName, dpi);
+                return PrintPdfCore(pdf, printerName, documentName, dpi, log);
             }
 
             var result = 0;
@@ -63,7 +66,7 @@ namespace IppServer.Host.Printing
             {
                 try
                 {
-                    result = PrintPdfCore(pdf, printerName, documentName, dpi);
+                    result = PrintPdfCore(pdf, printerName, documentName, dpi, log);
                 }
                 catch (Exception ex)
                 {
@@ -84,7 +87,7 @@ namespace IppServer.Host.Printing
             return result;
         }
 
-        private static int PrintPdfCore(byte[] pdf, string printerName, string documentName, int dpi)
+        private static int PrintPdfCore(byte[] pdf, string printerName, string documentName, int dpi, Action<string> log)
         {
             if (pdf == null || pdf.Length == 0)
             {
@@ -105,6 +108,12 @@ namespace IppServer.Host.Printing
                     printDocument.PrinterSettings.PrinterName = printerName;
                     printDocument.DocumentName = string.IsNullOrWhiteSpace(documentName) ? "IPP PDF Job" : documentName;
 
+                    // 关键：页边距清零、坐标以整张纸为基准。
+                    // PrintDocument 默认 Margins = 1 英寸，之前按 e.MarginBounds 缩放，
+                    // 导致 A4 内容被打成 75.8%（现场"小了一圈"）。
+                    printDocument.OriginAtMargins = false;
+                    printDocument.DefaultPageSettings.Margins = new Margins(0, 0, 0, 0);
+
                     if (!printDocument.PrinterSettings.IsValid)
                     {
                         throw new InvalidOperationException($"打印机 [{printerName}] 不可用");
@@ -114,19 +123,32 @@ namespace IppServer.Host.Printing
 
                     printDocument.PrintPage += (sender, e) =>
                     {
-                        using (var bitmap = RenderPage(document, currentPage, dpi))
+                        var pageIndex = currentPage;
+
+                        // 页面物理尺寸：PDF 页面单位是点（1/72 英寸），换算成 1/100 英寸。
+                        // 与渲染 dpi 无关，所以渲染成 300dpi 也不会改变出纸尺寸。
+                        var pageSize = document.PageSizes[pageIndex];
+                        var pageWidth = (float)(pageSize.Width / 72.0 * 100.0);
+                        var pageHeight = (float)(pageSize.Height / 72.0 * 100.0);
+
+                        var paper = e.PageBounds;   // 整张纸（打印机默认纸）
+                        var target = PrintSizing.PhysicalTopLeft(paper, pageWidth, pageHeight);
+
+                        if (pageIndex == 0 && log != null)
                         {
-                            // 按页面可打印区域等比缩放绘制
-                            var bounds = e.MarginBounds;
-                            var scale = Math.Min(
-                                (float)bounds.Width / bitmap.Width,
-                                (float)bounds.Height / bitmap.Height);
+                            var area = e.PageSettings.PrintableArea;
+                            log(string.Format(
+                                "[打印] PDF 按实际大小输出：纸张 {0}x{1}，首页 {2:F0}x{3:F0}，可打印区偏移 {4:F0},{5:F0}，绘制 {6:F0}x{7:F0}（1/100 英寸，与纸边左上角对齐）",
+                                paper.Width, paper.Height, pageWidth, pageHeight,
+                                area.X, area.Y, target.Width, target.Height));
+                        }
 
-                            var width = Math.Max(1, (int)(bitmap.Width * scale));
-                            var height = Math.Max(1, (int)(bitmap.Height * scale));
-
-                            e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                            e.Graphics.DrawImage(bitmap, bounds.X, bounds.Y, width, height);
+                        using (var bitmap = RenderPage(document, pageIndex, dpi))
+                        {
+                            // 用 GDI 位图 blit（而不是 Graphics.DrawImage）：
+                            // HP 的 PCLm 驱动会把 GDI+ 的位图整体多偏移一个硬边距
+                            e.Graphics.PageUnit = GraphicsUnit.Display;   // 1/100 英寸
+                            PageBitmapPrinter.DrawPage(e.Graphics, bitmap, target, PrintSizing.PrintableAreaRect(e.PageSettings));
                         }
 
                         currentPage++;

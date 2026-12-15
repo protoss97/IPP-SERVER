@@ -690,8 +690,10 @@ namespace IppServer.Host
             try
             {
                 var pdf = File.ReadAllBytes(pdfPath);
-                var pages = Printing.PdfRenderer.PrintPdf(pdf, printerName, "PrintTest " + DateTime.Now.ToString("HHmmss"), 300);
-                File.WriteAllText(resultFile, "OK pages=" + pages + Environment.NewLine);
+                var detail = new System.Text.StringBuilder();
+                var pages = Printing.PdfRenderer.PrintPdf(pdf, printerName, "PrintTest " + DateTime.Now.ToString("HHmmss"), 300,
+                    message => detail.AppendLine(message));
+                File.WriteAllText(resultFile, "OK pages=" + pages + Environment.NewLine + detail);
                 Environment.ExitCode = 0;
             }
             catch (Exception ex)
