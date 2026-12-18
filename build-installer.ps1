@@ -11,7 +11,8 @@
 
 param(
     [switch]$SkipBuild,
-    [string]$IsccPath = ""
+    [string]$IsccPath = "",
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,12 +24,30 @@ if (-not (Test-Path (Join-Path $root "IPPServer.sln"))) {
 $project = Join-Path $root "IppServer.Host"
 $output = Join-Path $project "bin\Release\net47"
 $dist = Join-Path $root "dist"
-$version = "2.1.1"
+
+# 版本号：优先用 -Version 参数；否则读取 AssemblyInfo.cs 中的 InformationalVersion
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $assemblyInfo = Join-Path $project "AssemblyInfo.cs"
+    if (Test-Path $assemblyInfo) {
+        $infoText = Get-Content $assemblyInfo -Raw -Encoding UTF8
+        if ($infoText -match 'AssemblyInformationalVersion\("([^"]+)"\)') {
+            $Version = $Matches[1]
+        } elseif ($infoText -match 'AssemblyFileVersion\("([^"]+)"\)') {
+            $Version = (($Matches[1] -split '\.') | Select-Object -First 3) -join '.'
+        }
+    }
+}
+$Version = "$Version".Trim() -replace '^[vV]', ''
+if ($Version -notmatch '^\d+(\.\d+){1,3}$') {
+    throw "无效的版本号：'$Version'（应为 2.1.2 这类格式）"
+}
 
 function Write-Step($text) {
     Write-Host ""
     Write-Host "=== $text ===" -ForegroundColor Cyan
 }
+
+Write-Step "版本：$Version"
 
 # ---------- 1. 编译 ----------
 if (-not $SkipBuild) {
@@ -79,7 +98,7 @@ Write-Host "  使用：$iscc"
 # 简体中文是 Inno Setup 的非官方语言包，官方安装包不带。
 # 有 ChineseSimp.isl 就编译中文版界面，没有就用 /DChineseISL 关掉中文，回退英文。
 $chineseIsl = Join-Path (Split-Path $iscc) "Languages\ChineseSimp.isl"
-$isccArgs = @()
+$isccArgs = @("/DMyAppVersion=$Version")
 if (Test-Path $chineseIsl) {
     $isccArgs += "/DChineseISL=1"
     Write-Host "  语言：简体中文 + 英文"
@@ -111,7 +130,7 @@ if ($isccExitCode -ne 0) {
     throw "Inno Setup 编译失败"
 }
 
-$setup = Join-Path $dist "IppServerSetup-$version.exe"
+$setup = Join-Path $dist "IppServerSetup-$Version.exe"
 if (-not (Test-Path $setup)) {
     throw "未生成安装包：$setup"
 }
@@ -131,7 +150,7 @@ Copy-Item (Join-Path $output "PdfiumViewer.dll") $portableDir -Force
 Copy-Item (Join-Path $output "x64\pdfium.dll") (Join-Path $portableDir "x64") -Force
 Copy-Item (Join-Path $root "README.md") $portableDir -Force
 
-$zip = Join-Path $dist "IppServer-$version-portable.zip"
+$zip = Join-Path $dist "IppServer-$Version-portable.zip"
 if (Test-Path $zip) {
     Remove-Item $zip -Force
 }

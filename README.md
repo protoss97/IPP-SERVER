@@ -545,6 +545,9 @@ powershell -ExecutionPolicy Bypass -File build-installer.ps1
 
 # 跳过编译，只重新打包
 powershell -ExecutionPolicy Bypass -File build-installer.ps1 -SkipBuild
+
+# 指定版本号（默认读取 IppServer.Host\AssemblyInfo.cs）
+powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Version 2.1.2
 ```
 
 产物在 `dist\`：
@@ -555,6 +558,14 @@ powershell -ExecutionPolicy Bypass -File build-installer.ps1 -SkipBuild
 | `IppServer-2.1.1-portable.zip` | 绿色版（解压即用，约 7.1 MB） |
 
 需要 Inno Setup 5/6（脚本兼容两者），默认会自动查找常见安装路径，也可用 `-IsccPath` 指定。
+
+### GitHub Actions 自动发布
+
+仓库已配置 `.github/workflows/release.yml`：
+
+- 推送形如 `v2.1.2` 的标签（例如 `git tag v2.1.2 && git push origin v2.1.2`）会自动编译并创建 GitHub Release，上传安装包、绿色版 ZIP 和 `SHA256SUMS.txt`。
+- 也可以在 GitHub Actions 页面手动运行 **Release** 工作流，并可填写发布标签（留空则使用 `v` + `AssemblyInfo.cs` 中的版本号）。
+- 若同名 Release 已存在，重跑会覆盖上传产物。
 
 ## 15. 版本历史
 

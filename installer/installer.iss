@@ -5,7 +5,9 @@
 ; ============================================================
 
 #define MyAppName "打印机共享"
+#ifndef MyAppVersion
 #define MyAppVersion "2.1.1"
+#endif
 #define MyAppPublisher "草原企鹅"
 #define MyAppURL "https://github.com/btwise/ipp-server"
 #define MyAppExeName "IppServer.Host.exe"
