@@ -1365,6 +1365,11 @@ namespace IppServer.Host
                     return;
                 }
 
+                // 入口日志必须落在读取请求体之前：即使客户端只发请求头不发 body，
+                // 或 body 传到一半卡住，日志里也能看到它到底请求了什么。
+                var contentLengthHeader = request.ContentLength64 >= 0 ? request.ContentLength64.ToString() : "(无)";
+                Log($"[{clientIp}] 收到 HTTP POST：{request.Url} | Content-Type={request.ContentType ?? "(无)"} | Content-Length={contentLengthHeader} | Transfer-Encoding={request.Headers["Transfer-Encoding"] ?? "(无)"} | Expect={request.Headers["Expect"] ?? "(无)"} | UA={request.UserAgent ?? "(无)"}");
+
                 var queueName = ExtractQueueName(request.Url);
 
                 // IPP Everywhere 标准路径 ipp://host:631/ipp/print
@@ -1379,7 +1384,13 @@ namespace IppServer.Host
                 
                 // IP/MAC限制验证已在前面统一处理，这里不再重复验证
                 
-                var payload = await ReadBodyAsync(request.InputStream).ConfigureAwait(false);
+                var bodyWatch = Stopwatch.StartNew();
+                var payload = await ReadBodyAsync(request.InputStream, request.ContentLength64, token).ConfigureAwait(false);
+                bodyWatch.Stop();
+                if (bodyWatch.ElapsedMilliseconds >= 2000)
+                {
+                    Log($"[{clientIp}] 请求体读取较慢：{payload.Length:N0} 字节，耗时 {bodyWatch.ElapsedMilliseconds} ms（Content-Length={contentLengthHeader}）");
+                }
                 var ippRequest = IppRequestParser.Parse(payload);
                 ippRequest.UserAgent = request.UserAgent;
                 
@@ -1492,6 +1503,18 @@ namespace IppServer.Host
             {
                 Log($"[{clientIp}] 请求解析失败：{ex.Message}");
                 await WritePlainResponse(response, HttpStatusCode.BadRequest, ex.Message).ConfigureAwait(false);
+            }
+            catch (TimeoutException ex)
+            {
+                Log($"[{clientIp}] 读取请求体超时：{ex.Message}");
+                try
+                {
+                    await WritePlainResponse(response, (HttpStatusCode)408, "读取请求体超时。").ConfigureAwait(false);
+                }
+                catch
+                {
+                    // 忽略响应写入错误
+                }
             }
             catch (OperationCanceledException)
             {
@@ -1971,6 +1994,10 @@ namespace IppServer.Host
             var requestedCharset = ExtractAttributeValueRaw(ippRequest, "attributes-charset", Encoding.ASCII) ?? "utf-8";
             var requestedLanguage = ExtractAttributeValue(ippRequest, "attributes-natural-language") ?? "en-us";
 
+            // 记录客户端到底查了哪些属性（排查 Windows IPP 类驱动"查完属性不提交作业"的关键线索）
+            var gaClientIp = rawRequest.RemoteEndPoint?.Address?.ToString() ?? "未知";
+            Log($"[{gaClientIp}] Get-Printer-Attributes 详情：URL={rawRequest.Url} | printer-uri={requestedPrinterUri ?? "(未指定)"} | requested-attributes={(requestedAttributes == null ? "(未指定或all)" : string.Join(",", requestedAttributes))} | charset={requestedCharset} | language={requestedLanguage} | UA={rawRequest.UserAgent ?? "(无)"}");
+
             // 计算当前队列中的活动作业数，用于返回 queued-job-count 和 printer-state
             // 活动作业：pending(3)、processing(5)
             var now = DateTime.Now;
@@ -2024,6 +2051,7 @@ namespace IppServer.Host
             // 按打印机实际能力（彩色/双面/纸张/分辨率）声明属性
             var capabilities = Diagnostics.PrinterCapabilityProvider.Get(printerName);
 
+            var reportedAttributes = new List<string>();
             var payload = IppResponseWriter.CreatePrinterAttributesResponse(
                 ippRequest.RequestId,
                 ippRequest.Version,
@@ -2036,7 +2064,10 @@ namespace IppServer.Host
                 hasProcessingHold ? Math.Max(activeJobCount, 1) : activeJobCount,
                 printerStateOverride,
                 capabilities,
-                printerStateReasons);
+                printerStateReasons,
+                reportedAttributes);
+
+            Log($"[{gaClientIp}] Get-Printer-Attributes 响应：状态码=0x0000，大小={payload.Length} 字节，返回属性({reportedAttributes.Count})={string.Join(",", reportedAttributes)}");
             
             response.StatusCode = (int)HttpStatusCode.OK;
             response.ContentType = "application/ipp";
@@ -2114,6 +2145,30 @@ namespace IppServer.Host
             return null;
         }
         
+        /// <summary>从作业请求中解析 job-id：优先 job-id，其次从 job-uri 末尾取数字。</summary>
+        private static int ResolveJobIdFromRequest(IppRequest ippRequest)
+        {
+            var jobIdStr = ExtractAttributeValue(ippRequest, "job-id");
+            int jobId;
+            if (!string.IsNullOrEmpty(jobIdStr) && int.TryParse(jobIdStr.Trim(), out jobId) && jobId > 0)
+            {
+                return jobId;
+            }
+
+            var jobUri = ExtractAttributeValue(ippRequest, "job-uri");
+            if (!string.IsNullOrEmpty(jobUri))
+            {
+                var trimmed = jobUri.Trim().TrimEnd('/');
+                var slash = trimmed.LastIndexOf('/');
+                if (slash >= 0 && int.TryParse(trimmed.Substring(slash + 1), out jobId) && jobId > 0)
+                {
+                    return jobId;
+                }
+            }
+
+            return -1;
+        }
+
         private static string ExtractAttributeValueRaw(IppRequest ippRequest, string attributeName, Encoding encoding)
         {
             foreach (var attr in ippRequest.Attributes)
@@ -2209,12 +2264,11 @@ namespace IppServer.Host
 
         private async Task HandleGetJobAttributesAsync(HttpListenerResponse response, IppRequest ippRequest, string printerName, string queueName, string clientIp)
         {
-            // 提取 job-id（如果指定）
-            var jobIdStr = ExtractAttributeValue(ippRequest, "job-id");
-            var jobId = 1; // 默认作业ID
-            if (!string.IsNullOrEmpty(jobIdStr) && int.TryParse(jobIdStr, out var parsedJobId))
+            // 提取 job-id / job-uri（Windows 可能只带 job-uri）
+            var jobId = ResolveJobIdFromRequest(ippRequest);
+            if (jobId <= 0)
             {
-                jobId = parsedJobId;
+                jobId = 1; // 原有默认行为
             }
             
             Log($"[{clientIp}] 收到 Get-Job-Attributes 请求：队列 '{queueName}', job-id={jobId}");
@@ -2258,6 +2312,26 @@ namespace IppServer.Host
 
         private async Task HandleSendDocumentAsync(HttpListenerResponse response, IppRequest ippRequest, string printerName, string queueName, string clientIp, CancellationToken token)
         {
+            // Send-Document 按 RFC 8011 用 job-uri 定位作业，job-id 可选（Windows 客户端可能只带 job-uri）
+            var sendJobId = ResolveJobIdFromRequest(ippRequest);
+            string sendJobName = null;
+            if (sendJobId > 0)
+            {
+                var trackedJobs = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                lock (trackedJobs)
+                {
+                    var trackedJob = trackedJobs.FirstOrDefault(j => j.JobId == sendJobId);
+                    if (trackedJob != null)
+                    {
+                        sendJobName = trackedJob.JobName;
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(sendJobName))
+            {
+                sendJobName = ExtractAttributeValue(ippRequest, "job-name");
+            }
+
             // Send-Document 是 Create-Job 后的文档发送
             if (ippRequest.DocumentData != null && ippRequest.DocumentData.Length > 0)
             {
@@ -2274,11 +2348,10 @@ namespace IppServer.Host
                 var startTime = DateTime.Now;
                 
                 // 作业信息（便于排查：谁、哪台机器、什么系统、打了什么）
-                var sendJobName = ExtractAttributeValue(ippRequest, "job-name");
                 Log($"[{clientIp}] ===== 收到文档（Send-Document） =====");
                 Log($"[{clientIp}]   客户端：{Diagnostics.ClientInfo.Describe(clientIp, ippRequest.UserAgent)}");
                 Log($"[{clientIp}]   队列：{queueName} → 打印机：{printerName}");
-                Log($"[{clientIp}]   文档：{sendJobName ?? "(未指定)"}（{fileSizeStr}）");
+                Log($"[{clientIp}]   作业：job-id={sendJobId}, 文档：{sendJobName ?? "(未指定)"}（{fileSizeStr}）");
 
                 var sendPayloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
                 Log($"[{clientIp}]   载荷识别：{sendPayloadInfo.ToLogLine()}");
@@ -2328,13 +2401,6 @@ namespace IppServer.Host
                     Log($"[{clientIp}] 文档发送成功：打印机 '{printerName}'，耗时：{duration:F2} 秒");
 
                     // Send-Document 完成 = 作业完成：更新状态，客户端轮询即可看到结束
-                    var sendJobIdStr = ExtractAttributeValue(ippRequest, "job-id");
-                    int sendJobId = -1;
-                    if (!string.IsNullOrEmpty(sendJobIdStr))
-                    {
-                        int.TryParse(sendJobIdStr, out sendJobId);
-                    }
-
                     if (sendJobId > 0)
                     {
                         var sentJobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
@@ -2366,6 +2432,27 @@ namespace IppServer.Host
                 }
                 
             }
+
+            // RFC 8011：Send-Document 成功响应必须带作业属性（job-uri/job-id/job-state/job-state-reasons），
+            // 只回空 successful-ok 会让部分客户端（含 Windows IPP 类驱动）认为作业状态未知。
+            if (sendJobId > 0)
+            {
+                var okPayload = IppResponseWriter.CreatePrintJobResponse(
+                    ippRequest.RequestId,
+                    ippRequest.Version,
+                    sendJobId,
+                    9,
+                    BuildPrinterUri(queueName),
+                    sendJobName,
+                    "job-completed-successfully");
+                response.StatusCode = (int)HttpStatusCode.OK;
+                response.ContentType = "application/ipp";
+                response.ContentLength64 = okPayload.Length;
+                await response.OutputStream.WriteAsync(okPayload, 0, okPayload.Length).ConfigureAwait(false);
+                response.OutputStream.Close();
+                return;
+            }
+
             await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0000).ConfigureAwait(false);
         }
 
@@ -2474,11 +2561,62 @@ namespace IppServer.Host
             return requested.Count > 0 ? requested : null;
         }
 
-        private static async Task<byte[]> ReadBodyAsync(Stream input)
+        /// <summary>
+        /// 读取 IPP 请求体：按 Content-Length 精确读取，带 30 秒超时和大小上限。
+        /// 原实现直接 CopyToAsync 到流结束，既没有超时也不记录进度，
+        /// 客户端只发头不发 body 时会静默挂住且日志中看不到任何痕迹。
+        /// </summary>
+        private static async Task<byte[]> ReadBodyAsync(Stream input, long contentLength, CancellationToken token)
         {
+            const int readTimeoutSeconds = 30;
+            const int maxOversizeBytes = 1024 * 1024;
+            var maxBytes = MaxJobSizeBytes + (long)maxOversizeBytes;
+
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token))
             using (var ms = new MemoryStream())
             {
-                await input.CopyToAsync(ms).ConfigureAwait(false);
+                timeoutCts.CancelAfter(TimeSpan.FromSeconds(readTimeoutSeconds));
+                var buffer = new byte[81920];
+                long remaining = contentLength;
+                try
+                {
+                    while (true)
+                    {
+                        var want = buffer.Length;
+                        if (contentLength >= 0)
+                        {
+                            if (remaining <= 0)
+                            {
+                                break;
+                            }
+                            if (remaining < want)
+                            {
+                                want = (int)remaining;
+                            }
+                        }
+
+                        var read = await input.ReadAsync(buffer, 0, want, timeoutCts.Token).ConfigureAwait(false);
+                        if (read <= 0)
+                        {
+                            break;
+                        }
+
+                        ms.Write(buffer, 0, read);
+                        if (contentLength >= 0)
+                        {
+                            remaining -= read;
+                        }
+                        if (ms.Length > maxBytes)
+                        {
+                            throw new InvalidDataException($"请求体超过上限（{FormatFileSize(maxBytes)}）。");
+                        }
+                    }
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    throw new TimeoutException($"等待请求体超时（{readTimeoutSeconds} 秒，已读取 {ms.Length} 字节，Content-Length={(contentLength >= 0 ? contentLength.ToString() : "(无)")}）");
+                }
+
                 return ms.ToArray();
             }
         }

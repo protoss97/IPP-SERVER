@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace IppServer.Host.Ipp
@@ -314,10 +315,17 @@ namespace IppServer.Host.Ipp
             int? queuedJobCount = null,
             int? printerStateOverride = null,
             Diagnostics.PrinterCapabilities capabilities = null,
-            string printerStateReasons = null)
+            string printerStateReasons = null,
+            List<string> reportedAttributes = null)
         {
             var includedAttributes = new List<string>(); // 用于调试：记录实际包含的属性
-            
+            var defaultMediaKeyword = (capabilities != null && capabilities.MediaKeywords != null && capabilities.MediaKeywords.Count > 0)
+                ? capabilities.MediaKeywords[0]
+                : "iso_a4_210x297mm";
+            var isLetterDefault = defaultMediaKeyword.StartsWith("na_letter", StringComparison.OrdinalIgnoreCase);
+            var defaultMediaWidth = isLetterDefault ? 21600 : 21000;
+            var defaultMediaHeight = isLetterDefault ? 27940 : 29700;
+
             return CreateBaseResponse(requestId, version, 0x0000, charset, language, stream =>
             {
                 // printer-attributes-tag (0x04)
@@ -327,7 +335,7 @@ namespace IppServer.Host.Ipp
                 Func<string, bool> shouldInclude;
                 if (requestedAttributes == null || requestedAttributes.Count == 0)
                 {
-                    shouldInclude = name => { includedAttributes.Add(name); return true; };
+                    shouldInclude = name => { includedAttributes.Add(name); reportedAttributes?.Add(name); return true; };
                 }
                 else
                 {
@@ -341,7 +349,11 @@ namespace IppServer.Host.Ipp
                     shouldInclude = name => 
                     {
                         var include = hasAll || requestedLower.Contains(name) || alwaysInclude.Contains(name);
-                        if (include) includedAttributes.Add(name);
+                        if (include)
+                        {
+                            includedAttributes.Add(name);
+                            reportedAttributes?.Add(name);
+                        }
                         return include;
                     };
                 }
@@ -382,6 +394,20 @@ namespace IppServer.Host.Ipp
                     WriteIntAttribute(stream, 0x23, null, 0x0009); // Get-Job-Attributes
                     WriteIntAttribute(stream, 0x23, null, 0x000A); // Get-Jobs
                     WriteIntAttribute(stream, 0x23, null, 0x000B); // Get-Printer-Attributes
+                }
+
+                // 作业创建属性清单：Windows IPP 类驱动/驱动无关打印会读取
+                if (shouldInclude("job-creation-attributes-supported"))
+                {
+                    var jobCreationAttributes = new[]
+                    {
+                        "copies", "finishings", "media", "media-col", "orientation-requested",
+                        "output-bin", "print-color-mode", "print-quality", "printer-resolution", "sides"
+                    };
+                    for (var i = 0; i < jobCreationAttributes.Length; i++)
+                    {
+                        WriteStringAttribute(stream, 0x44, i == 0 ? "job-creation-attributes-supported" : null, jobCreationAttributes[i]);
+                    }
                 }
 
                 int currentPrinterState = printerStateOverride ?? 3;
@@ -500,24 +526,17 @@ namespace IppServer.Host.Ipp
 
                 if (shouldInclude("document-format-default"))
                 {
-                    WriteStringAttribute(stream, 0x49, "document-format-default", "application/octet-stream");
+                    // 默认文档格式必须是服务端真正能渲染的格式。
+                    // 之前写成 application/octet-stream（原始字节流）会误导 Windows IPP 类驱动。
+                    WriteStringAttribute(stream, 0x49, "document-format-default", "application/pdf");
                 }
 
                 if (shouldInclude("document-format-supported"))
                 {
-                    // 只声明服务端真正能处理的格式。
-                    // 本服务把收到的数据按 RAW 原样转发给 Windows 打印队列，
-                    // 所以能处理的只有"客户端已经渲染好的打印机原生语言"。
-                    // PDF / PWG Raster / URF 需要**服务端渲染**，当前并不具备；
-                    // 若在此声明，客户端会发来打不出来的作业，而状态还会报 completed，
-                    // 是最难排查的一类故障。等实现服务端渲染后再加入。
-                    WriteStringAttribute(stream, 0x49, "document-format-supported", "application/octet-stream");
-
-                    // PDF 由服务端渲染后打印（客户端无需安装驱动），因此可以声明支持
-                    WriteStringAttribute(stream, 0x49, null, "application/pdf");
-                    // PWG Raster：CUPS 图形界面的 IPP Everywhere 驱动默认格式（服务端已实现解码）
+                    // PDF 由服务端渲染后打印（客户端无需安装驱动），放在首位；
+                    // PWG Raster / URF 走服务端解码；octet-stream 放最后仅作兜底。
+                    WriteStringAttribute(stream, 0x49, "document-format-supported", "application/pdf");
                     WriteStringAttribute(stream, 0x49, null, "image/pwg-raster");
-                    // URF（Apple Raster）：macOS/iOS 的 AirPrint 默认格式（服务端已实现解码）
                     WriteStringAttribute(stream, 0x49, null, "image/urf");
 
                     // 主机型(GDI)打印机只认自家驱动产生的私有光栅流，
@@ -528,6 +547,8 @@ namespace IppServer.Host.Ipp
                         WriteStringAttribute(stream, 0x49, null, "application/vnd.hp-pcl");
                         WriteStringAttribute(stream, 0x49, null, "application/postscript");
                     }
+
+                    WriteStringAttribute(stream, 0x49, null, "application/octet-stream");
                 }
 
 
@@ -562,7 +583,13 @@ namespace IppServer.Host.Ipp
                 if (shouldInclude("media-col-default"))
                 {
                     WriteBegCollection(stream, "media-col-default");
-                    WriteMediaColEntry(stream, 21000, 29700, 423);
+                    WriteMediaColEntry(stream, defaultMediaWidth, defaultMediaHeight, 423);
+                }
+                // media-col-ready：Windows IPP 类驱动生成配置文件时读取"已装纸张"
+                if (shouldInclude("media-col-ready"))
+                {
+                    WriteBegCollection(stream, "media-col-ready");
+                    WriteMediaColEntry(stream, defaultMediaWidth, defaultMediaHeight, 423);
                 }
                 // media-col-database：driverless 生成 PPD 页面尺寸选项的必需属性
                 if (shouldInclude("media-col-database"))
@@ -595,7 +622,25 @@ namespace IppServer.Host.Ipp
                     }
                     else
                     {
-                        WriteStringAttribute(stream, 0x44, "media-supported", "iso_a4_210x297mm");
+                        WriteStringAttribute(stream, 0x44, "media-supported", defaultMediaKeyword);
+                    }
+                }
+
+                // media-ready：Windows IPP 类驱动用它确定纸盒中"当前已装入"的纸张
+                if (shouldInclude("media-ready"))
+                {
+                    if (capabilities != null && capabilities.MediaKeywords.Count > 0)
+                    {
+                        var first = true;
+                        foreach (var keyword in capabilities.MediaKeywords)
+                        {
+                            WriteStringAttribute(stream, 0x44, first ? "media-ready" : null, keyword);
+                            first = false;
+                        }
+                    }
+                    else
+                    {
+                        WriteStringAttribute(stream, 0x44, "media-ready", defaultMediaKeyword);
                     }
                 }
 
@@ -642,8 +687,9 @@ namespace IppServer.Host.Ipp
                 // Windows 可能需要的其他属性
                 if (shouldInclude("printer-uuid"))
                 {
-                    // 生成一个基于打印机名称的 UUID
-                    var uuid = $"urn:uuid:{Guid.NewGuid():D}";
+                    // 基于打印机名称生成稳定 UUID：每次请求随机变化的 UUID 会让
+                    // 客户端/PnP 认为设备身份在变，可能导致队列配置异常。
+                    var uuid = CreateStablePrinterUuid(printerName);
                     WriteStringAttribute(stream, 0x45, "printer-uuid", uuid);
                 }
 
@@ -690,9 +736,8 @@ namespace IppServer.Host.Ipp
 
                 if (shouldInclude("document-format-preferred"))
                 {
-                    // Windows 通常期望 application/pdf 或 image/urf
-                    // 使用 application/pdf 作为首选格式，因为 Windows 支持它
-                    WriteStringAttribute(stream, 0x49, "document-format-preferred", "application/octet-stream");
+                    // 与 document-format-default 保持一致，避免客户端选到无法生成的格式
+                    WriteStringAttribute(stream, 0x49, "document-format-preferred", "application/pdf");
                 }
 
                 if (shouldInclude("media-type-supported"))
@@ -848,11 +893,20 @@ namespace IppServer.Host.Ipp
                     WriteResolutionAttribute(stream, null, 300, 300);
                 }
 
+                if (shouldInclude("pwg-raster-document-resolution-default"))
+                {
+                    WriteResolutionAttribute(stream, "pwg-raster-document-resolution-default", 300, 300);
+                }
+
                 if (shouldInclude("pwg-raster-document-type-supported"))
                 {
                     WriteStringAttribute(stream, 0x44, "pwg-raster-document-type-supported", "black_1");
                     WriteStringAttribute(stream, 0x44, null, "sgray_8");
-                    WriteStringAttribute(stream, 0x44, null, "srgb_8");
+                    // 仅彩色打印机声明彩色光栅类型，避免与 color-supported=false 矛盾
+                    if (capabilities != null && capabilities.SupportsColor)
+                    {
+                        WriteStringAttribute(stream, 0x44, null, "srgb_8");
+                    }
                 }
 
                 if (shouldInclude("pwg-raster-document-sheet-back"))
@@ -882,7 +936,7 @@ namespace IppServer.Host.Ipp
                 // 介质默认值
                 if (shouldInclude("media-default"))
                 {
-                    WriteStringAttribute(stream, 0x44, "media-default", "iso_a4_210x297mm");
+                    WriteStringAttribute(stream, 0x44, "media-default", defaultMediaKeyword);
                 }
 
                 // 介质集合（简化实现，返回基本值）
@@ -1011,6 +1065,28 @@ namespace IppServer.Host.Ipp
         // media-col-database 等属性是 collection 类型：0x34 开始、0x4A 成员名、
         // 0x37 结束。缺少它时 cups-filters 的 driverless 无法生成 PPD，
         // 图形界面会提示"添加打印机失败"。
+
+        /// <summary>基于打印机名生成稳定的 urn:uuid（MD5，RFC 4122 风格的 v3 变体）。</summary>
+        private static string CreateStablePrinterUuid(string printerName)
+        {
+            using (var md5 = MD5.Create())
+            {
+                var bytes = md5.ComputeHash(Encoding.UTF8.GetBytes("IppServer:printer:" + (printerName ?? string.Empty)));
+                bytes[6] = (byte)((bytes[6] & 0x0F) | 0x30);
+                bytes[8] = (byte)((bytes[8] & 0x3F) | 0x80);
+                var sb = new StringBuilder(45);
+                sb.Append("urn:uuid:");
+                for (var i = 0; i < 16; i++)
+                {
+                    if (i == 4 || i == 6 || i == 8 || i == 10)
+                    {
+                        sb.Append('-');
+                    }
+                    sb.Append(bytes[i].ToString("x2"));
+                }
+                return sb.ToString();
+            }
+        }
 
         private static void WriteBegCollection(Stream stream, string name)
         {
