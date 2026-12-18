@@ -120,12 +120,31 @@ $issPath = Join-Path $PSScriptRoot "installer\installer.iss"
 if (-not (Test-Path $issPath)) { throw "找不到安装脚本：$issPath" }
 Write-Host "  脚本：$issPath"
 
+# installer.iss 以 GBK(ANSI) 保存。在非中文代码页的系统（如 GitHub Actions 英文环境）
+# 直接编译会让中文界面变成乱码，这里转成带 BOM 的 UTF-8 临时脚本再编译。
+$compileIss = $issPath
+$tempIss = $null
+$ansiCp = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Control\Nls\CodePage" -ErrorAction SilentlyContinue).ACP
+if ($ansiCp -and "$ansiCp" -ne "936") {
+    $tempIss = Join-Path $PSScriptRoot "installer\installer.utf8.tmp.iss"
+    $issText = [Text.Encoding]::GetEncoding(936).GetString([IO.File]::ReadAllBytes($issPath))
+    [IO.File]::WriteAllText($tempIss, $issText, [System.Text.UTF8Encoding]::new($true))
+    $compileIss = $tempIss
+    Write-Host "  系统 ANSI 代码页为 $ansiCp，已生成 UTF-8 临时脚本用于编译"
+}
+
 # ISCC 会向 stderr 输出提示信息，临时放宽错误策略避免被 Stop 误判
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-& $iscc @isccArgs $issPath
-$isccExitCode = $LASTEXITCODE
-$ErrorActionPreference = $prevEap
+try {
+    & $iscc @isccArgs $compileIss
+    $isccExitCode = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+    if ($tempIss -and (Test-Path $tempIss)) {
+        Remove-Item $tempIss -Force -ErrorAction SilentlyContinue
+    }
+}
 if ($isccExitCode -ne 0) {
     throw "Inno Setup 编译失败"
 }
