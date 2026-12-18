@@ -1480,7 +1480,7 @@ namespace IppServer.Host
                         await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0000).ConfigureAwait(false);
                         break;
                     case IppOperation.CreateJob:
-                        await HandleCreateJobAsync(response, ippRequest, printerName, queueName).ConfigureAwait(false);
+                        await HandleCreateJobAsync(response, ippRequest, printerName, queueName, clientIp).ConfigureAwait(false);
                         break;
                     case IppOperation.SendDocument:
                         await HandleSendDocumentAsync(response, ippRequest, printerName, queueName, clientIp, token).ConfigureAwait(false);
@@ -2181,7 +2181,7 @@ namespace IppServer.Host
             return null;
         }
 
-        private async Task HandleCreateJobAsync(HttpListenerResponse response, IppRequest ippRequest, string printerName, string queueName)
+        private async Task HandleCreateJobAsync(HttpListenerResponse response, IppRequest ippRequest, string printerName, string queueName, string clientIp)
         {
             var jobName = ExtractAttributeValue(ippRequest, "job-name") ?? "(未指定)";
             var userName = ExtractAttributeValue(ippRequest, "requesting-user-name") ?? "未知用户";
@@ -2195,6 +2195,7 @@ namespace IppServer.Host
                 JobUri = printerUriForJob.TrimEnd('/') + "/" + jobId,
                 JobName = jobName,
                 UserName = userName,
+                ClientIp = clientIp,   // 后台队列需要显示发起打印的客户端 IP
                 QueueName = queueName,
                 PrinterName = printerName,
                 CreatedTime = DateTime.Now,
@@ -2211,7 +2212,7 @@ namespace IppServer.Host
 
             _jobIdToQueue[jobId] = queueName;
             PersistJobHistory();
-            Log($"Create-Job：已创建 job-id={jobId}（队列 '{queueName}'，作业名 '{jobName}'），等待文档");
+            Log($"[{clientIp}] Create-Job：已创建 job-id={jobId}（队列 '{queueName}'，作业名 '{jobName}'），等待文档");
 
             var payload = IppResponseWriter.CreateCreateJobResponse(ippRequest.RequestId, ippRequest.Version, jobId, printerUriForJob);
             response.StatusCode = (int)HttpStatusCode.OK;
@@ -2324,6 +2325,13 @@ namespace IppServer.Host
                     if (trackedJob != null)
                     {
                         sendJobName = trackedJob.JobName;
+                        // Create-Job 与 Send-Document 可能来自不同连接/不同客户端：
+                        // 以实际发送文档的客户端为准，确保后台队列里能看到 IP。
+                        trackedJob.ClientIp = clientIp;
+                        if (string.IsNullOrEmpty(trackedJob.UserName))
+                        {
+                            trackedJob.UserName = ExtractAttributeValue(ippRequest, "requesting-user-name") ?? "未知用户";
+                        }
                     }
                 }
             }
@@ -2356,7 +2364,31 @@ namespace IppServer.Host
                 var sendPayloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
                 Log($"[{clientIp}]   载荷识别：{sendPayloadInfo.ToLogLine()}");
 
+                // 补齐 Create-Job 阶段尚不知道的信息（格式、大小、可重打载荷），供后台队列展示与重打
+                if (sendJobId > 0)
+                {
+                    var metadataPath = TryPersistJobPayload(sendJobId, ippRequest.DocumentData);
+                    var metadataJobs = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                    lock (metadataJobs)
+                    {
+                        var metadataJob = metadataJobs.FirstOrDefault(j => j.JobId == sendJobId);
+                        if (metadataJob != null)
+                        {
+                            metadataJob.ClientIp = clientIp;
+                            metadataJob.DocumentFormat = sendPayloadInfo.Kind;
+                            metadataJob.DocumentSizeBytes = fileSize;
+                            if (!string.IsNullOrEmpty(metadataPath))
+                            {
+                                metadataJob.PayloadPath = metadataPath;
+                                metadataJob.CanReplay = true;
+                            }
+                        }
+                    }
+                    PersistJobHistory();
+                }
+
                 var docName = $"IPP Job {queueName} {DateTime.Now:yyyyMMddHHmmss}";
+                var renderedPages = 0;
                 
                 var queueLock = GetPrinterLock(printerName);
                 var lockAcquired = false;
@@ -2375,21 +2407,39 @@ namespace IppServer.Host
                     
                     timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
                     timeoutCts.CancelAfter(PrintJobTimeout);
+
+                    if (sendJobId > 0)
+                    {
+                        var processingJobs = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+                        lock (processingJobs)
+                        {
+                            var processingJob = processingJobs.FirstOrDefault(j => j.JobId == sendJobId);
+                            if (processingJob != null)
+                            {
+                                processingJob.JobState = 5; // processing
+                                processingJob.ClientIp = clientIp;
+                            }
+                        }
+                        PersistJobHistory();
+                    }
                     
                     // 与 Print-Job 保持一致：PDF 走服务端渲染（CUPS 常用 Create-Job + Send-Document 提交）
                     if (IsPdfPayload(ippRequest.DocumentData))
                     {
                         var pages = Printing.PdfRenderer.PrintPdf(ippRequest.DocumentData, printerName, docName, 300, Log);
+                        renderedPages = pages;
                         Log($"[{clientIp}] PDF 服务端渲染完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
                     else if (Printing.UrfRasterRenderer.IsUrf(ippRequest.DocumentData))
                     {
                         var pages = Printing.UrfRasterRenderer.PrintUrf(ippRequest.DocumentData, printerName, docName, Log);
+                        renderedPages = pages;
                         Log($"[{clientIp}] URF（Apple Raster）解码打印完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
                     else if (IsPwgRasterPayload(ippRequest.DocumentData))
                     {
                         var pages = Printing.PwgRasterRenderer.PrintPwg(ippRequest.DocumentData, printerName, docName, Log);
+                        renderedPages = pages;
                         Log($"[{clientIp}] PWG Raster 解码打印完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
                     else
@@ -2411,6 +2461,8 @@ namespace IppServer.Host
                             {
                                 sentJob.JobState = 9;
                                 sentJob.CompletedTime = DateTime.Now;
+                                sentJob.ClientIp = clientIp;
+                                sentJob.PageCount = renderedPages;
                             }
                         }
                         PersistJobHistory();
@@ -2419,8 +2471,15 @@ namespace IppServer.Host
                 catch (OperationCanceledException) when (!token.IsCancellationRequested)
                 {
                     Log($"[{clientIp}] 文档发送超时：打印机 '{printerName}'");
+                    UpdateSendDocumentJobFailed(queueName, sendJobId, "打印超时");
                     await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0501).ConfigureAwait(false);
                     return;
+                }
+                catch (Exception ex)
+                {
+                    Log($"[{clientIp}] 文档发送失败：job-id={sendJobId}, 错误={ex.Message}");
+                    UpdateSendDocumentJobFailed(queueName, sendJobId, ex.Message);
+                    throw;
                 }
                 finally
                 {
@@ -2454,6 +2513,28 @@ namespace IppServer.Host
             }
 
             await WriteIppResponseAsync(response, ippRequest.RequestId, ippRequest.Version, 0x0000).ConfigureAwait(false);
+        }
+
+        /// <summary>Send-Document 打印/渲染异常时更新后台队列里的作业状态，避免一直停留在 processing/pending。</summary>
+        private void UpdateSendDocumentJobFailed(string queueName, int jobId, string errorMessage)
+        {
+            if (jobId <= 0)
+            {
+                return;
+            }
+
+            var jobList = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
+            lock (jobList)
+            {
+                var job = jobList.FirstOrDefault(j => j.JobId == jobId);
+                if (job != null)
+                {
+                    job.JobState = 6; // processing-stopped
+                    job.CompletedTime = DateTime.Now;
+                    job.ErrorMessage = string.IsNullOrWhiteSpace(errorMessage) ? "打印失败" : errorMessage;
+                }
+            }
+            PersistJobHistory();
         }
 
         private async Task HandleCancelJobAsync(HttpListenerResponse response, IppRequest ippRequest, string queueName, string clientIp)
