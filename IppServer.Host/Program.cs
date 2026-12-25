@@ -63,11 +63,12 @@ namespace IppServer.Host
             }
 
             // 诊断模式：直接打印一个 PDF（不经过 IPP），用于验证打印链路
-            //   IppServer.Host.exe --print-test <pdf路径> <打印机名>
+            //   IppServer.Host.exe --print-test <pdf路径> <打印机名> [方向 3..6|auto] [输出PDF路径]
+            //   auto 表示不带方向属性（跟随页面自身方向）；方向 4=横向、5=反向横向 等
             if (args != null && args.Length >= 3
                 && string.Equals(args[0], "--print-test", StringComparison.OrdinalIgnoreCase))
             {
-                RunPrintTest(args[1], args[2]);
+                RunPrintTest(args[1], args[2], args.Length >= 4 ? args[3] : null, args.Length >= 5 ? args[4] : null);
                 return;
             }
 
@@ -684,15 +685,29 @@ namespace IppServer.Host
             }
         }
 
-        private static void RunPrintTest(string pdfPath, string printerName)
+        private static void RunPrintTest(string pdfPath, string printerName, string orientationArg, string printToFile)
         {
             var resultFile = Path.Combine(Path.GetTempPath(), "print-result.txt");
             try
             {
+                int? orientation = null;
+                if (!string.IsNullOrWhiteSpace(orientationArg)
+                    && !string.Equals(orientationArg, "auto", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (int.TryParse(orientationArg, out var parsed) && parsed >= 3 && parsed <= 6)
+                    {
+                        orientation = parsed;
+                    }
+                    else
+                    {
+                        throw new ArgumentException("方向参数必须是 auto 或 3..6（3=纵向 4=横向 5=反向横向 6=反向纵向）");
+                    }
+                }
+
                 var pdf = File.ReadAllBytes(pdfPath);
                 var detail = new System.Text.StringBuilder();
                 var pages = Printing.PdfRenderer.PrintPdf(pdf, printerName, "PrintTest " + DateTime.Now.ToString("HHmmss"), 300,
-                    message => detail.AppendLine(message));
+                    message => detail.AppendLine(message), orientation, printToFile);
                 File.WriteAllText(resultFile, "OK pages=" + pages + Environment.NewLine + detail);
                 Environment.ExitCode = 0;
             }

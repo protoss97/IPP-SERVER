@@ -558,8 +558,8 @@ namespace IppServer.Host.Ipp
                 {
                     WriteIntAttribute(stream, 0x23, "orientation-requested-supported", 3); // portrait
                     WriteIntAttribute(stream, 0x23, null, 4);                              // landscape
-                    WriteIntAttribute(stream, 0x23, null, 5);                              // reverse-portrait
-                    WriteIntAttribute(stream, 0x23, null, 6);                              // reverse-landscape
+                    WriteIntAttribute(stream, 0x23, null, 5);                              // reverse-landscape
+                    WriteIntAttribute(stream, 0x23, null, 6);                              // reverse-portrait
                 }
 
                 if (shouldInclude("printer-commands"))

@@ -53,11 +53,12 @@ namespace IppServer.Host.Printing
         }
 
         /// <summary>打印 URF（强制在 STA 线程执行，原因同 PDF/PWG）</summary>
-        internal static int PrintUrf(byte[] data, string printerName, string documentName, Action<string> log = null)
+        internal static int PrintUrf(byte[] data, string printerName, string documentName, Action<string> log = null,
+            int? orientationRequested = null)
         {
             if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA)
             {
-                return PwgRasterRenderer.PrintBitmaps(DecodePages(data), printerName, documentName, BitmapSizing.Physical, log);
+                return PwgRasterRenderer.PrintBitmaps(DecodePages(data), printerName, documentName, BitmapSizing.Physical, log, orientationRequested);
             }
 
             var result = 0;
@@ -66,7 +67,7 @@ namespace IppServer.Host.Printing
             {
                 try
                 {
-                    result = PwgRasterRenderer.PrintBitmaps(DecodePages(data), printerName, documentName, BitmapSizing.Physical, log);
+                    result = PwgRasterRenderer.PrintBitmaps(DecodePages(data), printerName, documentName, BitmapSizing.Physical, log, orientationRequested);
                 }
                 catch (Exception ex)
                 {

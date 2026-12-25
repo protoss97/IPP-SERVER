@@ -49,15 +49,20 @@ namespace IppServer.Host.Printing
         ///
         /// 输出语义：按 PDF 页面的真实物理尺寸 1:1 打印，纸比页面大时贴左上角，
         /// 页面比纸大时才缩小，绝不放大（与 IPP 声明的 pdf-fit-to-page-default=false 一致）。
+        /// 页面方向：显式携带 orientation-requested 时按 IPP 方向输出；未携带时跟随页面自身宽高，
+        /// 横向页面使用横向纸张（不切换纸张大小/类型），与 Windows 本机驱动横向打印一致。
         /// </summary>
-        public static int PrintPdf(byte[] pdf, string printerName, string documentName, int dpi = 300, Action<string> log = null)
+        /// <param name="orientationRequested">IPP orientation-requested（3/4/5/6），null 表示跟随页面方向</param>
+        /// <param name="printToFile">诊断用：非空时通过 PrintToFile 输出（例如 Microsoft Print to PDF）</param>
+        public static int PrintPdf(byte[] pdf, string printerName, string documentName, int dpi = 300, Action<string> log = null,
+            int? orientationRequested = null, string printToFile = null)
         {
             // 重要：GDI+ 的 PrintDocument.Print() 在多数打印机驱动上要求 STA 线程。
             // 从线程池（MTA，例如 HttpListener 回调 / Task.Run）直接调用会出现
             // "调用成功返回、但打印机毫无反应"的静默失败（实测踩坑）。
             if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA)
             {
-                return PrintPdfCore(pdf, printerName, documentName, dpi, log);
+                return PrintPdfCore(pdf, printerName, documentName, dpi, log, orientationRequested, printToFile);
             }
 
             var result = 0;
@@ -66,7 +71,7 @@ namespace IppServer.Host.Printing
             {
                 try
                 {
-                    result = PrintPdfCore(pdf, printerName, documentName, dpi, log);
+                    result = PrintPdfCore(pdf, printerName, documentName, dpi, log, orientationRequested, printToFile);
                 }
                 catch (Exception ex)
                 {
@@ -87,7 +92,8 @@ namespace IppServer.Host.Printing
             return result;
         }
 
-        private static int PrintPdfCore(byte[] pdf, string printerName, string documentName, int dpi, Action<string> log)
+        private static int PrintPdfCore(byte[] pdf, string printerName, string documentName, int dpi, Action<string> log,
+            int? orientationRequested, string printToFile)
         {
             if (pdf == null || pdf.Length == 0)
             {
@@ -102,11 +108,21 @@ namespace IppServer.Host.Printing
             using (var document = OpenDocument(pdf))
             {
                 var pageCount = document.PageCount;
+                if (pageCount == 0)
+                {
+                    return 0;
+                }
 
                 using (var printDocument = new PrintDocument())
                 {
                     printDocument.PrinterSettings.PrinterName = printerName;
                     printDocument.DocumentName = string.IsNullOrWhiteSpace(documentName) ? "IPP PDF Job" : documentName;
+
+                    if (!string.IsNullOrWhiteSpace(printToFile))
+                    {
+                        printDocument.PrinterSettings.PrintToFile = true;
+                        printDocument.PrinterSettings.PrintFileName = printToFile;
+                    }
 
                     // 关键：页边距清零、坐标以整张纸为基准。
                     // PrintDocument 默认 Margins = 1 英寸，之前按 e.MarginBounds 缩放，
@@ -118,6 +134,20 @@ namespace IppServer.Host.Printing
                     {
                         throw new InvalidOperationException($"打印机 [{printerName}] 不可用");
                     }
+
+                    // 每页打印前先切纸张方向：纸张大小/类型不变，只让驱动把同一张 A4 按横向输出。
+                    // QueryPageSettings 在每个 PrintPage 之前触发，逐页决定可支持同一 PDF 内纵横混排。
+                    var queryIndex = 0;
+                    printDocument.QueryPageSettings += (sender, e) =>
+                    {
+                        var pageIndex = Math.Min(queryIndex++, pageCount - 1);
+                        var size = document.PageSizes[pageIndex];
+                        var width = (float)(size.Width / 72.0 * 100.0);
+                        var height = (float)(size.Height / 72.0 * 100.0);
+
+                        e.PageSettings.Margins = new Margins(0, 0, 0, 0);
+                        e.PageSettings.Landscape = PrintOrientation.UseLandscapePaper(width, height, orientationRequested);
+                    };
 
                     var currentPage = 0;
 
@@ -131,24 +161,45 @@ namespace IppServer.Host.Printing
                         var pageWidth = (float)(pageSize.Width / 72.0 * 100.0);
                         var pageHeight = (float)(pageSize.Height / 72.0 * 100.0);
 
-                        var paper = e.PageBounds;   // 整张纸（打印机默认纸）
-                        var target = PrintSizing.PhysicalTopLeft(paper, pageWidth, pageHeight);
+                        // 显式方向与页面自身方向不一致时旋转内容；方向一致时不旋转。
+                        // 例如：纵向 PDF + orientation-requested=4 → 内容逆时针 90° 铺满横向 A4；
+                        // 横向 PDF + 未携带方向 → 不旋转，直接按横向 A4 1:1 输出。
+                        var rotation = PrintOrientation.ResolveClockwiseRotation(pageWidth, pageHeight, orientationRequested);
+                        PrintOrientation.RotatedSize(pageWidth, pageHeight, rotation, out var drawWidth, out var drawHeight);
 
-                        if (pageIndex == 0 && log != null)
+                        var paper = e.PageBounds;   // 整张纸（默认纸张，方向由 QueryPageSettings 决定）
+                        var printable = PrintSizing.PrintableAreaRect(e.PageSettings);
+                        var target = PrintSizing.PhysicalTopLeft(paper, drawWidth, drawHeight);
+
+                        if (log != null)
                         {
-                            var area = e.PageSettings.PrintableArea;
                             log(string.Format(
-                                "[打印] PDF 按实际大小输出：纸张 {0}x{1}，首页 {2:F0}x{3:F0}，可打印区偏移 {4:F0},{5:F0}，绘制 {6:F0}x{7:F0}（1/100 英寸，与纸边左上角对齐）",
-                                paper.Width, paper.Height, pageWidth, pageHeight,
-                                area.X, area.Y, target.Width, target.Height));
+                                "[打印] PDF 按实际大小输出：第 {0}/{1} 页，方向 {2}，纸张 {3}x{4}（{5}），原页 {6:F0}x{7:F0}，旋转 {8}°（顺时针），绘制 {9:F0}x{10:F0}，可打印区偏移 {11:F0},{12:F0}（1/100 英寸，与纸边左上角对齐）",
+                                pageIndex + 1, pageCount,
+                                PrintOrientation.Describe(orientationRequested),
+                                paper.Width, paper.Height, e.PageSettings.Landscape ? "横向" : "纵向",
+                                pageWidth, pageHeight, rotation,
+                                target.Width, target.Height,
+                                printable.X, printable.Y));
                         }
 
                         using (var bitmap = RenderPage(document, pageIndex, dpi))
                         {
-                            // 用 GDI 位图 blit（而不是 Graphics.DrawImage）：
-                            // HP 的 PCLm 驱动会把 GDI+ 的位图整体多偏移一个硬边距
-                            e.Graphics.PageUnit = GraphicsUnit.Display;   // 1/100 英寸
-                            PageBitmapPrinter.DrawPage(e.Graphics, bitmap, target, PrintSizing.PrintableAreaRect(e.PageSettings));
+                            var drawBitmap = PrintOrientation.RotateBitmap(bitmap, rotation);
+                            try
+                            {
+                                // 用 GDI 位图 blit（而不是 Graphics.DrawImage）：
+                                // HP 的 PCLm 驱动会把 GDI+ 的位图整体多偏移一个硬边距
+                                e.Graphics.PageUnit = GraphicsUnit.Display;   // 1/100 英寸
+                                PageBitmapPrinter.DrawPage(e.Graphics, drawBitmap, target, printable);
+                            }
+                            finally
+                            {
+                                if (!ReferenceEquals(drawBitmap, bitmap))
+                                {
+                                    drawBitmap.Dispose();
+                                }
+                            }
                         }
 
                         currentPage++;

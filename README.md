@@ -58,6 +58,7 @@ Windows ──┤              │
 - 同时提供 **IPP（631）** 与 **TCP 9100（RAW）** 两种网络打印服务
 - 支持 **IPP/1.1** 与 **IPP/2.0**
 - 服务端渲染：**PDF**、**PWG Raster**、**Apple URF**
+- 打印尺寸与方向：固定使用打印机默认纸张，按页面真实物理尺寸 **1:1** 输出（纸比页面大时贴左上角，只缩不放）；支持 IPP `orientation-requested`（纵向 / 横向 / 反向横向 / 反向纵向），横向页面自动按横向纸张输出，同一文档内可逐页纵横切换，不再缩小或变成竖向
 - 支持 **多队列**：一个服务共享多台打印机，每台一个队列路径
 - 自动识别**主机型（GDI）打印机**，避免无效的 RAW 直通
 
@@ -383,7 +384,10 @@ PrinterShare、NokoPrint 等支持 IPP 的应用，填 `ipp://192.168.1.250:631/
 IppServer.Host.exe --render-test
 
 :: 2) 直接打印测试：绕过 IPP，直接向打印机提交 PDF
+::    可选方向：3=纵向 4=横向 5=反向横向 6=反向纵向；auto 或省略=跟随页面自身方向
+::    可选输出文件：配合 Microsoft Print to PDF 等 PrintToFile 验证，不实际出纸
 IppServer.Host.exe --print-test "D:\test.pdf" "HP1018"
+IppServer.Host.exe --print-test "D:\test.pdf" "Microsoft Print to PDF" 4 "D:\out.pdf"
 
 :: 3) PWG 光栅解码测试
 IppServer.Host.exe --pwg-test "D:\test.pwg" "D:\out"
@@ -568,6 +572,13 @@ powershell -ExecutionPolicy Bypass -File build-installer.ps1 -Version 2.1.2
 - 若同名 Release 已存在，重跑会覆盖上传产物。
 
 ## 15. 版本历史
+
+### v2.1.3
+- **修复横向打印变竖向并缩小**：此前 IPP 路径始终按打印机默认纵向纸排版，横向页面会被缩到约 70% 并贴在左上角。现按 `orientation-requested`（3/4/5/6）或页面自身宽高逐页设置纸张方向，仅切换同一张默认纸的方向，不更换纸张大小/类型
+- **横向页 1:1 输出**：方向与页面自身不一致时先把页面旋转 90°/180° 再放置；纸比页面大时仍贴左上角、只缩不放
+- **修正横向可打印区偏移**：适配 .NET `PageSettings.PrintableArea` 在横向时仍返回纵向尺寸的问题，EPSON / HP 等带硬边距的驱动横向落墨位置与本机驱动一致
+- **方向属性贯穿全链路**：`Print-Job`、`Create-Job` + `Send-Document`、管理端重打、PDF / PWG / URF / 图片 / 文本路径均支持，并写入作业日志与作业历史
+- **诊断增强**：`--print-test` 新增可选方向与输出文件参数，便于用 Microsoft Print to PDF 验证方向与尺寸
 
 ### v2.1.1
 - **修复彩色打印变黑白**：`print-color-mode-default` 之前写死 `monochrome`，遵守 IPP 的驱动（如 HP UPD PCL6）据此把 DEVMODE 默认成灰度，彩色打印机只能打出黑白。现按 `DC_COLORDEVICE` 真实能力给默认值

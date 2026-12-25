@@ -115,10 +115,20 @@ namespace IppServer.Host.Printing
         /// <summary>
         /// 整张纸上真正能落墨的区域（页面坐标系，1/100 英寸）。
         /// 激光机通常是纸面内缩 4mm 左右。
+        ///
+        /// 注意：.NET Framework 的 PageSettings.PrintableArea 在 Landscape=true 时仍返回纵向尺寸
+        /// （例如 EPSON A4 纵向 793.3x1136，横向纸张 Bounds 已变成 1169x827，但 PrintableArea 不变）。
+        /// 横向时驱动实际可打印区为纵向区域旋转 90° 后的结果：X/Y 互换、宽高互换
+        /// （已用 GetDeviceCaps 的 PHYSICALOFFSETX/Y、HORZRES/VERTRES 核对）。
         /// </summary>
         internal static RectangleF PrintableAreaRect(PageSettings settings)
         {
             var area = settings.PrintableArea;
+            if (settings.Landscape)
+            {
+                return new RectangleF((float)area.Y, (float)area.X, (float)area.Height, (float)area.Width);
+            }
+
             return new RectangleF((float)area.X, (float)area.Y, (float)area.Width, (float)area.Height);
         }
     }

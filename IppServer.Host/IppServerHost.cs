@@ -125,6 +125,7 @@ namespace IppServer.Host
             public string PrinterName { get; set; }
             public string DocumentFormat { get; set; }
             public long DocumentSizeBytes { get; set; }
+            public int? OrientationRequested { get; set; }
             public int PageCount { get; set; }
             public string PayloadPath { get; set; }
             public bool CanReplay { get; set; }
@@ -147,6 +148,7 @@ namespace IppServer.Host
             [DataMember] public string PrinterName { get; set; }
             [DataMember] public string DocumentFormat { get; set; }
             [DataMember] public long DocumentSizeBytes { get; set; }
+            [DataMember] public int? OrientationRequested { get; set; }
             [DataMember] public int PageCount { get; set; }
             [DataMember] public string PayloadPath { get; set; }
             [DataMember] public bool CanReplay { get; set; }
@@ -1656,6 +1658,9 @@ namespace IppServer.Host
             {
                 docFormat = DetectFileFormat(ippRequest.DocumentData, jobName);
             }
+
+            // 作业方向：orientation-requested 是 IPP enum（0x23），按 4 字节大端整数解析
+            var orientationRequested = ExtractOrientationRequested(ippRequest);
             
             // 记录打印任务信息（谁、哪台机器、什么系统、打了什么）
             Log($"[{clientIp}] ===== 收到打印作业 =====");
@@ -1663,6 +1668,7 @@ namespace IppServer.Host
             Log($"[{clientIp}]   用户：{userName ?? "(未指定)"}");
             Log($"[{clientIp}]   文档：{jobName ?? "(未指定)"}（{fileSizeStr}，{fileSize:N0} 字节）");
             Log($"[{clientIp}]   目标：队列 '{queueName}' → 打印机 '{printerName}'");
+            Log($"[{clientIp}]   方向：{DescribeOrientation(orientationRequested)}");
             Log($"[{clientIp}]   源文档：{docFormat}（客户端声明或按文件名推断；实际传输格式见下方载荷识别）");
             var payloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
             Log($"[{clientIp}]   载荷识别：{payloadInfo.ToLogLine()}");
@@ -1709,6 +1715,7 @@ namespace IppServer.Host
                     PrinterName = printerName,
                     DocumentFormat = docFormat,
                     DocumentSizeBytes = fileSize,
+                    OrientationRequested = orientationRequested,
                     CreatedTime = DateTime.Now,
                     CompletedTime = DateTime.MaxValue,
                     ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds),
@@ -2115,7 +2122,8 @@ namespace IppServer.Host
                     // 整数属性（0x21）：值为 4 字节大端整数。
                     // 不能当字符串解码——否则 job-id=42 会变成 "   *" 这种乱码，
                     // 导致 Cancel-Job / Get-Job-Attributes 全部找不到作业（实测踩坑）。
-                    if (attr.Tag == 0x21 && attr.RawValue != null && attr.RawValue.Length == 4)
+                    // 枚举属性（0x23，如 orientation-requested/print-quality）同样是大端 4 字节整数。
+                    if ((attr.Tag == 0x21 || attr.Tag == 0x23) && attr.RawValue != null && attr.RawValue.Length == 4)
                     {
                         var intValue = (attr.RawValue[0] << 24) | (attr.RawValue[1] << 16) | (attr.RawValue[2] << 8) | attr.RawValue[3];
                         return intValue.ToString();
@@ -2181,10 +2189,58 @@ namespace IppServer.Host
             return null;
         }
 
+        /// <summary>
+        /// 读取 IPP 整数/枚举属性（type=integer 0x21 或 type=enum 0x23，均为 4 字节大端）。
+        /// 现有的 ExtractAttributeValue 会按文本解码，不能用于 orientation-requested。
+        /// </summary>
+        private static int? ExtractIntAttribute(IppRequest ippRequest, string attributeName)
+        {
+            foreach (var attr in ippRequest.Attributes)
+            {
+                if (!string.Equals(attr.Name, attributeName, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (attr.RawValue == null)
+                {
+                    return null;
+                }
+
+                if ((attr.Tag == 0x21 || attr.Tag == 0x23) && attr.RawValue.Length == 4)
+                {
+                    return (attr.RawValue[0] << 24) | (attr.RawValue[1] << 16) | (attr.RawValue[2] << 8) | attr.RawValue[3];
+                }
+
+                // 容错：个别客户端把 enum 编成 1 字节
+                if ((attr.Tag == 0x21 || attr.Tag == 0x23) && attr.RawValue.Length == 1)
+                {
+                    return attr.RawValue[0];
+                }
+            }
+
+            return null;
+        }
+
+        /// <summary>解析作业的 orientation-requested；未携带或超出 3..6 时返回 null（跟随页面方向）。</summary>
+        private static int? ExtractOrientationRequested(IppRequest ippRequest)
+        {
+            var value = ExtractIntAttribute(ippRequest, "orientation-requested");
+            return value.HasValue && PrintOrientation.IsSupported(value) ? value : (int?)null;
+        }
+
+        private static string DescribeOrientation(int? orientationRequested)
+        {
+            return orientationRequested.HasValue
+                ? string.Format("{0}（orientation-requested={1}）", PrintOrientation.Describe(orientationRequested), orientationRequested.Value)
+                : "跟随页面方向（未携带 orientation-requested）";
+        }
+
         private async Task HandleCreateJobAsync(HttpListenerResponse response, IppRequest ippRequest, string printerName, string queueName, string clientIp)
         {
             var jobName = ExtractAttributeValue(ippRequest, "job-name") ?? "(未指定)";
             var userName = ExtractAttributeValue(ippRequest, "requesting-user-name") ?? "未知用户";
+            var orientationRequested = ExtractOrientationRequested(ippRequest);
             var jobId = System.Threading.Interlocked.Increment(ref _nextJobId);
             var printerUriForJob = BuildPrinterUri(queueName);
 
@@ -2198,6 +2254,7 @@ namespace IppServer.Host
                 ClientIp = clientIp,   // 后台队列需要显示发起打印的客户端 IP
                 QueueName = queueName,
                 PrinterName = printerName,
+                OrientationRequested = orientationRequested,
                 CreatedTime = DateTime.Now,
                 CompletedTime = DateTime.MaxValue,
                 ErrorMessage = string.Empty
@@ -2212,7 +2269,7 @@ namespace IppServer.Host
 
             _jobIdToQueue[jobId] = queueName;
             PersistJobHistory();
-            Log($"[{clientIp}] Create-Job：已创建 job-id={jobId}（队列 '{queueName}'，作业名 '{jobName}'），等待文档");
+            Log($"[{clientIp}] Create-Job：已创建 job-id={jobId}（队列 '{queueName}'，作业名 '{jobName}'，方向：{DescribeOrientation(orientationRequested)}），等待文档");
 
             var payload = IppResponseWriter.CreateCreateJobResponse(ippRequest.RequestId, ippRequest.Version, jobId, printerUriForJob);
             response.StatusCode = (int)HttpStatusCode.OK;
@@ -2316,6 +2373,10 @@ namespace IppServer.Host
             // Send-Document 按 RFC 8011 用 job-uri 定位作业，job-id 可选（Windows 客户端可能只带 job-uri）
             var sendJobId = ResolveJobIdFromRequest(ippRequest);
             string sendJobName = null;
+            // orientation-requested 规范上随 Create-Job 提交（作业模板属性）；
+            // 若 Create-Job 没带，才用 Send-Document 携带的值兜底。
+            var requestedOrientation = ExtractOrientationRequested(ippRequest);
+            int? resolvedOrientation = requestedOrientation;
             if (sendJobId > 0)
             {
                 var trackedJobs = _completedJobs.GetOrAdd(queueName, _ => new List<CompletedJob>());
@@ -2332,6 +2393,14 @@ namespace IppServer.Host
                         {
                             trackedJob.UserName = ExtractAttributeValue(ippRequest, "requesting-user-name") ?? "未知用户";
                         }
+
+                        // 方向属性以 Create-Job 记录为准；Create-Job 没带时才接受 Send-Document 补带，
+                        // 避免两个请求值不一致时互相覆盖。
+                        if (!trackedJob.OrientationRequested.HasValue && requestedOrientation.HasValue)
+                        {
+                            trackedJob.OrientationRequested = requestedOrientation;
+                        }
+                        resolvedOrientation = trackedJob.OrientationRequested;
                     }
                 }
             }
@@ -2360,6 +2429,7 @@ namespace IppServer.Host
                 Log($"[{clientIp}]   客户端：{Diagnostics.ClientInfo.Describe(clientIp, ippRequest.UserAgent)}");
                 Log($"[{clientIp}]   队列：{queueName} → 打印机：{printerName}");
                 Log($"[{clientIp}]   作业：job-id={sendJobId}, 文档：{sendJobName ?? "(未指定)"}（{fileSizeStr}）");
+                Log($"[{clientIp}]   方向：{DescribeOrientation(resolvedOrientation)}");
 
                 var sendPayloadInfo = Printing.PayloadInspector.Inspect(ippRequest.DocumentData);
                 Log($"[{clientIp}]   载荷识别：{sendPayloadInfo.ToLogLine()}");
@@ -2377,6 +2447,7 @@ namespace IppServer.Host
                             metadataJob.ClientIp = clientIp;
                             metadataJob.DocumentFormat = sendPayloadInfo.Kind;
                             metadataJob.DocumentSizeBytes = fileSize;
+                            metadataJob.OrientationRequested = resolvedOrientation;
                             if (!string.IsNullOrEmpty(metadataPath))
                             {
                                 metadataJob.PayloadPath = metadataPath;
@@ -2426,19 +2497,19 @@ namespace IppServer.Host
                     // 与 Print-Job 保持一致：PDF 走服务端渲染（CUPS 常用 Create-Job + Send-Document 提交）
                     if (IsPdfPayload(ippRequest.DocumentData))
                     {
-                        var pages = Printing.PdfRenderer.PrintPdf(ippRequest.DocumentData, printerName, docName, 300, Log);
+                        var pages = Printing.PdfRenderer.PrintPdf(ippRequest.DocumentData, printerName, docName, 300, Log, resolvedOrientation);
                         renderedPages = pages;
                         Log($"[{clientIp}] PDF 服务端渲染完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
                     else if (Printing.UrfRasterRenderer.IsUrf(ippRequest.DocumentData))
                     {
-                        var pages = Printing.UrfRasterRenderer.PrintUrf(ippRequest.DocumentData, printerName, docName, Log);
+                        var pages = Printing.UrfRasterRenderer.PrintUrf(ippRequest.DocumentData, printerName, docName, Log, resolvedOrientation);
                         renderedPages = pages;
                         Log($"[{clientIp}] URF（Apple Raster）解码打印完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
                     else if (IsPwgRasterPayload(ippRequest.DocumentData))
                     {
-                        var pages = Printing.PwgRasterRenderer.PrintPwg(ippRequest.DocumentData, printerName, docName, Log);
+                        var pages = Printing.PwgRasterRenderer.PrintPwg(ippRequest.DocumentData, printerName, docName, Log, resolvedOrientation);
                         renderedPages = pages;
                         Log($"[{clientIp}] PWG Raster 解码打印完成（Send-Document）：{pages} 页 → 已提交打印机");
                     }
@@ -4050,6 +4121,7 @@ namespace IppServer.Host
                 targetJob.UserName ?? "管理员重打",
                 targetJob.DocumentFormat,
                 targetJob.PayloadPath,
+                targetJob.OrientationRequested,
                 $"{targetJob.ClientIp} / Web").ConfigureAwait(false);
 
             return (true, $"已提交重打任务（新作业ID：{replayJobId}）");
@@ -4063,6 +4135,7 @@ namespace IppServer.Host
             string userName,
             string documentFormat,
             string payloadPath,
+            int? orientationRequested,
             string clientIp)
         {
             if (documentData == null || documentData.Length == 0)
@@ -4100,6 +4173,7 @@ namespace IppServer.Host
                     PrinterName = printerName,
                     DocumentFormat = documentFormat,
                     DocumentSizeBytes = documentData.LongLength,
+                    OrientationRequested = orientationRequested,
                     CreatedTime = DateTime.Now,
                     CompletedTime = DateTime.MaxValue,
                     ProcessingHoldUntil = DateTime.Now.AddMilliseconds(ProcessingStateHoldMilliseconds),
@@ -4162,19 +4236,19 @@ namespace IppServer.Host
                         // PDF：服务端渲染后用本机驱动打印（客户端无需安装驱动）
                         if (IsPdfPayload(documentData))
                         {
-                            var pages = Printing.PdfRenderer.PrintPdf(documentData, printerName, docName, 300, Log);
+                            var pages = Printing.PdfRenderer.PrintPdf(documentData, printerName, docName, 300, Log, job.OrientationRequested);
                             spoolerJobId = 0;
                             Log($"[{clientIp}] PDF 服务端渲染完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
                         }
                         else if (Printing.UrfRasterRenderer.IsUrf(documentData))
                         {
-                            var pages = Printing.UrfRasterRenderer.PrintUrf(documentData, printerName, docName, Log);
+                            var pages = Printing.UrfRasterRenderer.PrintUrf(documentData, printerName, docName, Log, job.OrientationRequested);
                             spoolerJobId = 0;
                             Log($"[{clientIp}] URF（Apple Raster）解码打印完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
                         }
                         else if (IsPwgRasterPayload(documentData))
                         {
-                            var pages = Printing.PwgRasterRenderer.PrintPwg(documentData, printerName, docName, Log);
+                            var pages = Printing.PwgRasterRenderer.PrintPwg(documentData, printerName, docName, Log, job.OrientationRequested);
                             spoolerJobId = 0;
                             Log($"[{clientIp}] PWG Raster 解码打印完成：job-id={job.JobId}, {pages} 页 → 已提交打印机");
                         }
@@ -4541,6 +4615,7 @@ namespace IppServer.Host
                             PrinterName = snapshot.PrinterName,
                             DocumentFormat = snapshot.DocumentFormat,
                             DocumentSizeBytes = snapshot.DocumentSizeBytes,
+                            OrientationRequested = snapshot.OrientationRequested,
                             PageCount = snapshot.PageCount,
                             PayloadPath = snapshot.PayloadPath,
                             CanReplay = snapshot.CanReplay && !string.IsNullOrEmpty(snapshot.PayloadPath) && File.Exists(snapshot.PayloadPath),
@@ -4612,6 +4687,7 @@ namespace IppServer.Host
                                 PrinterName = job.PrinterName,
                                 DocumentFormat = job.DocumentFormat,
                                 DocumentSizeBytes = job.DocumentSizeBytes,
+                                OrientationRequested = job.OrientationRequested,
                                 PageCount = job.PageCount,
                                 PayloadPath = job.PayloadPath,
                                 CanReplay = job.CanReplay,

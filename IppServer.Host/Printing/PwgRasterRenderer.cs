@@ -53,18 +53,19 @@ namespace IppServer.Host.Printing
         }
 
         /// <summary>打印 PWG Raster（强制在 STA 线程执行）</summary>
-        public static int PrintPwg(byte[] data, string printerName, string documentName, Action<string> log = null)
+        public static int PrintPwg(byte[] data, string printerName, string documentName, Action<string> log = null,
+            int? orientationRequested = null)
         {
             if (System.Threading.Thread.CurrentThread.GetApartmentState() == System.Threading.ApartmentState.STA)
             {
-                return PrintPwgCore(data, printerName, documentName, log);
+                return PrintPwgCore(data, printerName, documentName, log, orientationRequested);
             }
 
             var result = 0;
             Exception failure = null;
             var thread = new System.Threading.Thread(() =>
             {
-                try { result = PrintPwgCore(data, printerName, documentName, log); }
+                try { result = PrintPwgCore(data, printerName, documentName, log, orientationRequested); }
                 catch (Exception ex) { failure = ex; }
             });
 
@@ -81,10 +82,11 @@ namespace IppServer.Host.Printing
             return result;
         }
 
-        private static int PrintPwgCore(byte[] data, string printerName, string documentName, Action<string> log)
+        private static int PrintPwgCore(byte[] data, string printerName, string documentName, Action<string> log,
+            int? orientationRequested)
         {
             // PWG 页头自带 Width/Height/Resolution，是完整的页面光栅 → 按实际大小输出
-            return PrintBitmaps(DecodePages(data), printerName, documentName, BitmapSizing.Physical, log);
+            return PrintBitmaps(DecodePages(data), printerName, documentName, BitmapSizing.Physical, log, orientationRequested);
         }
 
         /// <summary>
@@ -94,8 +96,11 @@ namespace IppServer.Host.Printing
         /// Physical：按位图自身物理尺寸 1:1 输出（PWG/URF/文本页），纸比页面大时贴左上角，只缩不放；
         /// FitToPaper：等比缩放到整张纸并居中（图片上传）。
         /// </param>
+        /// <param name="orientationRequested">IPP orientation-requested（3/4/5/6），null 表示跟随页面方向</param>
+        /// <param name="printToFile">诊断用：非空时通过 PrintToFile 输出（例如 Microsoft Print to PDF）</param>
         internal static int PrintBitmaps(List<Bitmap> pages, string printerName, string documentName,
-                                         BitmapSizing sizing = BitmapSizing.FitToPaper, Action<string> log = null)
+                                         BitmapSizing sizing = BitmapSizing.FitToPaper, Action<string> log = null,
+                                         int? orientationRequested = null, string printToFile = null)
         {
 
             try
@@ -110,6 +115,12 @@ namespace IppServer.Host.Printing
                     printDocument.PrinterSettings.PrinterName = printerName;
                     printDocument.DocumentName = string.IsNullOrWhiteSpace(documentName) ? "IPP PWG Job" : documentName;
 
+                    if (!string.IsNullOrWhiteSpace(printToFile))
+                    {
+                        printDocument.PrinterSettings.PrintToFile = true;
+                        printDocument.PrinterSettings.PrintFileName = printToFile;
+                    }
+
                     // 同 PdfRenderer：页边距清零，按整张纸定位，避免默认 1 英寸边距把内容缩小
                     printDocument.OriginAtMargins = false;
                     printDocument.DefaultPageSettings.Margins = new Margins(0, 0, 0, 0);
@@ -119,6 +130,23 @@ namespace IppServer.Host.Printing
                         throw new InvalidOperationException($"打印机 [{printerName}] 不可用");
                     }
 
+                    // 逐页决定纸张方向：与 PDF 路径一致，只切换屏幕/纸张方向，不换纸张大小/类型。
+                    // 图片上传（FitToPaper 且未指定方向）保持原行为：默认纵向纸、适应居中。
+                    var queryIndex = 0;
+                    printDocument.QueryPageSettings += (sender, e) =>
+                    {
+                        var pageIndex = Math.Min(queryIndex++, pages.Count - 1);
+                        GetBitmapPageSize(pages[pageIndex], out var naturalWidth, out var naturalHeight, out _);
+                        var landscape = PrintOrientation.UseLandscapePaper(naturalWidth, naturalHeight, orientationRequested);
+                        if (!orientationRequested.HasValue && sizing == BitmapSizing.FitToPaper)
+                        {
+                            landscape = false;
+                        }
+
+                        e.PageSettings.Margins = new Margins(0, 0, 0, 0);
+                        e.PageSettings.Landscape = landscape;
+                    };
+
                     var index = 0;
 
                     printDocument.PrintPage += (sender, e) =>
@@ -127,23 +155,69 @@ namespace IppServer.Host.Printing
                         {
                             var paper = e.PageBounds;
                             var printable = PrintSizing.PrintableAreaRect(e.PageSettings);
-                            var target = ResolveTargetRect(bitmap, paper, printable, sizing);
+                            GetBitmapPageSize(bitmap, out var naturalWidth, out var naturalHeight, out var hasPhysicalSize);
 
-                            if (index == 0 && log != null)
+                            var rotation = PrintOrientation.ResolveClockwiseRotation(naturalWidth, naturalHeight, orientationRequested);
+                            PrintOrientation.RotatedSize(naturalWidth, naturalHeight, rotation, out var drawWidth, out var drawHeight);
+
+                            var pixelWidth = bitmap.Width;
+                            var pixelHeight = bitmap.Height;
+                            if (rotation == 90 || rotation == 270)
+                            {
+                                var temp = pixelWidth;
+                                pixelWidth = pixelHeight;
+                                pixelHeight = temp;
+                            }
+
+                            RectangleF target;
+                            if (sizing == BitmapSizing.Physical)
+                            {
+                                if (hasPhysicalSize && PrintSizing.IsSizePlausible(drawWidth, drawHeight, paper))
+                                {
+                                    target = PrintSizing.PhysicalTopLeft(paper, drawWidth, drawHeight);
+                                }
+                                else
+                                {
+                                    // DPI 元数据不可信：退回适应可打印区，按像素宽高比居中
+                                    target = PrintSizing.FitCentered(printable, pixelWidth, pixelHeight);
+                                }
+                            }
+                            else
+                            {
+                                target = PrintSizing.FitCentered(printable, pixelWidth, pixelHeight);
+                            }
+
+                            if (log != null)
                             {
                                 log(string.Format(
-                                    "[打印] 位图按{0}输出：纸张 {1}x{2}，可打印区偏移 {8:F0},{9:F0}，首页 {3}x{4}px @ {5:F0}dpi，绘制 {6:F0}x{7:F0}（1/100 英寸）",
+                                    "[打印] 位图按{0}输出：第 {1}/{2} 页，方向 {10}，纸张 {3}x{4}（{11}），原始 {5}x{6}px @ {7:F0}x{12:F0}dpi，旋转 {13}°（顺时针），绘制 {8:F0}x{9:F0}，可打印区偏移 {14:F0},{15:F0}（1/100 英寸）",
                                     sizing == BitmapSizing.Physical ? "实际大小" : "适应纸张",
+                                    index + 1, pages.Count,
                                     paper.Width, paper.Height,
                                     bitmap.Width, bitmap.Height, bitmap.HorizontalResolution,
                                     target.Width, target.Height,
+                                    PrintOrientation.Describe(orientationRequested),
+                                    e.PageSettings.Landscape ? "横向" : "纵向",
+                                    bitmap.VerticalResolution,
+                                    rotation,
                                     printable.X, printable.Y));
                             }
 
                             // 用 GDI 位图 blit（而不是 Graphics.DrawImage）：
                             // HP 的 PCLm 驱动会把 GDI+ 的位图整体多偏移一个硬边距
                             e.Graphics.PageUnit = GraphicsUnit.Display;   // 1/100 英寸
-                            PageBitmapPrinter.DrawPage(e.Graphics, bitmap, target, printable);
+                            var drawBitmap = PrintOrientation.RotateBitmap(bitmap, rotation);
+                            try
+                            {
+                                PageBitmapPrinter.DrawPage(e.Graphics, drawBitmap, target, printable);
+                            }
+                            finally
+                            {
+                                if (!ReferenceEquals(drawBitmap, bitmap))
+                                {
+                                    drawBitmap.Dispose();
+                                }
+                            }
                         }
 
                         index++;
@@ -167,31 +241,25 @@ namespace IppServer.Host.Printing
         // ---------------- 放置计算 ----------------
 
         /// <summary>
-        /// 计算实际绘制矩形。
-        /// Physical：用位图自身 DPI 还原物理尺寸，1:1 贴左上角（纸比页面大时），只缩不放；
-        /// DPI 元数据不可信时退回"适应纸张"，避免把内容缩成一条缝。
-        /// FitToPaper：等比缩放到可打印区并居中（不裁边，和照片打印程序一致）。
+        /// 取位图页面的物理尺寸（1/100 英寸）。DPI 元数据可信时按 DPI 换算，
+        /// 否则退回像素尺寸（用于方向判断和适应纸张）。
         /// </summary>
-        private static RectangleF ResolveTargetRect(Bitmap bitmap, Rectangle paper, RectangleF printable, BitmapSizing sizing)
+        private static void GetBitmapPageSize(Bitmap bitmap, out float pageWidth, out float pageHeight, out bool hasPhysicalSize)
         {
-            if (sizing == BitmapSizing.Physical)
+            var dpiX = bitmap.HorizontalResolution;
+            var dpiY = bitmap.VerticalResolution;
+
+            if (PrintSizing.IsPlausibleDpi(dpiX) && PrintSizing.IsPlausibleDpi(dpiY))
             {
-                var dpiX = bitmap.HorizontalResolution;
-                var dpiY = bitmap.VerticalResolution;
-
-                if (PrintSizing.IsPlausibleDpi(dpiX) && PrintSizing.IsPlausibleDpi(dpiY))
-                {
-                    var pageWidth = bitmap.Width * 100f / dpiX;
-                    var pageHeight = bitmap.Height * 100f / dpiY;
-
-                    if (PrintSizing.IsSizePlausible(pageWidth, pageHeight, paper))
-                    {
-                        return PrintSizing.PhysicalTopLeft(paper, pageWidth, pageHeight);
-                    }
-                }
+                pageWidth = bitmap.Width * 100f / dpiX;
+                pageHeight = bitmap.Height * 100f / dpiY;
+                hasPhysicalSize = true;
+                return;
             }
 
-            return PrintSizing.FitCentered(printable, bitmap.Width, bitmap.Height);
+            pageWidth = bitmap.Width;
+            pageHeight = bitmap.Height;
+            hasPhysicalSize = false;
         }
 
         // ---------------- 解码 ----------------
